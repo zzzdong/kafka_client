@@ -3,11 +3,12 @@
 use bytes::Bytes;
 use krb5_gss::gss::NativeGssContext;
 use tracing::debug;
+use zeroize::Zeroizing;
 
 use super::SequentialConnection;
 use super::versions::NegotiatedVersions;
 use crate::error::{KafkaError, Result};
-use crate::sasl::scram::ScramMechanism;
+use crate::sasl::scram::{ScramChannelBinding, ScramMechanism};
 use crate::sasl::{SaslCredentials, SaslMechanismType};
 use kafka_client_protocol as protocol;
 use krb5_gss::gss::GssContext;
@@ -80,7 +81,10 @@ impl Handshake {
         // Authenticate based on mechanism
         match mechanism {
             SaslMechanismType::Plain => Self::authenticate_plain(conn, credentials).await,
-            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha512 => {
+            SaslMechanismType::ScramSha256
+            | SaslMechanismType::ScramSha512
+            | SaslMechanismType::ScramSha256Plus
+            | SaslMechanismType::ScramSha512Plus => {
                 Self::authenticate_scram(conn, mechanism, credentials).await
             }
             SaslMechanismType::Gssapi => {
@@ -97,7 +101,9 @@ impl Handshake {
         credentials: SaslCredentials,
     ) -> Result<()> {
         // RFC 4616: message = [authzid] NUL authcid NUL passwd
-        let mut auth_bytes = Vec::new();
+        // The clear-text password is copied into this buffer; scrub it as soon
+        // as the request has been built.
+        let mut auth_bytes = Zeroizing::new(Vec::new());
         auth_bytes.extend_from_slice(credentials.authzid().unwrap_or("").as_bytes());
         auth_bytes.push(0x00);
         auth_bytes.extend_from_slice(credentials.username().as_bytes());
@@ -105,7 +111,7 @@ impl Handshake {
         auth_bytes.extend_from_slice(credentials.password().as_bytes());
 
         let auth_req = protocol::SaslAuthenticateRequest {
-            auth_bytes: Bytes::from(auth_bytes),
+            auth_bytes: Bytes::copy_from_slice(&auth_bytes),
         };
 
         let auth_resp: protocol::SaslAuthenticateResponse = conn.send_request(&auth_req).await?;
@@ -125,19 +131,27 @@ impl Handshake {
         mechanism: SaslMechanismType,
         credentials: SaslCredentials,
     ) -> Result<()> {
-        let mut scram = match mechanism {
-            SaslMechanismType::ScramSha256 => ScramMechanism::new_sha256(),
-            SaslMechanismType::ScramSha512 => ScramMechanism::new_sha512(),
-            _ => {
-                return Err(KafkaError::MechanismNotSupported(
-                    mechanism.as_str().to_string(),
-                ));
-            }
+        // SCRAM `-PLUS` binds the exchange to the TLS server certificate via
+        // RFC 5929 `tls-server-end-point`. It is unavailable without TLS (or
+        // if the peer never presented a certificate).
+        let channel_binding = if mechanism.requires_tls() {
+            let certificate_hash = conn.tls_server_end_point().ok_or_else(|| {
+                KafkaError::MechanismNotSupported(format!(
+                    "{} requires a TLS connection with a peer certificate for \
+                     tls-server-end-point channel binding",
+                    mechanism.as_str()
+                ))
+            })?;
+            Some(ScramChannelBinding::tls_server_end_point(certificate_hash))
+        } else {
+            None
         };
+
+        let mut scram = ScramMechanism::new_for(mechanism);
 
         // Round 1
         let auth_bytes = scram
-            .client_first(&credentials)
+            .client_first(&credentials, channel_binding.as_ref())
             .map_err(KafkaError::SaslError)?;
         let auth_req = protocol::SaslAuthenticateRequest { auth_bytes };
         let auth_resp: protocol::SaslAuthenticateResponse = conn.send_request(&auth_req).await?;

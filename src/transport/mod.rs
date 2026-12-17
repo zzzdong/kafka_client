@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub(crate) mod channel_binding;
 pub mod tcp;
 pub mod tls;
 
@@ -21,6 +22,16 @@ pub trait NetworkStream: AsyncRead + AsyncWrite + Send + Sync + Unpin {
 
     /// Return `true` if the stream is encrypted with TLS.
     fn is_secure(&self) -> bool;
+
+    /// RFC 5929 `tls-server-end-point` channel binding data for the peer's
+    /// certificate, or `None` when the transport is not TLS or the peer did
+    /// not present a certificate.
+    ///
+    /// Used by SCRAM `-PLUS` mechanisms. The default implementation returns
+    /// `None`, which is correct for plain TCP streams.
+    fn tls_server_end_point(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Security protocol type.
@@ -49,6 +60,14 @@ impl SecurityProtocol {
             self,
             SecurityProtocol::SaslPlaintext | SecurityProtocol::SaslSsl(_)
         )
+    }
+
+    /// The TLS configuration for TLS-capable protocols, if any.
+    pub fn tls_config(&self) -> Option<&TlsConfig> {
+        match self {
+            SecurityProtocol::Ssl(config) | SecurityProtocol::SaslSsl(config) => Some(config),
+            SecurityProtocol::Plaintext | SecurityProtocol::SaslPlaintext => None,
+        }
     }
 }
 

@@ -81,6 +81,8 @@ pub(crate) struct BrokerManager {
     kdc_port: u16,
     broker_hostname: Option<String>,
     request_timeout: Duration,
+    /// Whether SASL credentials may be sent over a non-TLS connection.
+    allow_plaintext_sasl: bool,
     brokers: DashMap<i32, BrokerEntry>,
     addr_to_node: DashMap<SocketAddr, i32>,
     /// Broker hostname as advertised in metadata, keyed by resolved socket
@@ -113,6 +115,7 @@ impl BrokerManager {
             kdc_port: 88,
             broker_hostname: None,
             request_timeout: Duration::from_secs(60),
+            allow_plaintext_sasl: false,
             brokers: DashMap::new(),
             addr_to_node: DashMap::new(),
             addr_hostnames: DashMap::new(),
@@ -139,6 +142,12 @@ impl BrokerManager {
         self
     }
 
+    /// Allow SASL PLAIN over a non-TLS connection (explicit opt-in).
+    pub(crate) fn with_allow_plaintext_sasl(mut self, allow: bool) -> Self {
+        self.allow_plaintext_sasl = allow;
+        self
+    }
+
     async fn connect_to_broker(
         &self,
         addr: SocketAddr,
@@ -153,6 +162,10 @@ impl BrokerManager {
         .with_client_id(self.client_id.clone())
         .with_kdc(self.kdc_host.clone().unwrap_or_default(), self.kdc_port)
         .with_request_timeout(self.request_timeout);
+
+        if self.allow_plaintext_sasl {
+            builder = builder.allow_plaintext_sasl();
+        }
 
         if let Some(host) = broker_hostname {
             builder = builder.with_broker_hostname(host);

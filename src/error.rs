@@ -205,6 +205,9 @@ pub enum SaslError {
     #[error("Invalid key: {0}")]
     InvalidKey(String),
 
+    #[error("Channel binding required by the selected mechanism but unavailable")]
+    ChannelBindingRequired,
+
     #[error("UTF-8 error: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
 }

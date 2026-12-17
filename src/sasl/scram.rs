@@ -7,6 +7,7 @@ use pbkdf2::pbkdf2_hmac;
 use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 /// Lower/upper bounds for the server-provided SCRAM iteration count.
 const MIN_SCRAM_ITERATIONS: u32 = 4096;
@@ -14,6 +15,43 @@ const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
 /// Upper bounds for server-provided salt / nonce (prevents memory/CPU abuse).
 const MAX_SCRAM_SALT_LEN: usize = 1024;
 const MAX_SCRAM_NONCE_LEN: usize = 1024;
+
+/// GS2 channel-binding flag for SCRAM `-PLUS` using RFC 5929
+/// `tls-server-end-point` (RFC 5802 §6).
+const GS2_HEADER_TLS_SERVER_END_POINT: &str = "p=tls-server-end-point,,";
+/// GS2 header for plain SCRAM (no channel binding, no authzid).
+const GS2_HEADER_NO_BINDING: &str = "n,,";
+
+/// Channel binding material for SCRAM `-PLUS` mechanisms.
+///
+/// The data is the RFC 5929 `tls-server-end-point` hash of the TLS server
+/// certificate, as exposed by
+/// [`NetworkStream::tls_server_end_point`](crate::transport::NetworkStream::tls_server_end_point).
+#[derive(Debug, Clone)]
+pub struct ScramChannelBinding {
+    data: Vec<u8>,
+}
+
+impl ScramChannelBinding {
+    /// Build a `tls-server-end-point` channel binding from the certificate
+    /// hash.
+    pub fn tls_server_end_point(data: Vec<u8>) -> Self {
+        Self { data }
+    }
+
+    /// The GS2 header advertised in the client-first message.
+    fn gs2_header(&self) -> &'static str {
+        GS2_HEADER_TLS_SERVER_END_POINT
+    }
+
+    /// `c=` input: GS2 header followed by the channel binding data.
+    fn cbind_input(&self) -> Vec<u8> {
+        let mut input = Vec::with_capacity(self.gs2_header().len() + self.data.len());
+        input.extend_from_slice(self.gs2_header().as_bytes());
+        input.extend_from_slice(&self.data);
+        input
+    }
+}
 
 /// SCRAM state.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -31,23 +69,36 @@ pub struct ScramMechanism {
     mechanism_type: SaslMechanismType,
     state: ScramState,
     username: String,
-    password: String,
+    /// Wrapped in `Zeroizing` so the cleartext password is scrubbed on drop.
+    password: Zeroizing<String>,
     client_nonce: String,
     server_nonce: Option<String>,
     salt: Option<Vec<u8>>,
     iterations: Option<u32>,
-    auth_message: Option<String>,
+    /// Channel binding used for `-PLUS` mechanisms (None for plain SCRAM).
+    channel_binding: Option<ScramChannelBinding>,
+    /// `AuthMessage` contains no long-term secret, but it is derived from the
+    /// authentication exchange; scrub it together with the salted password.
+    auth_message: Option<Zeroizing<String>>,
     success: bool,
-    salted_password: Option<Vec<u8>>,
+    /// PBKDF2 output — equivalent to the password for this exchange.
+    salted_password: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl ScramMechanism {
+    #[cfg(test)]
     pub fn new_sha256() -> Self {
         Self::new(SaslMechanismType::ScramSha256)
     }
 
+    #[cfg(test)]
     pub fn new_sha512() -> Self {
         Self::new(SaslMechanismType::ScramSha512)
+    }
+
+    /// Create the mechanism matching a SCRAM mechanism type.
+    pub fn new_for(mechanism_type: SaslMechanismType) -> Self {
+        Self::new(mechanism_type)
     }
 
     fn new(mechanism_type: SaslMechanismType) -> Self {
@@ -55,11 +106,12 @@ impl ScramMechanism {
             mechanism_type,
             state: ScramState::Initial,
             username: String::new(),
-            password: String::new(),
+            password: Zeroizing::new(String::new()),
             client_nonce: Self::generate_nonce(),
             server_nonce: None,
             salt: None,
             iterations: None,
+            channel_binding: None,
             auth_message: None,
             success: false,
             salted_password: None,
@@ -78,6 +130,8 @@ impl ScramMechanism {
         match self.mechanism_type {
             SaslMechanismType::ScramSha256 => "SCRAM-SHA-256",
             SaslMechanismType::ScramSha512 => "SCRAM-SHA-512",
+            SaslMechanismType::ScramSha256Plus => "SCRAM-SHA-256-PLUS",
+            SaslMechanismType::ScramSha512Plus => "SCRAM-SHA-512-PLUS",
             _ => unreachable!(),
         }
     }
@@ -108,22 +162,48 @@ impl ScramMechanism {
         self.server_nonce = None;
         self.salt = None;
         self.iterations = None;
+        self.channel_binding = None;
         self.auth_message = None;
         self.success = false;
         self.salted_password = None;
     }
 
     /// Generate the client-first message.
-    pub fn client_first(&mut self, credentials: &SaslCredentials) -> Result<Bytes, SaslError> {
+    ///
+    /// `channel_binding` is required for `-PLUS` mechanisms and ignored for
+    /// plain SCRAM.
+    pub fn client_first(
+        &mut self,
+        credentials: &SaslCredentials,
+        channel_binding: Option<&ScramChannelBinding>,
+    ) -> Result<Bytes, SaslError> {
+        let requires_channel_binding = matches!(
+            self.mechanism_type,
+            SaslMechanismType::ScramSha256Plus | SaslMechanismType::ScramSha512Plus
+        );
+        if requires_channel_binding && channel_binding.is_none() {
+            return Err(SaslError::ChannelBindingRequired);
+        }
+        // A plain SCRAM mechanism ignores channel binding material: downgrade
+        // detection is the caller's responsibility (select a `-PLUS` mechanism
+        // when channel binding is required).
+        self.channel_binding = channel_binding
+            .filter(|_| requires_channel_binding)
+            .cloned();
+
         self.username = credentials.username().to_string();
-        self.password = credentials.password().to_string();
+        self.password = Zeroizing::new(credentials.password().to_string());
 
         // SASLprep normalization + escape special chars (RFC 5802 §5.1)
         // ',' → "=2C", '=' → "=3D"
         let escaped_user = self.escape_name(&self.username);
 
-        // Format: n,,n=username,r=client_nonce
-        let msg = format!("n,,n={},r={}", escaped_user, self.client_nonce);
+        // client-first-message = gs2-header client-first-message-bare
+        let gs2_header = self
+            .channel_binding
+            .as_ref()
+            .map_or(GS2_HEADER_NO_BINDING, |cb| cb.gs2_header());
+        let msg = format!("{}n={},r={}", gs2_header, escaped_user, self.client_nonce);
         self.state = ScramState::WaitingServerFirst;
 
         Ok(Bytes::from(msg))
@@ -176,13 +256,13 @@ impl ScramMechanism {
 
     fn hmac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, SaslError> {
         match self.mechanism_type {
-            SaslMechanismType::ScramSha256 => {
+            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => {
                 let mut mac = Hmac::<Sha256>::new_from_slice(key)
                     .map_err(|_| SaslError::InvalidKey("HMAC-SHA-256 key invalid".to_string()))?;
                 mac.update(data);
                 Ok(mac.finalize().into_bytes().to_vec())
             }
-            SaslMechanismType::ScramSha512 => {
+            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => {
                 let mut mac = Hmac::<Sha512>::new_from_slice(key)
                     .map_err(|_| SaslError::InvalidKey("HMAC-SHA-512 key invalid".to_string()))?;
                 mac.update(data);
@@ -194,12 +274,12 @@ impl ScramMechanism {
 
     fn hash(&self, data: &[u8]) -> Vec<u8> {
         match self.mechanism_type {
-            SaslMechanismType::ScramSha256 => {
+            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => {
                 let mut hasher = Sha256::new();
                 hasher.update(data);
                 hasher.finalize().to_vec()
             }
-            SaslMechanismType::ScramSha512 => {
+            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => {
                 let mut hasher = Sha512::new();
                 hasher.update(data);
                 hasher.finalize().to_vec()
@@ -210,17 +290,17 @@ impl ScramMechanism {
 
     fn hi(&self, password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
         let dk_len = match self.mechanism_type {
-            SaslMechanismType::ScramSha256 => 32,
-            SaslMechanismType::ScramSha512 => 64,
+            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => 32,
+            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => 64,
             _ => unreachable!(),
         };
         let mut output = vec![0u8; dk_len];
 
         match self.mechanism_type {
-            SaslMechanismType::ScramSha256 => {
+            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => {
                 pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut output);
             }
-            SaslMechanismType::ScramSha512 => {
+            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => {
                 pbkdf2_hmac::<Sha512>(password.as_bytes(), salt, iterations, &mut output);
             }
             _ => unreachable!(),
@@ -305,14 +385,13 @@ impl ScramMechanism {
         let iterations = self.iterations.ok_or(SaslError::InvalidState)?;
 
         // Calculate SaltedPassword
-        let salted_password = self.hi(&self.password, salt, iterations);
-        self.salted_password = Some(salted_password.clone());
+        let salted_password = Zeroizing::new(self.hi(self.password.as_str(), salt, iterations));
 
         // ClientKey = HMAC(SaltedPassword, "Client Key")
-        let client_key = self.hmac(&salted_password, b"Client Key")?;
+        let client_key = Zeroizing::new(self.hmac(salted_password.as_slice(), b"Client Key")?);
 
         // StoredKey = H(ClientKey)
-        let stored_key = self.hash(&client_key);
+        let stored_key = Zeroizing::new(self.hash(client_key.as_slice()));
 
         // ClientFirstMessageBare = "n=", escaped_username, ",r=", client_nonce
         // Must use escaped username (same as what was sent in client_first)
@@ -330,30 +409,45 @@ impl ScramMechanism {
             iterations
         );
 
-        // ClientFinalMessageWithoutProof = "c=biws,r=", server_nonce
-        let client_final_message_without_proof = format!("c=biws,r={}", server_nonce);
+        // ClientFinalMessageWithoutProof = "c=" base64(cbind-input) ",r=", server_nonce
+        // For plain SCRAM the cbind input is the GS2 header "n,," → "biws".
+        let cbind_input = self.channel_binding.as_ref().map_or_else(
+            || GS2_HEADER_NO_BINDING.as_bytes().to_vec(),
+            |binding| binding.cbind_input(),
+        );
+        let client_final_message_without_proof = format!(
+            "c={},r={}",
+            general_purpose::STANDARD.encode(cbind_input),
+            server_nonce
+        );
 
         // AuthMessage = ClientFirstMessageBare + "," + ServerFirstMessage + "," + ClientFinalMessageWithoutProof
-        let auth_message = format!(
+        let auth_message = Zeroizing::new(format!(
             "{},{},{}",
             client_first_message_bare, server_first_message, client_final_message_without_proof
-        );
-        self.auth_message = Some(auth_message.clone());
+        ));
 
         // ClientSignature = HMAC(StoredKey, AuthMessage)
-        let client_signature = self.hmac(&stored_key, auth_message.as_bytes())?;
+        let client_signature =
+            Zeroizing::new(self.hmac(stored_key.as_slice(), auth_message.as_bytes())?);
 
         // ClientProof = ClientKey XOR ClientSignature
-        let client_proof: Vec<u8> = client_key
-            .iter()
-            .zip(client_signature.iter())
-            .map(|(k, s)| k ^ s)
-            .collect();
+        let client_proof = Zeroizing::new(
+            client_key
+                .iter()
+                .zip(client_signature.iter())
+                .map(|(k, s)| k ^ s)
+                .collect::<Vec<u8>>(),
+        );
+
+        // Persist what server-signature verification needs.
+        self.salted_password = Some(salted_password);
+        self.auth_message = Some(auth_message);
 
         Ok(format!(
             "{},p={}",
             client_final_message_without_proof,
-            general_purpose::STANDARD.encode(&client_proof)
+            general_purpose::STANDARD.encode(client_proof.as_slice())
         ))
     }
 
@@ -370,10 +464,10 @@ impl ScramMechanism {
         let auth_message = self.auth_message.as_ref().ok_or(SaslError::InvalidState)?;
 
         // ServerKey = HMAC(SaltedPassword, "Server Key")
-        let server_key = self.hmac(salted_password, b"Server Key")?;
+        let server_key = Zeroizing::new(self.hmac(salted_password.as_slice(), b"Server Key")?);
 
         // ServerSignature = HMAC(ServerKey, AuthMessage)
-        let expected_signature = self.hmac(&server_key, auth_message.as_bytes())?;
+        let expected_signature = self.hmac(server_key.as_slice(), auth_message.as_bytes())?;
 
         let signature_bytes = general_purpose::STANDARD
             .decode(signature)
@@ -428,7 +522,7 @@ mod tests {
     #[test]
     fn test_reset_clears_state() {
         let mut m = new_sha256("test-nonce");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         m.reset();
         assert!(!m.is_complete());
         assert!(!m.is_success());
@@ -488,7 +582,7 @@ mod tests {
     #[test]
     fn test_rfc7677_client_first() {
         let mut m = new_sha256("rOprNGfwEbeRWgbNEkqO");
-        let cf = m.client_first(&sha256_creds()).unwrap();
+        let cf = m.client_first(&sha256_creds(), None).unwrap();
         assert_eq!(
             std::str::from_utf8(&cf).unwrap(),
             "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
@@ -498,7 +592,7 @@ mod tests {
     #[test]
     fn test_rfc7677_parse_server_first() {
         let mut m = new_sha256("rOprNGfwEbeRWgbNEkqO");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
 
         let sf = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
         let msg = m.client_final(sf.as_bytes()).unwrap();
@@ -521,7 +615,7 @@ mod tests {
         let mut client = new_sha256("rOprNGfwEbeRWgbNEkqO");
 
         // 1. Client-First
-        let cf = client.client_first(&sha256_creds()).unwrap();
+        let cf = client.client_first(&sha256_creds(), None).unwrap();
         assert!(std::str::from_utf8(&cf).unwrap().contains("n,,n=user,r="));
 
         // 2. Simulate server: parse client-first, generate server-first with known salt
@@ -533,7 +627,7 @@ mod tests {
         // 3. Simulate server: compute server signature from same inputs
         // Use a second SCRAM instance to mimic the server-side computation.
         let mut server = new_sha256("rOprNGfwEbeRWgbNEkqO");
-        server.client_first(&sha256_creds()).unwrap();
+        server.client_first(&sha256_creds(), None).unwrap();
         server.client_final(sf.as_bytes()).unwrap();
 
         // Both sides should compute the same salted_password → same ServerKey → same signature
@@ -558,7 +652,7 @@ mod tests {
     #[test]
     fn test_bad_server_signature_rejected() {
         let mut m = new_sha256("rOprNGfwEbeRWgbNEkqO");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         let sf = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
         m.client_final(sf.as_bytes()).unwrap();
 
@@ -573,7 +667,7 @@ mod tests {
     #[test]
     fn test_missing_nonce_rejected() {
         let mut m = new_sha256("test");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         assert!(
             m.client_final(b"s=c2FsdA==,i=4096")
                 .unwrap_err()
@@ -585,7 +679,7 @@ mod tests {
     #[test]
     fn test_bad_nonce_prefix_rejected() {
         let mut m = new_sha256("my-nonce");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         assert!(
             m.client_final(b"r=wrong,s=c2FsdA==,i=4096")
                 .unwrap_err()
@@ -599,7 +693,7 @@ mod tests {
     #[test]
     fn test_server_error_e_is_reported() {
         let mut m = new_sha256("test");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         assert!(m.client_final(b"r=test123,s=c2FsdA==,i=4096").is_ok());
         let err = m
             .verify_server_final(b"e=authentication_failed")
@@ -615,7 +709,7 @@ mod tests {
     #[test]
     fn test_m_extension_rejected() {
         let mut m = new_sha256("test");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         let err = m.client_final(b"m=not-supported,r=test-random,s=c2FsdA==,i=4096");
         assert!(err.is_err(), "m= extension should be rejected");
         assert!(
@@ -629,7 +723,7 @@ mod tests {
     #[test]
     fn test_low_iterations_rejected() {
         let mut m = new_sha256("test");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         let err = m.client_final(b"r=test-ok,s=c2FsdA==,i=1");
         assert!(err.is_err(), "i=1 should be rejected");
         assert!(
@@ -641,7 +735,7 @@ mod tests {
     #[test]
     fn test_edge_iterations_4096_accepted() {
         let mut m = new_sha256("test");
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         // i=4096 is the minimum and should be accepted
         assert!(m.client_final(b"r=test-edge,s=c2FsdA==,i=4096").is_ok());
     }
@@ -652,7 +746,7 @@ mod tests {
     fn test_username_with_special_chars_escaped() {
         let creds = SaslCredentials::scram_sha256("u,ser", "pass");
         let mut m = new_sha256("nonce123");
-        let cf = m.client_first(&creds).unwrap();
+        let cf = m.client_first(&creds, None).unwrap();
         let cf_str = std::str::from_utf8(&cf).unwrap();
         // ',' should be escaped to "=2C"
         assert!(
@@ -665,7 +759,7 @@ mod tests {
     fn test_username_escape_roundtrip() {
         let creds = SaslCredentials::scram_sha256("user", "pass");
         let mut m = new_sha256("nonce123");
-        let cf = m.client_first(&creds).unwrap();
+        let cf = m.client_first(&creds, None).unwrap();
         let cf_str = std::str::from_utf8(&cf).unwrap();
         // Normal username should be unchanged
         assert!(cf_str.contains("n=user"), "normal username: {cf_str}");
@@ -675,7 +769,7 @@ mod tests {
     fn test_username_eq_escaped() {
         let creds = SaslCredentials::scram_sha256("u=ser", "pass");
         let mut m = new_sha256("nonce123");
-        let cf = m.client_first(&creds).unwrap();
+        let cf = m.client_first(&creds, None).unwrap();
         let cf_str = std::str::from_utf8(&cf).unwrap();
         // '=' should be escaped to "=3D"
         assert!(
@@ -687,7 +781,7 @@ mod tests {
     #[test]
     fn rejects_absurd_server_parameters() {
         let mut m = ScramMechanism::new_sha256();
-        m.client_first(&sha256_creds()).unwrap();
+        m.client_first(&sha256_creds(), None).unwrap();
         let nonce = m.client_nonce.clone();
 
         let too_high = format!("r={nonce}server,s=c2FsdA==,i={}", MAX_SCRAM_ITERATIONS + 1);
@@ -696,5 +790,71 @@ mod tests {
         let too_much_salt = general_purpose::STANDARD.encode(vec![0u8; MAX_SCRAM_SALT_LEN + 1]);
         let huge_salt = format!("r={nonce}server,s={too_much_salt},i=4096");
         assert!(m.parse_server_first(&huge_salt).is_err());
+    }
+
+    #[test]
+    fn scram_plus_requires_channel_binding() {
+        let mut m = ScramMechanism::new_for(SaslMechanismType::ScramSha256Plus);
+        let err = m.client_first(&sha256_creds(), None).unwrap_err();
+        assert!(matches!(err, SaslError::ChannelBindingRequired), "{err:?}");
+    }
+
+    #[test]
+    fn scram_plus_embeds_channel_binding_in_messages() {
+        let mut m = ScramMechanism::new_for(SaslMechanismType::ScramSha256Plus);
+        m.set_nonce("rOprNGfwEbeRWgbNEkqO");
+        let binding = ScramChannelBinding::tls_server_end_point(vec![0xaa; 32]);
+
+        let client_first = m.client_first(&sha256_creds(), Some(&binding)).unwrap();
+        assert!(
+            std::str::from_utf8(&client_first)
+                .unwrap()
+                .starts_with("p=tls-server-end-point,,n=user,r=")
+        );
+
+        let server_first = "r=rOprNGfwEbeRWgbNEkqOserver,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        let client_final = m.client_final(server_first.as_bytes()).unwrap();
+        let expected_cbind = general_purpose::STANDARD
+            .encode([b"p=tls-server-end-point,,".as_slice(), &[0xaa; 32]].concat());
+        assert!(
+            std::str::from_utf8(&client_final)
+                .unwrap()
+                .starts_with(&format!("c={expected_cbind},r="))
+        );
+    }
+
+    #[test]
+    fn scram_plus_full_roundtrip_with_server_signature() {
+        let mut client = ScramMechanism::new_for(SaslMechanismType::ScramSha512Plus);
+        client.set_nonce("rOprNGfwEbeRWgbNEkqO");
+        let binding = ScramChannelBinding::tls_server_end_point(vec![0x55; 32]);
+        client
+            .client_first(
+                &SaslCredentials::scram_sha512_plus("user", "pencil"),
+                Some(&binding),
+            )
+            .unwrap();
+
+        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        client.client_final(server_first.as_bytes()).unwrap();
+
+        // Simulate the server signature using the same salted password and
+        // AuthMessage the client computed.
+        let salted_password = client.salted_password.as_ref().unwrap();
+        let server_key = client
+            .hmac(salted_password.as_slice(), b"Server Key")
+            .unwrap();
+        let signature = client
+            .hmac(
+                &server_key,
+                client.auth_message.as_ref().unwrap().as_bytes(),
+            )
+            .unwrap();
+        client
+            .verify_server_final(
+                format!("v={}", general_purpose::STANDARD.encode(signature)).as_bytes(),
+            )
+            .unwrap();
+        assert!(client.is_success());
     }
 }

@@ -536,6 +536,12 @@ impl SequentialConnection {
         self.negotiated = negotiated;
     }
 
+    /// RFC 5929 `tls-server-end-point` channel binding data for this
+    /// connection, if it is a TLS stream with a peer certificate.
+    pub(crate) fn tls_server_end_point(&self) -> Option<Vec<u8>> {
+        self.framed.tls_server_end_point()
+    }
+
     /// Convert to a pipelining handle backed by a reactor task.
     pub fn into_pipeline(self) -> ConnectionHandle {
         spawn_reactor(
@@ -593,6 +599,8 @@ pub struct Builder {
     request_timeout: Duration,
     /// 单帧最大字节数。默认 100 MiB。
     max_frame_size: usize,
+    /// Whether SASL PLAIN may be used over a non-TLS transport.
+    allow_plaintext_sasl: bool,
 }
 
 impl Builder {
@@ -615,6 +623,7 @@ impl Builder {
             kdc_port: 88,
             request_timeout: Duration::from_secs(60),
             max_frame_size: crate::wire::DEFAULT_MAX_FRAME_SIZE,
+            allow_plaintext_sasl: false,
         }
     }
 
@@ -624,6 +633,17 @@ impl Builder {
         credentials: crate::sasl::SaslCredentials,
     ) -> Self {
         self.sasl_config = Some((mechanism, credentials));
+        self
+    }
+
+    /// Explicitly allow SASL PLAIN over a non-TLS transport.
+    ///
+    /// SASL/PLAIN puts the password on the wire in clear text. The connection
+    /// builder (and [`ClientConfig`](crate::ClientConfig)) rejects PLAIN over
+    /// TCP by default; call this only for trusted networks such as a local
+    /// test broker. Prefer SASL_SSL/TLS whenever credentials are involved.
+    pub fn allow_plaintext_sasl(mut self) -> Self {
+        self.allow_plaintext_sasl = true;
         self
     }
 
@@ -682,6 +702,22 @@ impl Builder {
     /// guarantees every entry point performs the exact same handshake and
     /// authentication steps.
     async fn establish(self) -> Result<SequentialConnection> {
+        // Refuse to put SASL PLAIN credentials on an unencrypted wire unless
+        // the caller explicitly opted in. `ClientConfig::validate` enforces the
+        // same policy earlier; checking here covers direct `Builder` users.
+        if let Some((mechanism, _)) = &self.sasl_config
+            && *mechanism == crate::sasl::SaslMechanismType::Plain
+            && !self.security_protocol.uses_tls()
+            && !self.allow_plaintext_sasl
+        {
+            return Err(KafkaError::InvalidConfiguration(
+                "SASL PLAIN over an unencrypted connection is disabled: the password would be \
+                 sent in clear text. Use TLS (`with_sasl_tls`) or, for trusted networks only, \
+                 call `allow_plaintext_sasl()`."
+                    .into(),
+            ));
+        }
+
         // 1. Establish the transport (TCP, optionally wrapped in TLS).
         //
         // `TransportConnector` returns a plain `io::Error`; map it here so the
@@ -995,6 +1031,52 @@ mod tests {
         .expect("encode should succeed");
 
         assert_eq!(request_correlation_id(&encoded), Some(correlation_id));
+    }
+
+    // --- SASL PLAIN plaintext gate (Builder defense in depth) ---
+
+    #[tokio::test]
+    async fn builder_rejects_plain_sasl_without_tls_by_default() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let builder = Builder::new(
+            addr,
+            crate::transport::SecurityProtocol::SaslPlaintext,
+            "test-client".to_string(),
+            "0.0.0".to_string(),
+        )
+        .with_sasl(
+            crate::sasl::SaslMechanismType::Plain,
+            crate::sasl::SaslCredentials::plain("user", "pass"),
+        );
+
+        let err = builder.build().await.err().expect("expected config error");
+        assert!(
+            matches!(err, KafkaError::InvalidConfiguration(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn builder_allows_plain_sasl_with_explicit_opt_in() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let builder = Builder::new(
+            addr,
+            crate::transport::SecurityProtocol::SaslPlaintext,
+            "test-client".to_string(),
+            "0.0.0".to_string(),
+        )
+        .with_sasl(
+            crate::sasl::SaslMechanismType::Plain,
+            crate::sasl::SaslCredentials::plain("user", "pass"),
+        )
+        .allow_plaintext_sasl();
+
+        // The gate is passed; the connection then fails at the TCP layer.
+        let err = builder.build().await.err().expect("expected TCP error");
+        assert!(
+            matches!(err, KafkaError::Io(_)),
+            "unexpected error: {err:?}"
+        );
     }
 
     // --- send_request_frame (structured header + raw body) ---

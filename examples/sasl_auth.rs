@@ -70,6 +70,9 @@ async fn main() {
     let client = match Client::builder(vec![addr])
         .with_client_id("sasl-auth-example")
         .with_sasl(mechanism, username, password)
+        // This example targets a local SASL_PLAINTEXT broker. PLAIN over an
+        // unencrypted transport is rejected unless explicitly allowed.
+        .allow_plaintext_sasl()
         .build()
         .await
     {

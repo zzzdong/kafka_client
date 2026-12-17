@@ -36,6 +36,8 @@ pub(crate) struct ClusterConfig {
     pub broker_hostname: Option<String>,
     /// Per-request timeout (see `ClientConfig::request_timeout`).
     pub request_timeout: Duration,
+    /// Whether SASL credentials may be sent over a non-TLS connection.
+    pub allow_plaintext_sasl: bool,
 }
 
 impl Default for ClusterConfig {
@@ -51,6 +53,7 @@ impl Default for ClusterConfig {
             kdc_port: 88,
             broker_hostname: None,
             request_timeout: Duration::from_secs(60),
+            allow_plaintext_sasl: false,
         }
     }
 }
@@ -90,7 +93,8 @@ impl ClusterClient {
             )
             .with_kdc(config.kdc_host.clone(), config.kdc_port)
             .with_broker_hostname(config.broker_hostname.clone())
-            .with_request_timeout(config.request_timeout),
+            .with_request_timeout(config.request_timeout)
+            .with_allow_plaintext_sasl(config.allow_plaintext_sasl),
         );
 
         broker_manager.bootstrap().await.map_err(|e| {

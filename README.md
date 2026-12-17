@@ -125,9 +125,12 @@ println!("{} brokers, controller: {:?}", info.brokers.len(), info.controller_id)
 ```rust
 use kafka_client::{Client, SaslMechanismType};
 
-// PLAIN authentication
+// PLAIN authentication over a trusted (unencrypted) network. PLAIN sends the
+// password in clear text, so it is rejected unless explicitly allowed; prefer
+// `with_sasl_tls` outside of local/test setups.
 let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .with_sasl(SaslMechanismType::Plain, "username", "password")
+    .allow_plaintext_sasl()
     .build()
     .await?;
 

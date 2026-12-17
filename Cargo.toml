@@ -34,6 +34,8 @@ pbkdf2 = "0.13"
 base64 = "0.23"
 rand = "0.10"
 subtle = "2"
+# 凭据与密钥内存清零（R-07）
+zeroize = { version = "1", features = ["derive"] }
 
 # 并发集合
 dashmap = "6.1"

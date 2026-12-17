@@ -92,7 +92,7 @@ pub use transport::{SecurityProtocol, TlsConfig};
 // Producer types
 pub use producer::{
     Header, PartitionRouter, PartitionRouting, Producer, ProducerConfig, ProducerRecord,
-    RecordMetadata,
+    RecordDelivery, RecordMetadata,
 };
 
 // Consumer types
@@ -114,6 +114,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cluster::ClusterClient;
+use tracing::warn;
 
 // ===========================================================================
 // Client — unified entry point
@@ -294,6 +295,13 @@ pub struct ClientConfig {
     pub client_id: String,
     /// SASL credentials (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512).
     pub sasl: Option<crate::sasl::SaslCredentials>,
+    /// Allow SASL/PLAIN credentials to be sent over an unencrypted connection.
+    ///
+    /// PLAIN transmits the password in clear text, so it is rejected on
+    /// non-TLS transports by default. Only enable this for trusted networks
+    /// (for example a local test broker); prefer
+    /// [`ClientBuilder::with_sasl_tls`] or SASL_SSL in production.
+    pub allow_plaintext_sasl: bool,
     /// Kerberos credentials (principal + keytab).
     pub kerberos: Option<krb5_gss::KerberosCredentials>,
     /// KDC hostname (Kerberos only).
@@ -317,6 +325,7 @@ impl Default for ClientConfig {
             security_protocol: crate::transport::SecurityProtocol::Plaintext,
             client_id: NAME.to_string(),
             sasl: None,
+            allow_plaintext_sasl: false,
             kerberos: None,
             kdc_host: None,
             kdc_port: 88,
@@ -328,7 +337,48 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Validate the configuration before any network I/O.
+    ///
+    /// Rejects combinations that would silently weaken security, notably
+    /// SASL/PLAIN over a non-TLS transport (unless explicitly opted in via
+    /// [`allow_plaintext_sasl`](Self::allow_plaintext_sasl)).
+    pub fn validate(&self) -> Result<()> {
+        if let Some(credentials) = &self.sasl {
+            let mechanism = credentials.mechanism();
+            if mechanism.requires_tls() && !self.security_protocol.uses_tls() {
+                return Err(KafkaError::InvalidConfiguration(format!(
+                    "{} binds authentication to the TLS server certificate and cannot be used \
+                     over an unencrypted connection; use TLS (`with_sasl_tls` / SASL_SSL)",
+                    mechanism.as_str()
+                )));
+            }
+            if mechanism == SaslMechanismType::Plain
+                && !self.security_protocol.uses_tls()
+                && !self.allow_plaintext_sasl
+            {
+                return Err(KafkaError::InvalidConfiguration(
+                    "SASL PLAIN over an unencrypted connection is disabled: the password would be \
+                     sent in clear text. Use TLS (`with_sasl_tls`), or, for trusted networks only, \
+                     set `allow_plaintext_sasl = true` / call `.allow_plaintext_sasl()`."
+                        .into(),
+                ));
+            }
+        }
+
+        if let Some(tls_config) = self.security_protocol.tls_config() {
+            tls_config
+                .validate()
+                .map_err(KafkaError::InvalidConfiguration)?;
+        }
+
+        Ok(())
+    }
+
     /// Apply SASL credentials and set security protocol to `SaslPlaintext`.
+    ///
+    /// Note that PLAIN credentials are rejected on the resulting unencrypted
+    /// transport unless [`allow_plaintext_sasl`](Self::allow_plaintext_sasl) is
+    /// also set.
     pub fn with_sasl(
         mut self,
         mechanism: SaslMechanismType,
@@ -337,6 +387,12 @@ impl ClientConfig {
     ) -> Self {
         self.sasl = Some(SaslCredentials::new(mechanism, username, password));
         self.security_protocol = crate::transport::SecurityProtocol::SaslPlaintext;
+        self
+    }
+
+    /// Explicitly allow PLAIN credentials over a non-TLS transport.
+    pub fn with_plaintext_sasl_allowed(mut self) -> Self {
+        self.allow_plaintext_sasl = true;
         self
     }
 }
@@ -371,6 +427,7 @@ impl ClientBuilder {
                 security_protocol: crate::transport::SecurityProtocol::Plaintext,
                 client_id: NAME.to_string(),
                 sasl: None,
+                allow_plaintext_sasl: false,
                 kerberos: None,
                 metadata_ttl: Duration::from_secs(300),
                 request_timeout: Duration::from_secs(60),
@@ -437,12 +494,29 @@ impl ClientBuilder {
     // Convenience SASL shortcuts
 
     /// SASL PLAIN without TLS.
+    ///
+    /// This only configures the protocol; sending PLAIN credentials over an
+    /// unencrypted connection still requires [`allow_plaintext_sasl`](Self::allow_plaintext_sasl).
     pub fn with_sasl_plaintext(
         self,
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
         self.with_sasl(SaslMechanismType::Plain, username, password)
+    }
+
+    /// Explicitly allow SASL/PLAIN (or any other mechanism that sends
+    /// credentials in the clear) over a non-TLS connection.
+    ///
+    /// # Security
+    ///
+    /// Only use this when the network path is trusted (e.g. a local test
+    /// broker). On an untrusted network the password can be captured and
+    /// reused. Prefer [`with_sasl_tls`](Self::with_sasl_tls) or
+    /// [`with_sasl_ssl`](Self::with_sasl_ssl).
+    pub fn allow_plaintext_sasl(mut self) -> Self {
+        self.config.allow_plaintext_sasl = true;
+        self
     }
 
     /// SASL PLAIN with TLS (domain-based config).
@@ -556,6 +630,20 @@ impl ClientBuilder {
 impl Client {
     /// Connect to a Kafka cluster from a [`ClientConfig`].
     pub async fn connect(config: ClientConfig) -> Result<Self> {
+        config.validate()?;
+        if config.allow_plaintext_sasl
+            && config
+                .sasl
+                .as_ref()
+                .is_some_and(|c| c.mechanism() == SaslMechanismType::Plain)
+            && !config.security_protocol.uses_tls()
+        {
+            warn!(
+                "SASL PLAIN is enabled over an unencrypted connection; \
+                 the password will be sent in clear text"
+            );
+        }
+
         let mut resolved = Vec::with_capacity(config.bootstrap_servers.len());
         for server in &config.bootstrap_servers {
             match tokio::net::lookup_host(server).await {
@@ -589,6 +677,7 @@ impl Client {
             kdc_port: config.kdc_port,
             broker_hostname: config.broker_hostname,
             request_timeout: config.request_timeout,
+            allow_plaintext_sasl: config.allow_plaintext_sasl,
         };
 
         let cluster = ClusterClient::connect(cluster_config).await?;
@@ -635,6 +724,96 @@ mod tests {
             config.security_protocol,
             crate::transport::SecurityProtocol::SaslPlaintext
         );
+    }
+
+    #[test]
+    fn plain_sasl_over_plaintext_is_rejected_by_default() {
+        let config = ClientConfig::default().with_sasl(
+            SaslMechanismType::Plain,
+            "user".to_string(),
+            "pass".to_string(),
+        );
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("PLAIN"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn plain_sasl_over_plaintext_requires_explicit_opt_in() {
+        let config = ClientConfig::default()
+            .with_sasl(
+                SaslMechanismType::Plain,
+                "user".to_string(),
+                "pass".to_string(),
+            )
+            .with_plaintext_sasl_allowed();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn scram_sasl_over_plaintext_is_allowed() {
+        for mechanism in [
+            SaslMechanismType::ScramSha256,
+            SaslMechanismType::ScramSha512,
+        ] {
+            let config = ClientConfig::default().with_sasl(
+                mechanism,
+                "user".to_string(),
+                "pass".to_string(),
+            );
+            assert!(config.validate().is_ok(), "{mechanism:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn plain_sasl_over_tls_is_allowed() {
+        let config = ClientConfig {
+            security_protocol: SecurityProtocol::SaslSsl(TlsConfig {
+                domain: "broker.example.com".to_string(),
+                ..Default::default()
+            }),
+            sasl: Some(SaslCredentials::plain("user", "pass")),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn scram_plus_requires_tls() {
+        let config = ClientConfig::default().with_sasl(
+            SaslMechanismType::ScramSha256Plus,
+            "user".to_string(),
+            "pass".to_string(),
+        );
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("SCRAM-SHA-256-PLUS"),
+            "unexpected error: {err}"
+        );
+
+        let config = ClientConfig {
+            security_protocol: SecurityProtocol::SaslSsl(TlsConfig {
+                domain: "broker.example.com".to_string(),
+                ..Default::default()
+            }),
+            sasl: Some(SaslCredentials::scram_sha256_plus("user", "pass")),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn incomplete_mtls_config_is_rejected() {
+        let config = ClientConfig {
+            security_protocol: SecurityProtocol::Ssl(TlsConfig {
+                domain: "broker.example.com".to_string(),
+                client_cert_path: Some("/tmp/client.crt".to_string()),
+                client_key_path: None,
+                ca_cert_path: None,
+            }),
+            ..Default::default()
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("mTLS"), "unexpected error: {err}");
     }
 
     #[test]

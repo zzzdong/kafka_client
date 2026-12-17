@@ -64,6 +64,15 @@ impl KafkaFramed {
         self.inner.codec().max_frame_size()
     }
 
+    /// RFC 5929 `tls-server-end-point` channel binding data for the underlying
+    /// TLS connection, if the stream is TLS and a peer certificate is present.
+    ///
+    /// Returns `None` for plaintext streams and for TLS streams for which the
+    /// binding cannot be derived.
+    pub fn tls_server_end_point(&self) -> Option<Vec<u8>> {
+        self.inner.get_ref().tls_server_end_point()
+    }
+
     /// Send a single frame (the 4-byte length prefix is added by the codec).
     ///
     /// This is the **only** way to write to the wire at this layer. It performs

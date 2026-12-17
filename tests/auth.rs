@@ -73,6 +73,8 @@ async fn test_sasl_authentication() {
         let client = Client::builder(addrs.clone())
             .with_client_id("sasl-auth-test")
             .with_sasl(mechanism, &username, &password)
+            // The test broker is SASL_PLAINTEXT; PLAIN requires this opt-in.
+            .allow_plaintext_sasl()
             .with_metadata_ttl(Duration::from_secs(10))
             .build()
             .await
@@ -188,6 +190,8 @@ async fn test_sasl_invalid_credentials_rejected() {
     let result = Client::builder(addrs.clone())
         .with_client_id("sasl-invalid-test")
         .with_sasl(mechanism, "wrong_user", "wrong_password")
+        // The test broker is SASL_PLAINTEXT; PLAIN requires this opt-in.
+        .allow_plaintext_sasl()
         .with_metadata_ttl(Duration::from_secs(5))
         .build()
         .await;
