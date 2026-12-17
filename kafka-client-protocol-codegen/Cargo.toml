@@ -23,7 +23,7 @@ serde_json = { workspace = true }
 # 命令行
 clap = { version = "4.0", features = ["derive"] }
 # 文件处理
-walkdir = "2"
+walkdir = "3"
 anyhow = "1.0"
 thiserror = { workspace = true }
 # 字符串处理
