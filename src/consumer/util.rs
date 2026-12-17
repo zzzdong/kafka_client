@@ -302,13 +302,20 @@ pub(crate) async fn compute_all_assignments(
 /// partition has no committed offset", because that would silently reset the
 /// position and skip data (Q-03).
 ///
-/// A stale topic id (`UNKNOWN_TOPIC_ID` / `INCONSISTENT_TOPIC_ID`, at group or
-/// partition level) means the assignment was resolved against metadata that
-/// predates a topic delete + same-name recreate. The request is rebuilt with
-/// fresh topic ids after a metadata refresh and retried a bounded number of
-/// times, so a new group can `subscribe()` to the recreated topic. All other
-/// error codes keep their original behaviour (including the
+/// A stale topic id (`UNKNOWN_TOPIC_ID` / `INCONSISTENT_TOPIC_ID` /
+/// `UNKNOWN_TOPIC_OR_PARTITION`, at group, partition or legacy top level) means
+/// the assignment was resolved against metadata that predates a topic delete +
+/// same-name recreate (or the topic is mid-recreation). The request is rebuilt
+/// with fresh topic ids after a metadata refresh and retried a bounded number of
+/// times with a small backoff, so a new group can `subscribe()` to the recreated
+/// topic. All other error codes keep their original behaviour (including the
 /// `UNSTABLE_OFFSET_COMMIT` retry and error-code pass-through).
+///
+/// Broker error codes are checked before topic-name resolution: on OffsetFetch
+/// v10 the name is omitted, so a response that still reports a stale/unknown
+/// topic id can no longer be resolved by name during a rebuild window. Such a
+/// response is surfaced as a `GroupError` carrying the original broker code
+/// instead of degrading to a `Protocol(InvalidData)` "unknown topic id" error.
 pub(crate) async fn fetch_committed_offsets_raw(
     cluster: &Arc<ClusterClient>,
     group_id: &str,
@@ -323,6 +330,9 @@ pub(crate) async fn fetch_committed_offsets_raw(
     // request with the new topic ids. Bounded so a missing/permanently stale
     // topic still surfaces the broker error instead of looping forever.
     const MAX_STALE_TOPIC_RETRIES: u32 = 2;
+    // Small pause between stale retries: enough for a topic recreation to
+    // propagate without turning the retry loop into a tight request loop.
+    const STALE_TOPIC_RETRY_BACKOFF: Duration = Duration::from_millis(150);
     let mut unstable_attempts: u32 = 0;
     let mut stale_topic_attempts: u32 = 0;
     let mut entries = offset_fetch_entries(cluster, assignment).await;
@@ -345,8 +355,9 @@ pub(crate) async fn fetch_committed_offsets_raw(
         {
             stale_topic_attempts += 1;
             tracing::debug!(
-                "OffsetFetch returned {code} for group '{group_id}' (stale topic id, attempt {stale_topic_attempts}/{MAX_STALE_TOPIC_RETRIES}); refreshing metadata and rebuilding the request with fresh topic ids"
+                "OffsetFetch returned {code} for group '{group_id}' (stale topic id, attempt {stale_topic_attempts}/{MAX_STALE_TOPIC_RETRIES}); backing off, refreshing metadata and rebuilding the request with fresh topic ids"
             );
+            tokio::time::sleep(STALE_TOPIC_RETRY_BACKOFF).await;
             if let Err(error) = cluster.refresh_metadata().await {
                 tracing::warn!(
                     "Metadata refresh after OffsetFetch {code} for group '{group_id}' failed: {error}"
@@ -358,26 +369,27 @@ pub(crate) async fn fetch_committed_offsets_raw(
         break response;
     };
 
+    // Broker-reported errors win over topic-name resolution. In particular a
+    // stale-topic response whose retry budget is exhausted may carry an old
+    // topic id that no longer resolves to a name after the metadata refresh;
+    // returning the original broker code (e.g. UNKNOWN_TOPIC_ID) lets the group
+    // coordinator treat it as a retryable group error instead of a protocol
+    // decode failure.
+    if let Some(code) = offset_fetch_error_code(&response, group_id) {
+        return Err(KafkaError::GroupError {
+            group_id: group_id.to_string(),
+            error: code,
+        });
+    }
+
     let mut result: HashMap<String, HashMap<i32, i64>> = HashMap::new();
 
     // OffsetFetch v8+ groups the response by group id.
     if let Some(grp) = response.groups.iter().find(|grp| grp.group_id == group_id) {
-        if grp.error_code != 0 {
-            return Err(KafkaError::GroupError {
-                group_id: group_id.to_string(),
-                error: KafkaErrorCode::from_i16(grp.error_code),
-            });
-        }
         for t in &grp.topics {
             let name = resolve_offset_topic_name(cluster, t).await?;
             let entry = result.entry(name).or_default();
             for p in &t.partitions {
-                if p.error_code != 0 {
-                    return Err(KafkaError::GroupError {
-                        group_id: group_id.to_string(),
-                        error: KafkaErrorCode::from_i16(p.error_code),
-                    });
-                }
                 if p.committed_offset >= 0 {
                     entry.insert(p.partition_index, p.committed_offset);
                 }
@@ -396,12 +408,6 @@ pub(crate) async fn fetch_committed_offsets_raw(
     }
 
     // Legacy (OffsetFetch < v8) response.
-    if response.error_code != 0 {
-        return Err(KafkaError::GroupError {
-            group_id: group_id.to_string(),
-            error: KafkaErrorCode::from_i16(response.error_code),
-        });
-    }
     for t in &response.topics {
         if t.name.is_empty() {
             return Err(KafkaError::protocol_kind(
@@ -411,12 +417,6 @@ pub(crate) async fn fetch_committed_offsets_raw(
         }
         let entry = result.entry(t.name.clone()).or_default();
         for p in &t.partitions {
-            if p.error_code != 0 {
-                return Err(KafkaError::GroupError {
-                    group_id: group_id.to_string(),
-                    error: KafkaErrorCode::from_i16(p.error_code),
-                });
-            }
             if p.committed_offset >= 0 {
                 entry.insert(p.partition_index, p.committed_offset);
             }
@@ -549,28 +549,34 @@ async fn offset_fetch_entries(
     entries
 }
 
-/// Whether an OffsetFetch response reports a stale-topic-id error
-/// (`UNKNOWN_TOPIC_ID` / `INCONSISTENT_TOPIC_ID`), at group level, partition
-/// level or (legacy responses) top level.
+/// Whether an OffsetFetch response reports a stale-topic error
+/// (`UNKNOWN_TOPIC_ID`, `INCONSISTENT_TOPIC_ID` or
+/// `UNKNOWN_TOPIC_OR_PARTITION`), at group level, partition level or (legacy
+/// responses) top level.
 ///
-/// This is checked before topic-name resolution and before the error
-/// pass-through, so a stale response triggers a metadata refresh and a bounded
-/// retry with rebuilt topic ids instead of surfacing the stale id error.
+/// Only the requested group's entry is considered. A non-zero group-level error
+/// is authoritative: only a stale group-level code triggers the refresh/retry
+/// path, so a stale partition entry can never mask another group-level error
+/// (such as an authorization failure), which is surfaced by
+/// [`offset_fetch_error_code`]. `UNKNOWN_TOPIC_OR_PARTITION` is included because
+/// a topic that is being deleted/recreated can surface as this code on some
+/// paths; a bounded refresh + rebuild retry is safe and preserves the code if it
+/// persists.
 fn stale_topic_offset_fetch_error(
     response: &crate::protocol::OffsetFetchResponse,
     group_id: &str,
 ) -> Option<KafkaErrorCode> {
     fn stale(code: i16) -> Option<KafkaErrorCode> {
         match KafkaErrorCode::from_i16(code) {
-            code @ (KafkaErrorCode::UNKNOWN_TOPIC_ID | KafkaErrorCode::INCONSISTENT_TOPIC_ID) => {
-                Some(code)
-            }
+            code @ (KafkaErrorCode::UNKNOWN_TOPIC_ID
+            | KafkaErrorCode::INCONSISTENT_TOPIC_ID
+            | KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION) => Some(code),
             _ => None,
         }
     }
     if let Some(grp) = response.groups.iter().find(|grp| grp.group_id == group_id) {
-        if let Some(code) = stale(grp.error_code) {
-            return Some(code);
+        if grp.error_code != 0 {
+            return stale(grp.error_code);
         }
         for topic in &grp.topics {
             for partition in &topic.partitions {
@@ -583,13 +589,54 @@ fn stale_topic_offset_fetch_error(
     }
     // Legacy (< v8) response: only top-level and per-partition error codes exist.
     if response.groups.is_empty() {
-        if let Some(code) = stale(response.error_code) {
-            return Some(code);
+        if response.error_code != 0 {
+            return stale(response.error_code);
         }
         for topic in &response.topics {
             for partition in &topic.partitions {
                 if let Some(code) = stale(partition.error_code) {
                     return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// First non-zero broker error code reported by an OffsetFetch response: group
+/// level first, then partition level, then (legacy responses) top level. `None`
+/// when the response reports no error.
+///
+/// Applied before topic-name resolution so a stale/unknown-topic response can
+/// never degrade to `Protocol(InvalidData)` just because OffsetFetch v10 omitted
+/// the name and the old topic id no longer resolves after a topic recreate:
+/// callers receive the original broker code as a `GroupError` instead.
+fn offset_fetch_error_code(
+    response: &crate::protocol::OffsetFetchResponse,
+    group_id: &str,
+) -> Option<KafkaErrorCode> {
+    if let Some(grp) = response.groups.iter().find(|grp| grp.group_id == group_id) {
+        if grp.error_code != 0 {
+            return Some(KafkaErrorCode::from_i16(grp.error_code));
+        }
+        for topic in &grp.topics {
+            for partition in &topic.partitions {
+                if partition.error_code != 0 {
+                    return Some(KafkaErrorCode::from_i16(partition.error_code));
+                }
+            }
+        }
+        return None;
+    }
+    // Legacy (< v8) response: only top-level and per-partition error codes exist.
+    if response.groups.is_empty() {
+        if response.error_code != 0 {
+            return Some(KafkaErrorCode::from_i16(response.error_code));
+        }
+        for topic in &response.topics {
+            for partition in &topic.partitions {
+                if partition.error_code != 0 {
+                    return Some(KafkaErrorCode::from_i16(partition.error_code));
                 }
             }
         }
@@ -1275,6 +1322,20 @@ mod tests {
             Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
         );
 
+        let group_level_unknown_topic_or_partition = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION.code(),
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&group_level_unknown_topic_or_partition, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION),
+            "UNKNOWN_TOPIC_OR_PARTITION during a delete/recreate window also gets the bounded refresh + retry"
+        );
+
         // Other error codes keep their existing pass-through / retry behaviour.
         let unstable = OffsetFetchResponse {
             groups: vec![OffsetFetchResponseGroup {
@@ -1308,6 +1369,182 @@ mod tests {
             stale_topic_offset_fetch_error(&other_group, "g"),
             None,
             "only the requested group's error may trigger the stale-topic retry"
+        );
+
+        // A non-stale group-level error is authoritative: stale partition
+        // entries below it must not trigger the refresh/retry path or mask it.
+        let auth_with_stale_partition = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: KafkaErrorCode::GROUP_AUTHORIZATION_FAILED.code(),
+                topics: vec![OffsetFetchResponseTopics {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::from_u128(0x01),
+                    partitions: vec![OffsetFetchResponsePartitions {
+                        partition_index: 0,
+                        committed_offset: -1,
+                        committed_leader_epoch: -1,
+                        metadata: None,
+                        error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&auth_with_stale_partition, "g"),
+            None,
+            "a non-stale group-level error must win over stale partition entries"
+        );
+        assert_eq!(
+            offset_fetch_error_code(&auth_with_stale_partition, "g"),
+            Some(KafkaErrorCode::GROUP_AUTHORIZATION_FAILED)
+        );
+    }
+
+    #[test]
+    fn offset_fetch_broker_errors_win_over_unresolvable_topic_names() {
+        use crate::protocol::{
+            OffsetFetchResponse, OffsetFetchResponseGroup, OffsetFetchResponsePartition,
+            OffsetFetchResponsePartitions, OffsetFetchResponseTopic, OffsetFetchResponseTopics,
+        };
+
+        // Review probe (M1): OffsetFetch v10 omits the name and the stale retry
+        // budget is exhausted, so the old topic id no longer resolves to a name
+        // after the metadata refresh. The partition-level UNKNOWN_TOPIC_ID must
+        // still be surfaced as a GroupError with the original code, not as
+        // Protocol(InvalidData).
+        let empty_name_old_id = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: 0,
+                topics: vec![OffsetFetchResponseTopics {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::from_u128(0x01),
+                    partitions: vec![OffsetFetchResponsePartitions {
+                        partition_index: 0,
+                        committed_offset: -1,
+                        committed_leader_epoch: -1,
+                        metadata: None,
+                        error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&empty_name_old_id, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+        assert_eq!(
+            offset_fetch_error_code(&empty_name_old_id, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID),
+            "the original broker code must be preserved for the error path"
+        );
+
+        // Same for a nil topic id carrying an error code (metadata had no entry
+        // when the request was rebuilt during the recreate window).
+        let nil_id_with_error = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: 0,
+                topics: vec![OffsetFetchResponseTopics {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::nil(),
+                    partitions: vec![OffsetFetchResponsePartitions {
+                        partition_index: 0,
+                        committed_offset: -1,
+                        committed_leader_epoch: -1,
+                        metadata: None,
+                        error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&nil_id_with_error, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+        assert_eq!(
+            offset_fetch_error_code(&nil_id_with_error, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+
+        // A name-less topic entry with a nil id and NO broker error has no code
+        // to preserve: it is malformed and name resolution reports
+        // Protocol(InvalidData) (there is no original GroupError to return).
+        let nil_id_without_error = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: 0,
+                topics: vec![OffsetFetchResponseTopics {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::nil(),
+                    partitions: vec![OffsetFetchResponsePartitions {
+                        partition_index: 0,
+                        committed_offset: 5,
+                        committed_leader_epoch: -1,
+                        metadata: None,
+                        error_code: 0,
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&nil_id_without_error, "g"),
+            None
+        );
+        assert_eq!(offset_fetch_error_code(&nil_id_without_error, "g"), None);
+
+        // Legacy (< v8) partition-level error: preserved as a GroupError code.
+        let legacy_partition_error = OffsetFetchResponse {
+            groups: vec![],
+            error_code: 0,
+            topics: vec![OffsetFetchResponseTopic {
+                name: "orders".into(),
+                partitions: vec![OffsetFetchResponsePartition {
+                    partition_index: 0,
+                    committed_offset: -1,
+                    committed_leader_epoch: -1,
+                    metadata: None,
+                    error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&legacy_partition_error, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+        assert_eq!(
+            offset_fetch_error_code(&legacy_partition_error, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+
+        // Non-stale errors still keep their code for the pass-through path.
+        let unstable_group = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: KafkaErrorCode::UNSTABLE_OFFSET_COMMIT.code(),
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            offset_fetch_error_code(&unstable_group, "g"),
+            Some(KafkaErrorCode::UNSTABLE_OFFSET_COMMIT)
+        );
+
+        let legacy_top_level = OffsetFetchResponse {
+            groups: vec![],
+            error_code: KafkaErrorCode::COORDINATOR_NOT_AVAILABLE.code(),
+            ..Default::default()
+        };
+        assert_eq!(
+            offset_fetch_error_code(&legacy_top_level, "g"),
+            Some(KafkaErrorCode::COORDINATOR_NOT_AVAILABLE)
         );
     }
 

@@ -113,6 +113,17 @@ impl GroupSession {
     /// Retries retriable broker errors and coordinator re-discovery with the
     /// configured retry/backoff settings.
     ///
+    /// A stale topic id (`UNKNOWN_TOPIC_ID` / `INCONSISTENT_TOPIC_ID`, reported
+    /// per partition when the topic was deleted and recreated under the same
+    /// name) refreshes metadata, rebuilds the OffsetCommit request with the
+    /// recreated topic's new id and resends, at most twice with a small backoff
+    /// (independent of the normal retry budget). Offsets are stored per group /
+    /// topic / partition: the payload is the consumer's current delivered
+    /// position, so after a recreate that position is committed against the new
+    /// topic id. If the topic is still missing or stale after the bounded
+    /// refreshes, the original broker error code is returned as
+    /// [`KafkaError::OffsetCommitError`].
+    ///
     /// `coordinator_tx` shares a re-discovered coordinator address with the
     /// coordinator actor so the background heartbeat does not keep using a
     /// stale broker (H1).
@@ -130,48 +141,29 @@ impl GroupSession {
             return Ok(());
         }
 
-        let mut topic_ids = Vec::with_capacity(payload.len());
-        for topic in payload.keys() {
-            let topic_id = cluster
-                .metadata()
-                .get_topic(topic)
-                .await
-                .map(|t| t.topic_id)
-                .unwrap_or_else(uuid::Uuid::nil);
-            topic_ids.push(topic_id);
-        }
-
-        let topics: Vec<OffsetCommitRequestTopic> = payload
-            .iter()
-            .zip(topic_ids)
-            .map(|((name, partitions), topic_id)| OffsetCommitRequestTopic {
-                name: name.clone(),
-                topic_id,
-                partitions: partitions
-                    .iter()
-                    .map(
-                        |(partition_index, committed_offset)| OffsetCommitRequestPartition {
-                            partition_index: *partition_index,
-                            committed_offset: *committed_offset,
-                            committed_leader_epoch: -1,
-                            committed_metadata: None,
-                        },
-                    )
-                    .collect(),
-            })
-            .collect();
-
-        let request = OffsetCommitRequest {
-            group_id: group_id.to_string(),
-            generation_id_or_member_epoch: self.generation_id,
-            member_id: self.member_id.clone(),
-            group_instance_id: None,
-            retention_time_ms: -1,
-            topics,
-        };
+        // OffsetCommit v10+ addresses topics by topic id, so the request is
+        // rebuilt from the current metadata cache for every attempt. A topic
+        // deleted and recreated under the same name gets a new id, which the
+        // stale-topic handling below picks up after refreshing metadata.
+        let mut request = build_offset_commit_request(
+            cluster,
+            group_id,
+            self.generation_id,
+            &self.member_id,
+            payload,
+        )
+        .await;
 
         let max_attempts = config.retries.max(1) as u32;
         let mut backoff = config.retry_backoff;
+        // Stale-topic-id commits: each one refreshes metadata, rebuilds the
+        // request with the current topic ids and resends after a small backoff.
+        // Bounded separately from the normal retry budget so a permanently
+        // missing/stale topic surfaces the original broker error instead of
+        // looping, while a recreated topic self-heals even with `retries = 1`.
+        const MAX_STALE_TOPIC_REFRESHES: u32 = 2;
+        const STALE_TOPIC_RETRY_BACKOFF: Duration = Duration::from_millis(150);
+        let mut stale_topic_refreshes: u32 = 0;
 
         for attempt in 0..max_attempts {
             let coord = match self.coordinator {
@@ -193,8 +185,41 @@ impl GroupSession {
                 },
             };
 
-            let response: Result<crate::protocol::OffsetCommitResponse> =
-                cluster.send_to_broker(coord, &request).await;
+            // Stale-topic-id responses are handled inside this attempt: each
+            // one refreshes metadata, rebuilds the request with fresh topic ids
+            // and resends after a small backoff. The normal attempt/retry
+            // budget and all other error handling below are unchanged; when the
+            // stale refresh budget is exhausted the original response falls
+            // through to the regular handler, which preserves its error code.
+            let response: Result<crate::protocol::OffsetCommitResponse> = loop {
+                let response: Result<crate::protocol::OffsetCommitResponse> =
+                    cluster.send_to_broker(coord, &request).await;
+                let Some(code) = response.as_ref().ok().and_then(commit_stale_topic_error) else {
+                    break response;
+                };
+                if stale_topic_refreshes >= MAX_STALE_TOPIC_REFRESHES {
+                    break response;
+                }
+                stale_topic_refreshes += 1;
+                debug!(
+                    "Commit got stale-topic error {code} for group '{group_id}' (refresh {}/{}); backing off, refreshing metadata and rebuilding the request with fresh topic ids",
+                    stale_topic_refreshes, MAX_STALE_TOPIC_REFRESHES
+                );
+                tokio::time::sleep(STALE_TOPIC_RETRY_BACKOFF).await;
+                if let Err(error) = cluster.refresh_metadata().await {
+                    debug!(
+                        "Metadata refresh after commit stale-topic error {code} for group '{group_id}' failed: {error}"
+                    );
+                }
+                request = build_offset_commit_request(
+                    cluster,
+                    group_id,
+                    self.generation_id,
+                    &self.member_id,
+                    payload,
+                )
+                .await;
+            };
 
             match response {
                 Ok(resp) => {
@@ -360,6 +385,100 @@ impl GroupSession {
     }
 }
 
+/// Build an OffsetCommit request for `payload` using `topic_ids` as the
+/// topic-name → topic-id mapping.
+///
+/// Pure (no metadata/network access) so the rebuilt-request shape can be unit
+/// tested; [`build_offset_commit_request`] resolves the ids from the current
+/// metadata cache and passes them in.
+fn offset_commit_request_with_ids(
+    group_id: &str,
+    generation_id: i32,
+    member_id: &str,
+    payload: &HashMap<String, Vec<(i32, i64)>>,
+    topic_ids: &HashMap<String, uuid::Uuid>,
+) -> OffsetCommitRequest {
+    let topics: Vec<OffsetCommitRequestTopic> = payload
+        .iter()
+        .map(|(name, partitions)| OffsetCommitRequestTopic {
+            name: name.clone(),
+            topic_id: topic_ids.get(name).copied().unwrap_or_else(uuid::Uuid::nil),
+            partitions: partitions
+                .iter()
+                .map(
+                    |(partition_index, committed_offset)| OffsetCommitRequestPartition {
+                        partition_index: *partition_index,
+                        committed_offset: *committed_offset,
+                        committed_leader_epoch: -1,
+                        committed_metadata: None,
+                    },
+                )
+                .collect(),
+        })
+        .collect();
+
+    OffsetCommitRequest {
+        group_id: group_id.to_string(),
+        generation_id_or_member_epoch: generation_id,
+        member_id: member_id.to_string(),
+        group_instance_id: None,
+        retention_time_ms: -1,
+        topics,
+    }
+}
+
+/// Build an OffsetCommit request from the topic ids currently cached in
+/// metadata.
+///
+/// Called before the first attempt and again after each stale-topic metadata
+/// refresh, so the retried request carries the recreated topic's new id. A
+/// topic missing from metadata keeps the id fallback (nil UUID); the broker
+/// then reports the missing/stale topic and the original error code is
+/// preserved.
+async fn build_offset_commit_request(
+    cluster: &Arc<ClusterClient>,
+    group_id: &str,
+    generation_id: i32,
+    member_id: &str,
+    payload: &HashMap<String, Vec<(i32, i64)>>,
+) -> OffsetCommitRequest {
+    let mut topic_ids = HashMap::with_capacity(payload.len());
+    for topic in payload.keys() {
+        let topic_id = cluster
+            .metadata()
+            .get_topic(topic)
+            .await
+            .map(|t| t.topic_id)
+            .unwrap_or_else(uuid::Uuid::nil);
+        topic_ids.insert(topic.clone(), topic_id);
+    }
+    offset_commit_request_with_ids(group_id, generation_id, member_id, payload, &topic_ids)
+}
+
+/// Stale-topic-id codes on an OffsetCommit response that justify refreshing
+/// metadata and rebuilding the request with fresh topic ids.
+///
+/// OffsetCommitResponse v10+ identifies topics by topic id (the name is empty),
+/// and reports errors per partition; `UNKNOWN_TOPIC_ID` /
+/// `INCONSISTENT_TOPIC_ID` mean the request carried the old id of a topic that
+/// was deleted and recreated under the same name.
+fn commit_stale_topic_error(
+    response: &crate::protocol::OffsetCommitResponse,
+) -> Option<KafkaErrorCode> {
+    for topic in &response.topics {
+        for partition in &topic.partitions {
+            let code = KafkaErrorCode::from_i16(partition.error_code);
+            if matches!(
+                code,
+                KafkaErrorCode::UNKNOWN_TOPIC_ID | KafkaErrorCode::INCONSISTENT_TOPIC_ID
+            ) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
 /// Default duration to wait for a group RPC on the close path before giving up.
 pub(crate) const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -454,5 +573,177 @@ mod tests {
         let third: SocketAddr = "127.0.0.1:9094".parse().unwrap();
         session.set_coordinator(third, None);
         assert_eq!(session.coordinator, Some(third));
+    }
+
+    #[test]
+    fn commit_stale_topic_errors_are_detected_with_empty_topic_names() {
+        use crate::protocol::{
+            OffsetCommitResponse, OffsetCommitResponsePartition, OffsetCommitResponseTopic,
+        };
+
+        // OffsetCommitResponse v10+ omits the name and reports errors per
+        // partition: UNKNOWN_TOPIC_ID is the stale-topic-id signal.
+        let unknown_topic_id = OffsetCommitResponse {
+            topics: vec![OffsetCommitResponseTopic {
+                name: String::new(),
+                topic_id: uuid::Uuid::from_u128(0x01),
+                partitions: vec![OffsetCommitResponsePartition {
+                    partition_index: 0,
+                    error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            commit_stale_topic_error(&unknown_topic_id),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+
+        let inconsistent_topic_id = OffsetCommitResponse {
+            topics: vec![OffsetCommitResponseTopic {
+                name: String::new(),
+                topic_id: uuid::Uuid::from_u128(0x02),
+                partitions: vec![OffsetCommitResponsePartition {
+                    partition_index: 1,
+                    error_code: KafkaErrorCode::INCONSISTENT_TOPIC_ID.code(),
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            commit_stale_topic_error(&inconsistent_topic_id),
+            Some(KafkaErrorCode::INCONSISTENT_TOPIC_ID)
+        );
+
+        // A stale error on a later topic/partition is still detected.
+        let mixed = OffsetCommitResponse {
+            topics: vec![
+                OffsetCommitResponseTopic {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::from_u128(0x03),
+                    partitions: vec![OffsetCommitResponsePartition {
+                        partition_index: 0,
+                        error_code: 0,
+                    }],
+                },
+                OffsetCommitResponseTopic {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::from_u128(0x04),
+                    partitions: vec![
+                        OffsetCommitResponsePartition {
+                            partition_index: 0,
+                            error_code: KafkaErrorCode::NOT_COORDINATOR.code(),
+                        },
+                        OffsetCommitResponsePartition {
+                            partition_index: 1,
+                            error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                        },
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            commit_stale_topic_error(&mixed),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+
+        // Other errors keep their existing retry/pass-through handling and must
+        // not trigger a metadata refresh + rebuilt request.
+        for code in [
+            KafkaErrorCode::NONE,
+            KafkaErrorCode::NOT_COORDINATOR,
+            KafkaErrorCode::COORDINATOR_NOT_AVAILABLE,
+            KafkaErrorCode::COORDINATOR_LOAD_IN_PROGRESS,
+            KafkaErrorCode::UNSTABLE_OFFSET_COMMIT,
+            KafkaErrorCode::GROUP_AUTHORIZATION_FAILED,
+            KafkaErrorCode::INVALID_TOPIC_EXCEPTION,
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
+            KafkaErrorCode::REQUEST_TIMED_OUT,
+        ] {
+            let response = OffsetCommitResponse {
+                topics: vec![OffsetCommitResponseTopic {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::from_u128(0x05),
+                    partitions: vec![OffsetCommitResponsePartition {
+                        partition_index: 0,
+                        error_code: code.code(),
+                    }],
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                commit_stale_topic_error(&response),
+                None,
+                "{code} must use the existing commit error handling, not the stale-topic rebuild"
+            );
+        }
+    }
+
+    #[test]
+    fn rebuilt_offset_commit_request_carries_the_refreshed_topic_id() {
+        let payload: HashMap<String, Vec<(i32, i64)>> = HashMap::from([
+            ("orders".to_string(), vec![(0, 7), (1, 2)]),
+            ("payments".to_string(), vec![(0, 3)]),
+        ]);
+
+        // First attempt: metadata still holds the old orders topic id.
+        let old_ids = HashMap::from([
+            ("orders".to_string(), uuid::Uuid::from_u128(0x01)),
+            ("payments".to_string(), uuid::Uuid::from_u128(0x02)),
+        ]);
+        let stale = offset_commit_request_with_ids("g", 5, "member-1", &payload, &old_ids);
+        assert_eq!(stale.group_id, "g");
+        assert_eq!(stale.generation_id_or_member_epoch, 5);
+        assert_eq!(stale.member_id, "member-1");
+        let orders = stale
+            .topics
+            .iter()
+            .find(|t| t.name == "orders")
+            .expect("orders topic");
+        assert_eq!(orders.topic_id, uuid::Uuid::from_u128(0x01));
+        assert_eq!(orders.partitions.len(), 2);
+        assert_eq!(orders.partitions[0].partition_index, 0);
+        assert_eq!(orders.partitions[0].committed_offset, 7);
+        assert_eq!(orders.partitions[1].partition_index, 1);
+        assert_eq!(orders.partitions[1].committed_offset, 2);
+
+        // After the metadata refresh the rebuilt request carries the recreated
+        // topic's new id while keeping the same committed positions.
+        let new_ids = HashMap::from([
+            ("orders".to_string(), uuid::Uuid::from_u128(0x11)),
+            ("payments".to_string(), uuid::Uuid::from_u128(0x02)),
+        ]);
+        let rebuilt = offset_commit_request_with_ids("g", 5, "member-1", &payload, &new_ids);
+        let orders = rebuilt
+            .topics
+            .iter()
+            .find(|t| t.name == "orders")
+            .expect("orders topic");
+        assert_eq!(
+            orders.topic_id,
+            uuid::Uuid::from_u128(0x11),
+            "the rebuilt request must carry the refreshed topic id"
+        );
+        assert_eq!(orders.partitions[0].committed_offset, 7);
+        assert_eq!(orders.partitions[1].committed_offset, 2);
+        let payments = rebuilt
+            .topics
+            .iter()
+            .find(|t| t.name == "payments")
+            .expect("payments topic");
+        assert_eq!(payments.topic_id, uuid::Uuid::from_u128(0x02));
+
+        // A topic missing from the metadata map keeps the nil-UUID fallback so
+        // the broker reports the missing/stale topic (the original error code is
+        // then surfaced rather than a fabricated mapping).
+        let partial_ids = HashMap::from([("orders".to_string(), uuid::Uuid::from_u128(0x11))]);
+        let partial = offset_commit_request_with_ids("g", 5, "member-1", &payload, &partial_ids);
+        let payments = partial
+            .topics
+            .iter()
+            .find(|t| t.name == "payments")
+            .expect("payments topic");
+        assert!(payments.topic_id.is_nil());
     }
 }

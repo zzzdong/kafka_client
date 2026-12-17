@@ -40,7 +40,7 @@ use crate::consumer::fetch_state::{BatchPlan, FetchState, plan_batch};
 use crate::consumer::positions::{Positions, resolve_reset_offset};
 use crate::consumer::read_committed::BatchDisposition;
 use crate::consumer::types::{FetchOutcome, FetchParams, FetchRequestTask};
-use crate::error::{KafkaError, Result};
+use crate::error::{KafkaError, ProtocolFailureKind, Result};
 use crate::protocol::api::fetch_request::{ForgottenTopic, ReplicaState};
 use crate::protocol::api::fetch_response::AbortedTransaction;
 use crate::protocol::{
@@ -61,6 +61,12 @@ const METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Timeout for waiting on the fetch manager task to stop at shutdown.
 const MANAGER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Consecutive responses from one broker containing an unresolvable fetch
+/// response entry (unknown/nil topic id with partitions) that may discard the
+/// fetch session and force a metadata refresh. After that the entry is reported
+/// as a structured error and the pipeline falls back to normal backoff instead
+/// of looping on forced refreshes.
+const MAX_UNRESOLVED_TOPIC_RECOVERIES: u32 = 2;
 
 /// State of one request that has been sent to a broker and not yet answered.
 struct InFlight {
@@ -71,6 +77,11 @@ struct InFlight {
     partitions: Vec<((String, i32), u64)>,
     /// Session fields used for the request (needed to reconcile the response).
     session: SessionRequest,
+    /// Topic ids the request was built with (the desired set's topics resolved
+    /// from metadata at send time). Used by the `UNKNOWN_TOPIC_OR_PARTITION`
+    /// handler to detect a changed topic id (recreated topic) or moved leader
+    /// after a metadata refresh.
+    topic_ids: HashMap<String, uuid::Uuid>,
 }
 
 /// What a per-partition fetch error asks the orchestrator to do.
@@ -78,9 +89,10 @@ struct InFlight {
 pub(crate) enum PartitionErrorAction {
     /// Transient condition: retry after the backoff/unavailable delay.
     Retry,
-    /// Stale topic id (topic deleted and recreated): the broker-side fetch
-    /// session still remembers the old topic id. The response handler discards
-    /// the session and force-refreshes metadata before the next full request.
+    /// Stale topic id (topic deleted and recreated) or a route change after a
+    /// metadata refresh: the broker-side fetch session still remembers the old
+    /// topic id/route. The response handler discards the session and
+    /// force-refreshes metadata before the next full request.
     RetryAfterStaleTopic,
     /// The partition cannot be fetched until the position is changed (e.g.
     /// `auto.offset.reset = none`); the error was queued for the next poll.
@@ -111,6 +123,9 @@ pub(crate) struct Fetcher {
     last_metadata_refresh: Option<Instant>,
     /// Cache of topic-id → name (Fetch v13+ responses omit the name).
     topic_names: HashMap<uuid::Uuid, String>,
+    /// Per-broker count of consecutive responses with an unresolvable topic
+    /// entry carrying partitions (bounds the forced-refresh recovery loop).
+    unresolved_topics: UnresolvedTopicCounter,
     /// Errors that must be surfaced to the caller by the next poll.
     errors: ErrorQueue,
     shutting_down: bool,
@@ -142,6 +157,7 @@ impl Fetcher {
             retry_at: None,
             last_metadata_refresh: None,
             topic_names: HashMap::new(),
+            unresolved_topics: UnresolvedTopicCounter::default(),
             errors: ErrorQueue::new(),
             shutting_down: false,
         };
@@ -177,6 +193,7 @@ impl Fetcher {
         self.close_sessions().await;
         self.state.begin_new_assignment();
         self.retry_at = None;
+        self.unresolved_topics.clear();
         self.errors.clear();
     }
 
@@ -365,6 +382,16 @@ impl Fetcher {
                 "sending fetch request"
             );
             let request = self.build_request(&session).await;
+            // Snapshot the topic ids this request is being built with for the
+            // desired set (including partitions that are unchanged in an
+            // incremental request). The `UNKNOWN_TOPIC_OR_PARTITION` handler
+            // compares these against the metadata after a refresh to detect a
+            // recreated topic or moved leader.
+            let mut request_topic_ids: HashMap<String, uuid::Uuid> = HashMap::new();
+            for p in &desired {
+                self.remember_request_topic_id(&p.topic, &mut request_topic_ids)
+                    .await;
+            }
             let partitions = desired
                 .iter()
                 .map(|p| {
@@ -391,6 +418,7 @@ impl Fetcher {
                         generation,
                         partitions,
                         session,
+                        topic_ids: request_topic_ids,
                     },
                 );
                 sent_any = true;
@@ -562,7 +590,7 @@ impl Fetcher {
                     in_flight.broker, top_code
                 );
                 self.report_error(top_level_fetch_error(top_code));
-            } else if is_stale_topic_error(top_code) {
+            } else if is_stale_topic_id_error(top_code) {
                 // A top-level stale-topic error: `complete()` already forgot the
                 // local session (any non-NONE top-level code clears it), so the
                 // next request is a full one. Force the metadata refresh (not
@@ -620,23 +648,20 @@ impl Fetcher {
         let mut had_error = false;
         let mut retry_needed = false;
         let mut stale_topic_recovery = false;
+        let mut unresolved_entries: Vec<(uuid::Uuid, usize)> = Vec::new();
         let mut responses = response.responses;
         for topic_response in responses.drain(..) {
             let Some(topic) = self.resolve_topic_name(&topic_response).await else {
                 // A response entry we cannot map to a topic name. If it carries
                 // partitions, dropping it silently would swallow the partition
                 // error (and the retry/refresh it must trigger) and could keep a
-                // poisoned fetch session alive forever. Treat it as a stale
-                // topic id: discard the session and force a metadata refresh so
-                // the next full request resolves the current ids.
+                // poisoned fetch session alive forever. Resolve it as a
+                // stale-topic case with a bounded recovery budget: a few
+                // session resets + forced refreshes, then a structured error
+                // instead of an endless forced-refresh loop.
                 if !topic_response.partitions.is_empty() {
-                    warn!(
-                        "Fetch response from {} referenced topic id {} that could not be resolved to a topic name; discarding the fetch session and forcing metadata refresh",
-                        in_flight.broker, topic_response.topic_id
-                    );
-                    had_error = true;
-                    retry_needed = true;
-                    stale_topic_recovery = true;
+                    unresolved_entries
+                        .push((topic_response.topic_id, topic_response.partitions.len()));
                 }
                 continue;
             };
@@ -677,7 +702,13 @@ impl Fetcher {
                 } else {
                     had_error = true;
                     let action = self
-                        .handle_partition_error(&topic, &partition_data, positions)
+                        .handle_partition_error(
+                            in_flight.broker,
+                            &in_flight.topic_ids,
+                            &topic,
+                            &partition_data,
+                            positions,
+                        )
                         .await;
                     match action {
                         PartitionErrorAction::Retry => retry_needed = true,
@@ -687,6 +718,50 @@ impl Fetcher {
                         }
                         PartitionErrorAction::Stalled | PartitionErrorAction::Terminal => {}
                     }
+                }
+            }
+        }
+
+        // A response from this broker that resolved all its topic entries
+        // clears its consecutive-unresolvable counter; a normal empty response
+        // never records or reports anything.
+        if unresolved_entries.is_empty() {
+            self.unresolved_topics.record_resolved(in_flight.broker);
+        } else {
+            match self.unresolved_topics.record_unresolved(in_flight.broker) {
+                UnresolvedTopicAction::Recover => {
+                    // Still within the recovery budget: discard the session and
+                    // force a metadata refresh so the next full request can
+                    // resolve the topic ids.
+                    warn!(
+                        "Fetch response from {} contained {} unresolvable topic entry(ies) with partitions; discarding the fetch session and forcing metadata refresh",
+                        in_flight.broker,
+                        unresolved_entries.len()
+                    );
+                    had_error = true;
+                    retry_needed = true;
+                    stale_topic_recovery = true;
+                }
+                UnresolvedTopicAction::Report => {
+                    // Recovery budget exhausted: surface structured errors and
+                    // fall back to normal backoff instead of forcing another
+                    // refresh/session reset on every response.
+                    for (topic_id, partition_count) in unresolved_entries {
+                        warn!(
+                            "Fetch response from {} referenced unresolvable topic id {} for {} partition(s) after {} recovery attempt(s); reporting to poll",
+                            in_flight.broker,
+                            topic_id,
+                            partition_count,
+                            MAX_UNRESOLVED_TOPIC_RECOVERIES
+                        );
+                        self.report_error(unresolved_topic_response_error(
+                            in_flight.broker,
+                            topic_id,
+                            partition_count,
+                        ));
+                    }
+                    had_error = true;
+                    retry_needed = true;
                 }
             }
         }
@@ -705,10 +780,11 @@ impl Fetcher {
         }
     }
 
-    /// Recover from a stale topic id: discard the broker's incremental fetch
-    /// session (releasing it with a best-effort final-epoch close), force a
-    /// metadata refresh (not debounced) and leave the pipeline ready to send a
-    /// fresh full request that lists every desired partition again.
+    /// Recover from a stale topic id or a stale route: discard the broker's
+    /// incremental fetch session (releasing it with a best-effort final-epoch
+    /// close), force a metadata refresh (not debounced) and leave the pipeline
+    /// ready to send a fresh full request that lists every desired partition
+    /// again.
     ///
     /// The full request is what makes recovery work: the stale session only
     /// remembered the old topic id, so an incremental request with zero changed
@@ -754,6 +830,8 @@ impl Fetcher {
     /// Apply Kafka's per-partition fetch error semantics.
     async fn handle_partition_error(
         &mut self,
+        broker: SocketAddr,
+        request_topic_ids: &HashMap<String, uuid::Uuid>,
         topic: &str,
         partition_data: &PartitionData,
         positions: &mut Positions,
@@ -806,7 +884,7 @@ impl Fetcher {
                 self.report_error(fetch_error(topic, partition, code));
                 PartitionErrorAction::Terminal
             }
-            _ if is_stale_topic_error(code) => {
+            _ if is_stale_topic_id_error(code) => {
                 // Stale topic id: the broker-side fetch session still remembers
                 // the old topic id. A debounced metadata refresh alone is not
                 // enough (an incremental request with zero changed partitions
@@ -817,6 +895,45 @@ impl Fetcher {
                     "Stale-topic fetch error {code} for {topic}/{partition}; discarding the fetch session and forcing metadata refresh"
                 );
                 PartitionErrorAction::RetryAfterStaleTopic
+            }
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION => {
+                // Unlike an explicit stale topic id, UNKNOWN_TOPIC_OR_PARTITION
+                // does not by itself prove that the fetch session is poisoned
+                // (it also covers transient partition/leader conditions). Do
+                // the normal debounced metadata refresh and retry first; only
+                // when the refreshed metadata shows a stale route — the topic
+                // id changed since the request was sent (topic recreated) or
+                // the leader moved away from the broker the request went to —
+                // discard the session and force-refresh before the full retry.
+                let sent_topic_id = request_topic_ids.get(topic).copied();
+                let _ = self.refresh_metadata_debounced().await;
+                let current_topic_id = self
+                    .cluster
+                    .metadata()
+                    .get_topic(topic)
+                    .await
+                    .map(|t| t.topic_id);
+                let current_leader = self
+                    .cluster
+                    .metadata()
+                    .get_partition_leader(topic, partition)
+                    .await;
+                if unknown_topic_or_partition_is_stale_route(
+                    sent_topic_id,
+                    current_topic_id,
+                    current_leader,
+                    broker,
+                ) {
+                    warn!(
+                        "UNKNOWN_TOPIC_OR_PARTITION for {topic}/{partition} after metadata refresh changed the route (topic id {sent_topic_id:?} -> {current_topic_id:?}, leader {current_leader:?} vs broker {broker}); resetting the fetch session"
+                    );
+                    PartitionErrorAction::RetryAfterStaleTopic
+                } else {
+                    debug!(
+                        "UNKNOWN_TOPIC_OR_PARTITION for {topic}/{partition}; metadata refreshed, retrying with backoff"
+                    );
+                    PartitionErrorAction::Retry
+                }
             }
             _ => {
                 // The code is retryable under the central policy. A metadata
@@ -863,10 +980,11 @@ impl Fetcher {
                 Some(name)
             }
             None => {
-                // Unresolvable even after a refresh: the caller treats a
-                // response entry with partitions as a stale-topic error (it
-                // resets the session and forces another refresh) instead of
-                // silently dropping the partitions/errors.
+                // Unresolvable even after a refresh: the caller handles a
+                // response entry with partitions through the bounded
+                // stale-topic recovery counter (a few session resets + forced
+                // refreshes, then a structured error) instead of silently
+                // dropping the partitions/errors or looping forever.
                 debug!("Fetch response referenced unknown topic id {topic_id}");
                 None
             }
@@ -1221,28 +1339,125 @@ fn build_fetch_request(
 // Fetch error classification
 // ===========================================================================
 
-/// Whether a fetch error code means the request or the broker-side fetch
-/// session carried a stale topic id (the topic was deleted and recreated under
-/// the same name, so its topic id changed).
+/// Whether a fetch error code is an explicit stale-topic-id rejection: the
+/// broker rejected the topic id carried by the request or remembered by the
+/// fetch session (the topic was deleted and recreated under the same name, so
+/// its topic id changed).
 ///
-/// Such errors invalidate the broker-side incremental fetch session: the
+/// These errors always invalidate the broker-side incremental fetch session: the
 /// session still remembers the old topic id, so an incremental retry (often
 /// with zero changed partitions) would keep failing with the same error even
 /// after the local metadata was refreshed. The caller discards the session and
 /// retries with a fresh full request that lists every desired partition again.
 ///
-/// `UNKNOWN_TOPIC_OR_PARTITION` is included as well: a deleted/recreating topic
-/// can surface as this code (name-based fetches, or a partition whose topic
-/// metadata is temporarily missing), and starting a fresh full fetch after a
-/// metadata refresh is always safe — the full request re-lists the complete
-/// desired partition set.
-fn is_stale_topic_error(code: KafkaErrorCode) -> bool {
+/// `UNKNOWN_TOPIC_OR_PARTITION` is deliberately NOT in this set: it also covers
+/// transient partition/leader conditions, so it first goes through the normal
+/// debounced metadata refresh and retry, and only resets the session when the
+/// refreshed metadata shows a stale route (see
+/// [`unknown_topic_or_partition_is_stale_route`]).
+fn is_stale_topic_id_error(code: KafkaErrorCode) -> bool {
     matches!(
         code,
-        KafkaErrorCode::UNKNOWN_TOPIC_ID
-            | KafkaErrorCode::INCONSISTENT_TOPIC_ID
-            | KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
+        KafkaErrorCode::UNKNOWN_TOPIC_ID | KafkaErrorCode::INCONSISTENT_TOPIC_ID
     )
+}
+
+/// Whether an `UNKNOWN_TOPIC_OR_PARTITION` fetch error became a stale-route case
+/// after the debounced metadata refresh.
+///
+/// The route is stale when either:
+/// * the topic's current id differs from the id the request was built with
+///   (`Some(old)` -> `Some(new)` means the topic was recreated; `Some(old)` ->
+///   `None` means it disappeared; `None` -> `Some(...)` means it appeared after
+///   the request was sent with a nil/unknown id), or
+/// * the refreshed partition leader is known and is not the broker the request
+///   was sent to (the leader moved while the session still points at the old
+///   broker).
+///
+/// A plain transient condition (same topic id, leader unknown or unchanged)
+/// returns `false`, so the caller keeps the session and uses the ordinary
+/// retry/backoff path.
+fn unknown_topic_or_partition_is_stale_route(
+    sent_topic_id: Option<uuid::Uuid>,
+    current_topic_id: Option<uuid::Uuid>,
+    current_leader: Option<SocketAddr>,
+    sent_broker: SocketAddr,
+) -> bool {
+    sent_topic_id != current_topic_id || current_leader.is_some_and(|leader| leader != sent_broker)
+}
+
+/// What to do with a fetch response entry whose topic id could not be resolved
+/// while it carried partitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnresolvedTopicAction {
+    /// Within the bounded recovery budget: discard the session and force a
+    /// metadata refresh before retrying.
+    Recover,
+    /// Budget exhausted: report a structured error and use normal backoff.
+    Report,
+}
+
+/// Per-broker counter of consecutive fetch responses containing an unresolvable
+/// topic entry with partitions.
+///
+/// The counter bounds the forced-refresh/session-reset loop: the first
+/// [`MAX_UNRESOLVED_TOPIC_RECOVERIES`] responses trigger recovery, after which
+/// the entry is surfaced as a structured error. A response from the same broker
+/// that resolves all its entries clears the counter; normal empty responses
+/// never touch it.
+#[derive(Debug, Default)]
+struct UnresolvedTopicCounter {
+    by_broker: HashMap<SocketAddr, u32>,
+}
+
+impl UnresolvedTopicCounter {
+    fn record_unresolved(&mut self, broker: SocketAddr) -> UnresolvedTopicAction {
+        let attempts = self.by_broker.entry(broker).or_insert(0);
+        *attempts = attempts.saturating_add(1);
+        if *attempts <= MAX_UNRESOLVED_TOPIC_RECOVERIES {
+            UnresolvedTopicAction::Recover
+        } else {
+            UnresolvedTopicAction::Report
+        }
+    }
+
+    fn record_resolved(&mut self, broker: SocketAddr) {
+        self.by_broker.remove(&broker);
+    }
+
+    fn clear(&mut self) {
+        self.by_broker.clear();
+    }
+
+    #[cfg(test)]
+    fn attempts(&self, broker: SocketAddr) -> u32 {
+        self.by_broker.get(&broker).copied().unwrap_or(0)
+    }
+}
+
+/// Structured error for a fetch response entry (nil or unknown topic id, empty
+/// name) that still carried partitions after the bounded recovery attempts.
+fn unresolved_topic_response_error(
+    broker: SocketAddr,
+    topic_id: uuid::Uuid,
+    partitions: usize,
+) -> KafkaError {
+    if topic_id.is_nil() {
+        KafkaError::protocol_kind(
+            ProtocolFailureKind::InvalidData,
+            format!(
+                "fetch response from {broker} carried {partitions} partition(s) for a nil topic id; the topic name and id could not be resolved after metadata refresh"
+            ),
+        )
+    } else {
+        KafkaError::broker(
+            "fetch",
+            KafkaErrorCode::UNKNOWN_TOPIC_ID,
+            format!(
+                "fetch response from {broker} referenced unresolvable topic id {topic_id} for {partitions} partition(s) after metadata refresh"
+            ),
+        )
+    }
 }
 
 // Fetch error classification lives in the central policy
@@ -1370,14 +1585,13 @@ mod tests {
     }
 
     #[test]
-    fn stale_topic_fetch_errors_trigger_session_reset_only_for_stale_topic_codes() {
+    fn explicit_stale_topic_id_errors_reset_the_session_but_unknown_topic_or_partition_does_not() {
         for code in [
             KafkaErrorCode::UNKNOWN_TOPIC_ID,
             KafkaErrorCode::INCONSISTENT_TOPIC_ID,
-            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
         ] {
             assert!(
-                is_stale_topic_error(code),
+                is_stale_topic_id_error(code),
                 "{code} must trigger stale-topic session recovery"
             );
             assert!(
@@ -1386,6 +1600,7 @@ mod tests {
             );
         }
         for code in [
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
             KafkaErrorCode::NONE,
             KafkaErrorCode::NOT_LEADER_OR_FOLLOWER,
             KafkaErrorCode::LEADER_NOT_AVAILABLE,
@@ -1398,10 +1613,145 @@ mod tests {
             KafkaErrorCode::INVALID_FETCH_SESSION_EPOCH,
         ] {
             assert!(
-                !is_stale_topic_error(code),
-                "{code} must not discard a healthy fetch session"
+                !is_stale_topic_id_error(code),
+                "{code} must not unconditionally discard a healthy fetch session"
             );
         }
+        // UNKNOWN_TOPIC_OR_PARTITION is still retried; it just goes through the
+        // debounced-refresh + route-change policy instead of an unconditional
+        // session reset.
+        assert!(KafkaError::broker_code_is_retryable(
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
+        ));
+    }
+
+    #[test]
+    fn unknown_topic_or_partition_only_resets_the_session_on_a_changed_route() {
+        let broker_a: SocketAddr = "127.0.0.1:9092".parse().unwrap();
+        let broker_b: SocketAddr = "127.0.0.1:9093".parse().unwrap();
+        let id = uuid::Uuid::from_u128(0x01);
+        let new_id = uuid::Uuid::from_u128(0x02);
+
+        // Same topic id, same leader: ordinary transient condition -> retry only.
+        assert!(!unknown_topic_or_partition_is_stale_route(
+            Some(id),
+            Some(id),
+            Some(broker_a),
+            broker_a
+        ));
+        // Same topic id, leader unknown: ordinary retry (metadata not there yet).
+        assert!(!unknown_topic_or_partition_is_stale_route(
+            Some(id),
+            Some(id),
+            None,
+            broker_a
+        ));
+        // Leader moved away from the broker the request went to -> stale route.
+        assert!(unknown_topic_or_partition_is_stale_route(
+            Some(id),
+            Some(id),
+            Some(broker_b),
+            broker_a
+        ));
+        // Topic recreated: old id -> new id -> stale route.
+        assert!(unknown_topic_or_partition_is_stale_route(
+            Some(id),
+            Some(new_id),
+            Some(broker_a),
+            broker_a
+        ));
+        // Topic disappeared after the request was sent -> stale route.
+        assert!(unknown_topic_or_partition_is_stale_route(
+            Some(id),
+            None,
+            None,
+            broker_a
+        ));
+        // Request had a nil/unknown id and the topic appeared after refresh ->
+        // stale route.
+        assert!(unknown_topic_or_partition_is_stale_route(
+            None,
+            Some(new_id),
+            Some(broker_a),
+            broker_a
+        ));
+        // Both unknown and no leader -> ordinary retry, not a reset.
+        assert!(!unknown_topic_or_partition_is_stale_route(
+            None, None, None, broker_a
+        ));
+    }
+
+    #[test]
+    fn unresolved_topic_entries_are_bounded_before_reporting_an_error() {
+        let broker_a: SocketAddr = "127.0.0.1:9092".parse().unwrap();
+        let broker_b: SocketAddr = "127.0.0.1:9093".parse().unwrap();
+        let mut counter = UnresolvedTopicCounter::default();
+
+        // First two consecutive unresolvable responses trigger session reset +
+        // forced refresh.
+        assert_eq!(
+            counter.record_unresolved(broker_a),
+            UnresolvedTopicAction::Recover
+        );
+        assert_eq!(counter.attempts(broker_a), 1);
+        assert_eq!(
+            counter.record_unresolved(broker_a),
+            UnresolvedTopicAction::Recover
+        );
+        assert_eq!(counter.attempts(broker_a), 2);
+        // Third and later: report a structured error instead of forcing another
+        // refresh/session reset.
+        assert_eq!(
+            counter.record_unresolved(broker_a),
+            UnresolvedTopicAction::Report
+        );
+        assert_eq!(counter.attempts(broker_a), 3);
+        assert_eq!(
+            counter.record_unresolved(broker_a),
+            UnresolvedTopicAction::Report
+        );
+
+        // The budget is per broker.
+        assert_eq!(counter.attempts(broker_b), 0);
+        assert_eq!(
+            counter.record_unresolved(broker_b),
+            UnresolvedTopicAction::Recover
+        );
+
+        // A resolved response from a broker clears only that broker's budget.
+        counter.record_resolved(broker_a);
+        assert_eq!(counter.attempts(broker_a), 0);
+        assert_eq!(
+            counter.record_unresolved(broker_a),
+            UnresolvedTopicAction::Recover
+        );
+        assert_eq!(counter.attempts(broker_b), 1);
+
+        // A new assignment clears all budgets.
+        counter.clear();
+        assert_eq!(counter.attempts(broker_a), 0);
+        assert_eq!(counter.attempts(broker_b), 0);
+    }
+
+    #[test]
+    fn unresolved_topic_response_errors_are_structured() {
+        let broker: SocketAddr = "127.0.0.1:9092".parse().unwrap();
+        // A known-but-unresolvable topic id is a structured broker error carrying
+        // UNKNOWN_TOPIC_ID (retryable), not a protocol decode error.
+        let error = unresolved_topic_response_error(broker, uuid::Uuid::from_u128(0x01), 2);
+        assert_eq!(error.broker_code(), Some(KafkaErrorCode::UNKNOWN_TOPIC_ID));
+        assert!(error.is_retryable());
+        let text = error.to_string();
+        assert!(text.contains("unresolvable topic id"), "{text}");
+        assert!(text.contains("2 partition"), "{text}");
+
+        // A nil topic id (neither name nor id resolved) is a structured protocol
+        // error.
+        let error = unresolved_topic_response_error(broker, uuid::Uuid::nil(), 1);
+        let text = error.to_string();
+        assert!(text.contains("nil topic id"), "{text}");
+        assert!(text.contains("1 partition"), "{text}");
+        assert!(error.broker_code().is_none());
     }
 
     #[test]

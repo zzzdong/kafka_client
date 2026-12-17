@@ -38,6 +38,26 @@
 //!   whose client is pinned to the old topic id must succeed after the in-send
 //!   metadata refresh and topic-id re-resolution, and the record must be
 //!   readable from the recreated topic.
+//! * `m1_group_subscribe_surfaces_retryable_error_when_topic_stays_missing` —
+//!   a group consumer on a client pinned to a deleted topic's old id must get
+//!   a retryable `GroupError` (original broker code, not `Protocol(InvalidData)`)
+//!   when the stale OffsetFetch retry budget is exhausted during a rebuild
+//!   window; the code-preserving behaviour is also unit-tested.
+//! * `m2_producer_retry_tree_refreshes_until_recreated_topic_appears` — with
+//!   the default (unbounded) retries, a `send()` started while the topic is
+//!   deleted must stay pending (retrying and refreshing metadata) and complete
+//!   once the same-name topic is recreated later.
+//! * `m4_offset_commit_refreshes_stale_topic_id_after_recreate` — an explicit
+//!   group commit from a client pinned to the old topic id must refresh
+//!   metadata, rebuild the OffsetCommit request with the new topic id and
+//!   commit the current delivered position; the admin offset lookup verifies
+//!   the stored offset.
+//!
+//! M3 (bounded `UNKNOWN_TOPIC_OR_PARTITION` handling and unresolved-response
+//! recovery) is covered by the L2 scenario plus the `fetcher` unit tests: the
+//! `UNKNOWN_TOPIC_OR_PARTITION` route-change predicate and the bounded
+//! `UnresolvedTopicCounter` are pure and unit-tested; L2 exercises the real
+//! stale-session recovery path end to end.
 //!
 //! All tests use unique topic/group names, delete the topic and groups at the
 //! end, and poll for metadata propagation instead of assuming fixed sleeps. The
@@ -1161,6 +1181,546 @@ async fn l3_producer_single_send_self_heals_after_topic_recreate() {
         cleanup_topic_and_groups(&admin_client, &topic, &[&group_read]).await;
 
         println!("  PASS L3 producer single-send stale-topic-id self-heal");
+    })
+    .await;
+}
+
+// ============================================================================
+// M1: group subscribe() keeps the broker error code when the topic stays missing
+// ============================================================================
+
+#[tokio::test]
+async fn m1_group_subscribe_surfaces_retryable_error_when_topic_stays_missing() {
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::SINGLE_NODE).await;
+        let admin_client = build_test_client().await;
+
+        let topic = unique("tc-fi-m1-missing");
+        let group = unique("cg-fi-m1-missing");
+        common::create_topic(&admin_client, &topic, 1).await;
+
+        // Pinned metadata TTL: the client keeps the old topic id/partitions in
+        // its cache, so the leader-side assignment still includes the topic even
+        // after the topic disappeared on the broker.
+        let stale_client =
+            build_client_with_metadata_ttl("fi-m1-stale-consumer", PINNED_METADATA_TTL).await;
+        let old_topic_id = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("stale client must have cached the old topic metadata");
+        println!("  M1: pinned client holds old topic id {old_topic_id}");
+
+        // Delete the topic and leave it missing: the stale client's metadata is
+        // never refreshed by the admin client, so subscribe() reaches OffsetFetch
+        // with the old id and the bounded stale retries exhaust while the topic
+        // stays absent.
+        delete_topic_and_wait(&admin_client, &topic).await;
+        assert_eq!(
+            stale_client
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id),
+            Some(old_topic_id),
+            "the pinned client must still hold the old topic id before subscribe()"
+        );
+
+        let mut consumer = stale_client
+            .consumer(common::consumer_config(&group, AutoOffsetReset::Earliest))
+            .expect("failed to create M1 group consumer");
+        let subscribe_result = tokio::time::timeout(
+            Duration::from_secs(20),
+            consumer.subscribe(vec![topic.clone()]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("M1: subscribe() did not return within 20s"));
+
+        let error = match subscribe_result {
+            Err(error) => error,
+            Ok(()) => panic!(
+                "M1: subscribe() unexpectedly succeeded for a topic that stayed missing"
+            ),
+        };
+        match &error {
+            kafka_client::KafkaError::GroupError {
+                group_id,
+                error: code,
+            } => {
+                println!(
+                    "  M1: subscribe() returned GroupError for group '{group_id}': {code} (retryable={})",
+                    code.is_retriable()
+                );
+                assert_eq!(group_id, &group);
+                assert!(
+                    code.is_retriable(),
+                    "M1: the stale-topic GroupError must stay retryable, got {code}"
+                );
+                assert!(
+                    matches!(
+                        *code,
+                        KafkaErrorCode::UNKNOWN_TOPIC_ID
+                            | KafkaErrorCode::INCONSISTENT_TOPIC_ID
+                            | KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
+                    ),
+                    "M1: expected the original stale-topic broker code, got {code}"
+                );
+            }
+            other => panic!(
+                "M1: expected a retryable GroupError preserving the broker code (not Protocol(InvalidData)), got {other:?}"
+            ),
+        }
+
+        // The stale OffsetFetch retries refreshed metadata at least once, so the
+        // pinned cache no longer holds the deleted topic's old id.
+        let cached_after = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id);
+        println!("  M1: pinned client topic id after failed subscribe(): {cached_after:?}");
+        assert_ne!(
+            cached_after,
+            Some(old_topic_id),
+            "M1: the stale-topic retries must have refreshed metadata"
+        );
+
+        if let Err(error) = consumer.close().await {
+            eprintln!("  cleanup: M1 consumer.close() failed: {error}");
+        }
+        cleanup_topic_and_groups(&admin_client, &topic, &[&group]).await;
+        println!("  PASS M1 subscribe() surfaces a retryable GroupError when the topic stays missing");
+    })
+    .await;
+}
+
+// ============================================================================
+// M2: producer retry tree keeps refreshing until the recreated topic appears
+// ============================================================================
+
+#[tokio::test]
+async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::SINGLE_NODE).await;
+        let admin_client = build_test_client().await;
+
+        let topic = unique("tc-fi-m2-producer");
+        let group_read = unique("cg-fi-m2-reader");
+        common::create_topic(&admin_client, &topic, 1).await;
+
+        // Pinned metadata TTL: the client caches the old topic id.
+        let stale_client =
+            build_client_with_metadata_ttl("fi-m2-stale-producer", PINNED_METADATA_TTL).await;
+        // Default retries (`i32::MAX`): the in-send retry tree keeps retrying
+        // (refreshing metadata before each attempt) until the delivery deadline.
+        let producer = stale_client
+            .producer(
+                ProducerConfig::new()
+                    .with_linger(1)
+                    .with_timeout(5_000)
+                    .with_delivery_timeout(15_000),
+            )
+            .await
+            .expect("failed to create M2 producer");
+
+        // 1. Old record caches the OLD topic id in the pinned client.
+        let old_meta = producer
+            .send(ProducerRecord::new(
+                topic.clone(),
+                bytes::Bytes::from("old-0"),
+            ))
+            .await
+            .expect("failed to produce the old record");
+        assert_eq!(old_meta.offset, 0);
+        let old_topic_id = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("stale client must have cached the old topic metadata");
+        println!("  M2: cached old topic id {old_topic_id}");
+
+        // 2. Delete the topic and leave it missing. The in-flight send must keep
+        //    retrying (and refreshing metadata) instead of failing fast.
+        delete_topic_and_wait(&admin_client, &topic).await;
+        let mut send = Box::pin(producer.send(ProducerRecord::new(
+            topic.clone(),
+            bytes::Bytes::from("new-after-recreate"),
+        )));
+        match tokio::time::timeout(Duration::from_millis(800), &mut send).await {
+            Err(_) => println!(
+                "  M2: send still pending after 800ms while the topic is missing (expected)"
+            ),
+            Ok(result) => {
+                panic!("M2: send completed/failed while the topic was still missing: {result:?}")
+            }
+        }
+
+        // 3. Recreate the same-name topic. The retry loop must pick up the new
+        //    topic id on its next metadata refresh and complete the SAME send.
+        create_topic_retry(&admin_client, &topic, 1).await;
+        let new_topic_id = admin_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("admin client must see the recreated topic");
+        assert_ne!(new_topic_id, old_topic_id);
+        println!("  M2: recreated topic id {new_topic_id}");
+
+        let meta = tokio::time::timeout(Duration::from_secs(20), &mut send)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("M2: send did not complete within 20s after the topic was recreated")
+            })
+            .unwrap_or_else(|error| {
+                panic!("M2: send failed after the topic was recreated: {error:?}")
+            });
+        drop(send);
+        assert_eq!(meta.topic, topic);
+        assert_eq!(meta.partition, 0);
+        assert!(
+            meta.offset >= 0,
+            "M2: acknowledged offset must be non-negative, got {}",
+            meta.offset
+        );
+        assert_eq!(
+            stale_client
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id),
+            Some(new_topic_id),
+            "M2: metadata must show the recreated topic id after the send self-heals"
+        );
+        println!(
+            "  M2: send self-healed once the topic appeared; record at (0, {})",
+            meta.offset
+        );
+
+        // 4. The record must be readable from the recreated topic.
+        let expected = BTreeSet::from([(meta.partition, meta.offset)]);
+        let consumed = consume_exactly(
+            &admin_client,
+            &group_read,
+            &topic,
+            &expected,
+            "M2 recreated-topic consumption",
+        )
+        .await;
+        println!("  M2: consumer read {consumed:?}");
+
+        drop(producer);
+        cleanup_topic_and_groups(&admin_client, &topic, &[&group_read]).await;
+        println!("  PASS M2 producer retry tree waits for the recreated topic");
+    })
+    .await;
+}
+
+// ============================================================================
+// M4: explicit OffsetCommit refreshes a stale topic id after a recreate
+// ============================================================================
+
+#[tokio::test]
+async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::SINGLE_NODE).await;
+        let admin_client = build_test_client().await;
+
+        let topic = unique("tc-fi-m4-commit");
+        let group = unique("cg-fi-m4-commit");
+        common::create_topic(&admin_client, &topic, 1).await;
+
+        // Pinned metadata TTL: the consumer client keeps the old topic id until
+        // an error-driven refresh happens.
+        let stale_client =
+            build_client_with_metadata_ttl("fi-m4-stale-consumer", PINNED_METADATA_TTL).await;
+        let old_topic_id = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("stale client must have cached the old topic metadata");
+
+        // Four old records are separate single-record batches; with
+        // `max.poll.records = 1`, one delivered record leaves more batches
+        // buffered in the fetcher, so no background fetch is scheduled while the
+        // topic is deleted/recreated and the client metadata stays stale at
+        // commit time.
+        let old_expected = produce_records(&admin_client, &topic, "old", 4).await;
+        assert_eq!(
+            old_expected,
+            BTreeSet::from([(0, 0), (0, 1), (0, 2), (0, 3)])
+        );
+
+        let mut consumer = stale_client
+            .consumer(
+                common::consumer_config(&group, AutoOffsetReset::Earliest)
+                    .with_max_poll_records(1)
+                    .with_auto_commit(false),
+            )
+            .expect("failed to create M4 group consumer");
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            consumer.subscribe(vec![topic.clone()]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("M4: subscribe() did not return within 20s"))
+        .unwrap_or_else(|error| panic!("M4: subscribe() failed: {error}"));
+
+        // Deliver exactly one old record (offset 0); the delivered position is 1.
+        let mut delivered: Vec<(i32, i64)> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match consumer.poll_timeout(Duration::from_millis(500)).await {
+                Ok(batch) => {
+                    for record in batch {
+                        delivered.push((record.partition, record.offset));
+                    }
+                }
+                Err(error) => panic!("M4: poll failed before the recreate: {error}"),
+            }
+            if !delivered.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "M4: no old record was delivered within 20s"
+            );
+        }
+        assert_eq!(
+            delivered,
+            vec![(0, 0)],
+            "M4: max.poll.records=1 must deliver exactly the first old record"
+        );
+        println!("  M4: delivered {delivered:?} (delivered position 1, more batches buffered)");
+
+        // Delete + same-name recreate + produce new records. Because the fetcher
+        // has buffered old records, it schedules no fetch during this window, so
+        // the pinned client metadata still holds the OLD topic id.
+        delete_topic_and_wait(&admin_client, &topic).await;
+        create_topic_retry(&admin_client, &topic, 1).await;
+        let new_topic_id = admin_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("admin client must see the recreated topic");
+        assert_ne!(new_topic_id, old_topic_id);
+        let new_expected = produce_records(&admin_client, &topic, "new", 2).await;
+        assert_eq!(new_expected, BTreeSet::from([(0, 0), (0, 1)]));
+        assert_eq!(
+            stale_client
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id),
+            Some(old_topic_id),
+            "M4: the consumer client must still hold the old topic id at commit time"
+        );
+
+        // Explicit commit from the stale client: the first OffsetCommit carries
+        // the old topic id and is rejected with UNKNOWN_TOPIC_ID; the fix must
+        // refresh metadata, rebuild the request with the new id and commit the
+        // current delivered position (1) against the recreated topic id.
+        tokio::time::timeout(Duration::from_secs(15), consumer.offsets().commit())
+            .await
+            .unwrap_or_else(|_| panic!("M4: commit did not return within 15s"))
+            .unwrap_or_else(|error| {
+                panic!("M4: explicit commit with a stale topic id failed: {error:?}")
+            });
+        let cached_after_commit = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id);
+        println!(
+            "  M4: commit succeeded; stale client topic id after commit: {cached_after_commit:?}"
+        );
+        assert_eq!(
+            cached_after_commit,
+            Some(new_topic_id),
+            "M4: the stale-topic commit path must refresh metadata to the new topic id"
+        );
+
+        // The admin offset lookup resolves the committed offset through the
+        // recreated topic's id: the delivered position (1) must be stored.
+        let offsets = admin_client
+            .admin()
+            .fetch_group_offsets(&group)
+            .await
+            .expect("M4: fetch_group_offsets failed");
+        assert!(
+            offsets.errors.is_empty(),
+            "M4: admin offset fetch reported errors: {:?}",
+            offsets.errors
+        );
+        let committed = offsets
+            .offsets
+            .iter()
+            .find(|o| o.topic == topic && o.partition == 0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "M4: committed offset for {topic}/0 was not found: {:?}",
+                    offsets.offsets
+                )
+            });
+        assert_eq!(
+            committed.committed_offset, 1,
+            "M4: the delivered position 1 must be committed to the recreated topic id"
+        );
+        println!(
+            "  M4: admin verified committed offset {} for {topic}/0",
+            committed.committed_offset
+        );
+
+        if let Err(error) = consumer.close().await {
+            eprintln!("  cleanup: M4 consumer.close() failed: {error}");
+        }
+        cleanup_topic_and_groups(&admin_client, &topic, &[&group]).await;
+        println!("  PASS M4 explicit OffsetCommit refreshes a stale topic id");
+    })
+    .await;
+}
+
+// ============================================================================
+// M4 (failure path): commit keeps the original broker error code when the topic
+// stays missing after the bounded stale-topic retries
+// ============================================================================
+
+#[tokio::test]
+async fn m4_offset_commit_preserves_broker_error_when_topic_stays_missing() {
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::SINGLE_NODE).await;
+        let admin_client = build_test_client().await;
+
+        let topic = unique("tc-fi-m4-missing");
+        let group = unique("cg-fi-m4-missing");
+        common::create_topic(&admin_client, &topic, 1).await;
+
+        let stale_client =
+            build_client_with_metadata_ttl("fi-m4-missing-consumer", PINNED_METADATA_TTL).await;
+        let old_topic_id = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("stale client must have cached the old topic metadata");
+
+        // Same buffered-records setup as the success test: deliver one record
+        // (position 1) and keep the pinned metadata stale at commit time.
+        let old_expected = produce_records(&admin_client, &topic, "old", 4).await;
+        assert_eq!(old_expected.len(), 4);
+        let mut consumer = stale_client
+            .consumer(
+                common::consumer_config(&group, AutoOffsetReset::Earliest)
+                    .with_max_poll_records(1)
+                    .with_auto_commit(false),
+            )
+            .expect("failed to create M4-missing group consumer");
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            consumer.subscribe(vec![topic.clone()]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("M4-missing: subscribe() did not return within 20s"))
+        .unwrap_or_else(|error| panic!("M4-missing: subscribe() failed: {error}"));
+
+        let mut delivered: Vec<(i32, i64)> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match consumer.poll_timeout(Duration::from_millis(500)).await {
+                Ok(batch) => {
+                    for record in batch {
+                        delivered.push((record.partition, record.offset));
+                    }
+                }
+                Err(error) => panic!("M4-missing: poll failed before the delete: {error}"),
+            }
+            if !delivered.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "M4-missing: no old record was delivered within 20s"
+            );
+        }
+        assert_eq!(delivered, vec![(0, 0)]);
+
+        // Delete the topic and leave it missing: the commit must not loop
+        // forever and must not swallow the broker error.
+        delete_topic_and_wait(&admin_client, &topic).await;
+        assert_eq!(
+            stale_client
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id),
+            Some(old_topic_id),
+            "M4-missing: the consumer client must still hold the old topic id at commit time"
+        );
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(15), consumer.offsets().commit())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "M4-missing: commit did not return within 15s; stale-topic retries must be bounded"
+                )
+            });
+        let elapsed = started.elapsed();
+        let error = match result {
+            Err(error) => error,
+            Ok(()) => panic!(
+                "M4-missing: commit unexpectedly succeeded for a topic that stayed missing"
+            ),
+        };
+        match &error {
+            kafka_client::KafkaError::OffsetCommitError(code) => {
+                println!(
+                    "  M4-missing: commit failed with OffsetCommitError({code}) after {elapsed:?}"
+                );
+                assert_ne!(*code, KafkaErrorCode::NONE);
+                assert!(
+                    matches!(
+                        *code,
+                        KafkaErrorCode::UNKNOWN_TOPIC_ID
+                            | KafkaErrorCode::INCONSISTENT_TOPIC_ID
+                            | KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
+                            | KafkaErrorCode::INVALID_TOPIC_EXCEPTION
+                    ),
+                    "M4-missing: expected the original broker topic error code, got {code}"
+                );
+            }
+            other => panic!(
+                "M4-missing: expected OffsetCommitError preserving the broker code, got {other:?}"
+            ),
+        }
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "M4-missing: stale-topic commit retries must be bounded, took {elapsed:?}"
+        );
+
+        let cached_after = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id);
+        println!("  M4-missing: cached topic id after the failed commit: {cached_after:?}");
+        assert_ne!(
+            cached_after,
+            Some(old_topic_id),
+            "M4-missing: the stale-topic commit path must have refreshed metadata"
+        );
+
+        if let Err(error) = consumer.close().await {
+            eprintln!("  cleanup: M4-missing consumer.close() failed: {error}");
+        }
+        cleanup_topic_and_groups(&admin_client, &topic, &[&group]).await;
+        println!(
+            "  PASS M4-missing commit preserves the original broker error when the topic stays missing"
+        );
     })
     .await;
 }
