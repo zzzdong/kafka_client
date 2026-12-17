@@ -853,7 +853,7 @@ async fn test_admin_reset_group_offsets() {
 /// a topic ID that cannot be resolved must never turn into a synthetic
 /// `unknown-<uuid>` topic.
 ///
-/// The unit tests in `src/admin.rs` cover the response-extraction path
+/// The unit tests under `src/admin/` cover the response-extraction path
 /// directly; this test exercises the live path and asserts that a normal
 /// lookup is complete and that any error entry carries a real error code
 /// instead of a placeholder topic name.
