@@ -1,5 +1,10 @@
 # 健壮性与安全
 
+> **状态（2026-12-17，0.8.1 `c2259cf`）**：R-01/R-02/R-04/R-05/R-09（含子集）与
+> P-01/P-02/P-03 已修复；R-03 已修 EC/常量时间比较（SND_SEQ 待补）；R-10 已加参数上限；
+> R-08 仅修复证书错误上报（mTLS 严格校验留给 0.9）。R-06/R-07 仍 Open。
+> 详见 [README.md](README.md#081-修复记录commit-c2259cf)。
+
 ## R-01 协议解码多处无边界检查，可 panic
 
 **严重级别**：P1　**置信度**：已确认
@@ -195,4 +200,3 @@ DescribeConfigs v1–3 等旧版本受影响。
 [:196](../../../kafka-client-protocol-core/src/record_batch.rs#L196)），
 声明压缩会生成非法 batch。消费端 Snappy 使用 `snap::raw`，而 Kafka
 惯用 xerial framing（需抓包/构造用例确认）。
-

@@ -68,19 +68,19 @@
 | C-10 | P0 | CI/README 的 MSRV 与版本已过期（会直接红） | 已确认 | Fixed |
 | C-11 | P1 | SendBatch 失败不可观测，pending 与 records 可错位 | 已确认 | 部分修复（对齐） |
 | C-12 | P1 | `with_linger(0)` 使后台任务 panic | 已确认 | Fixed |
-| R-01 | P1 | 协议解码多处无边界检查，可 panic | 已确认 | Open |
-| R-02 | P1 | record batch 解压炸弹 + `Vec::with_capacity` OOM | 已确认 | Open |
-| R-03 | P1 | GSS_WRAP 的 EC 可越界切片且非常量时间比较 | 已确认 | Open |
-| R-04 | P1 | keytab 多 enctype 时按错误长度解密可 panic | 部分确认 | Open |
-| R-05 | P1 | KDC 连接与读写无超时 | 已确认 | Open |
+| R-01 | P1 | 协议解码多处无边界检查，可 panic | 已确认 | Fixed (0.8.1) |
+| R-02 | P1 | record batch 解压炸弹 + `Vec::with_capacity` OOM | 已确认 | Fixed (0.8.1) |
+| R-03 | P1 | GSS_WRAP 的 EC 可越界切片且非常量时间比较 | 已确认 | 部分修复（EC/ct_eq；SND_SEQ 待补） |
+| R-04 | P1 | keytab 多 enctype 时按错误长度解密可 panic | 部分确认 | Fixed (0.8.1) |
+| R-05 | P1 | KDC 连接与读写无超时 | 已确认 | Fixed (0.8.1) |
 | R-06 | P1 | SASL PLAIN 允许明文传输，无门禁 | 已确认 | Open |
 | R-07 | P1 | 凭据/密钥 Debug 泄漏，缺少 zeroize | 已确认 | Open |
-| R-08 | P1 | TLS 忽略 native certs 错误；mTLS 半配置静默降级 | 已确认 | Open |
-| R-09 | P1 | Kerberos 未校验 AS-REP/TGS-REP nonce 与 sname | 已确认 | Open |
-| R-10 | P1 | SCRAM 迭代次数无上限，无 channel binding | 已确认 | Open |
-| P-01 | P1 | derive 的 tagged field 编码生成坏帧 | 已确认（潜伏） | Open |
-| P-02 | P1 | `default = ...` 属性整体失效 | 已确认 | Open |
-| P-03 | P1 | 旧版可空 String/Bytes 误按 i32 判定 | 已确认（旧 broker） | Open |
+| R-08 | P1 | TLS 忽略 native certs 错误；mTLS 半配置静默降级 | 已确认 | 部分修复（错误上报；mTLS 严格校验 0.9） |
+| R-09 | P1 | Kerberos 未校验 AS-REP/TGS-REP nonce 与 sname | 已确认 | Fixed (0.8.1) |
+| R-10 | P1 | SCRAM 迭代次数无上限，无 channel binding | 已确认 | 部分修复（上限；channel binding 待定） |
+| P-01 | P1 | derive 的 tagged field 编码生成坏帧 | 已确认（潜伏） | Fixed (0.8.1) |
+| P-02 | P1 | `default = ...` 属性整体失效 | 已确认 | Fixed (0.8.1) |
+| P-03 | P1 | 旧版可空 String/Bytes 误按 i32 判定 | 已确认（旧 broker） | Fixed (0.8.1) |
 | P-04 | P2 | `Option<T>` 的 size/decode 编解码不对称 | 部分确认（潜伏） | Open |
 | P-05 | P2 | `with_compression` 无编码实现；Snappy framing 疑不兼容 | 部分确认 | Open |
 
@@ -138,3 +138,20 @@ C-01 ~ C-10 已在基线提交之后修复；C-11 的 pending/records 对齐与 
 - 内网 SASL/PLAIN Kafka（10.2.161.150）用于验证普通 produce/consume 与
   acks=0；该 broker 的事务 produce 即使使用 Java 官方客户端也会挂起，
   因此 EOS 验证改在本地 Kafka 完成。
+
+
+## 0.8.1 修复记录（commit `c2259cf`）
+
+协议与安全子集已随 0.8.1 发布（本地 tag `v0.8.1`，未推送/未 publish）：
+
+| 范围 | 提交 |
+|---|---|
+| 协议健壮性（R-01/R-02）与 P-01/P-02/P-03 | `ffb19dc` |
+| Kerberos/GSS/SCRAM/TLS 安全（R-03/R-04/R-05/R-08 错误上报/R-09/R-10 上限） | `d5b6e26` |
+| 版本与 CHANGELOG | `c2259cf` |
+
+验证：`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace` 全部通过；
+另在本地 Kafka 4.4（PLAINTEXT）回归了普通 produce/consume、acks=0 与事务 commit。
+
+后续 0.9 继续：R-06（PLAIN 门禁）、R-07（凭据 zeroize/脱敏）、R-03 的 SND_SEQ、
+R-08 的 mTLS 严格校验、R-10 的 channel binding、C-11 的失败可观测性，以及 P2 架构改造。
