@@ -1,19 +1,26 @@
-//! Internal consumer types — shared between the unified background task
-//! and the public Consumer facade.
+//! Internal consumer types — shared between the background orchestrator and the
+//! public `Consumer` facade.
+//!
+//! The delivery path is pull-based: the facade sends a [`ConsumerCommand::Poll`]
+//! and the orchestrator answers it with at most `max_records` records. This
+//! removes the internal record queue entirely, so a `seek()` can invalidate
+//! pending data deterministically and a poll can never return more records than
+//! `max_poll_records`.
 
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::error::Result;
-use crate::protocol::FetchRequest;
+use crate::protocol::{FetchRequest, FetchResponse};
 use kafka_client_protocol::RecordBatch;
 
 // ---------------------------------------------------------------------------
 // Modes
 // ---------------------------------------------------------------------------
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConsumerMode {
     /// No consumer group — fetch all assigned partitions directly
     Direct,
@@ -22,7 +29,7 @@ pub(crate) enum ConsumerMode {
 }
 
 // ---------------------------------------------------------------------------
-// Commands sent via mpsc to the background task
+// Commands sent via mpsc to the background orchestrator
 // ---------------------------------------------------------------------------
 pub(crate) enum ConsumerCommand {
     /// Subscribe to topics (group mode: join group; direct mode: get all partitions)
@@ -38,21 +45,41 @@ pub(crate) enum ConsumerCommand {
         partitions: Vec<i32>,
         reply: Option<oneshot::Sender<Result<()>>>,
     },
-    /// Manually set offset for a partition
+    /// Set the next fetch offset of a partition.
+    ///
+    /// A `reply` (used by `seek_and_wait`) is resolved once the in-flight fetch
+    /// for that partition has been invalidated and its buffered records dropped.
+    /// A negative offset is rejected.
     Seek {
         topic: String,
         partition: i32,
         offset: i64,
+        reply: Option<oneshot::Sender<Result<()>>>,
     },
-    /// Commit current offsets (group mode only)
+    /// Ask for up to `max_records` records.
+    ///
+    /// * `timeout = None` waits indefinitely.
+    /// * `timeout = Some(d)` answers with an empty vector after `d`.
+    Poll {
+        max_records: usize,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<Vec<ConsumerRecord>>>,
+    },
+    /// Non-blocking poll: answer immediately from the local buffers (or with an
+    /// empty batch), without waiting for data or network I/O.
+    TryPoll {
+        max_records: usize,
+        reply: oneshot::Sender<Result<Vec<ConsumerRecord>>>,
+    },
+    /// Commit current (delivered) offsets (group mode only)
     Commit { reply: oneshot::Sender<Result<()>> },
-    /// Get current offset for a partition
+    /// Get the next fetch offset for a partition
     GetOffset {
         topic: String,
         partition: i32,
         reply: oneshot::Sender<Option<i64>>,
     },
-    /// Set offset for a partition (internal use)
+    /// Set the next fetch offset for a partition (internal use / fast-forward)
     SetOffset {
         topic: String,
         partition: i32,
@@ -60,10 +87,6 @@ pub(crate) enum ConsumerCommand {
     },
     /// Send a heartbeat (group mode only)
     Heartbeat { reply: oneshot::Sender<Result<()>> },
-    /// Signal that the consumer has started polling (triggers fetching to begin).
-    /// Fetches are NOT started automatically on partition assignment — they wait
-    /// for this command to avoid buffering records before any receiver is ready.
-    StartPolling,
     /// Leave the consumer group
     Leave { reply: oneshot::Sender<Result<()>> },
     /// Get current partition assignment
@@ -76,14 +99,9 @@ pub(crate) enum ConsumerCommand {
         reply: oneshot::Sender<(i32, String)>,
     },
     /// Shutdown the background task. When `done` is set it is resolved after
-    /// the final offset commit and group leave have completed.
+    /// the final offset commit, group leave, fetch-session close and task
+    /// teardown have completed.
     Shutdown { done: Option<oneshot::Sender<()>> },
-    /// Record that records up to the given positions have been returned to
-    /// the caller. Auto-commit and close-time commit only ever publish these
-    /// positions, never the prefetch position.
-    MarkDelivered {
-        offsets: HashMap<String, HashMap<i32, i64>>,
-    },
     /// Unsubscribe from all topics (direct mode: clear assignment;
     /// group mode: also leave the group)
     Unsubscribe { reply: oneshot::Sender<Result<()>> },
@@ -98,6 +116,28 @@ pub(crate) struct FetchParams {
     pub min_bytes: i32,
     pub max_bytes: i32,
     pub partition_max_bytes: i32,
+    /// 0 = read_uncommitted, 1 = read_committed (FetchRequest v4+).
+    pub isolation_level: i8,
+}
+
+// ---------------------------------------------------------------------------
+// Fetch pipeline messages
+// ---------------------------------------------------------------------------
+
+/// A fetch request handed to the background fetch manager.
+pub(crate) struct FetchRequestTask {
+    /// Unique id of this request; the response is reported back under this id so
+    /// per-partition request epochs can be validated.
+    pub id: u64,
+    pub broker: SocketAddr,
+    pub request: FetchRequest,
+}
+
+/// Result of a single fetch request handed back to the orchestrator.
+pub(crate) struct FetchOutcome {
+    pub id: u64,
+    pub broker: SocketAddr,
+    pub result: Result<FetchResponse>,
 }
 
 // ---------------------------------------------------------------------------
@@ -180,27 +220,6 @@ impl RecordBatchCursor {
     }
 }
 
-/// Result of a single partition's fetch from a background task.
-pub(crate) struct CompletedFetch {
-    pub(crate) topic: String,
-    pub(crate) topic_id: uuid::Uuid,
-    pub(crate) partition: i32,
-    pub(crate) error_code: i16,
-    pub(crate) records: Option<RecordBatch>,
-    /// Fetch generation at the time the request was sent; stale responses are
-    /// discarded after a seek/rebalance.
-    pub(crate) generation: u64,
-}
-
-/// A fetch-request task sent to the background fetch manager.
-pub(crate) struct FetchRequestTask {
-    pub(crate) broker_addr: SocketAddr,
-    pub(crate) request: FetchRequest,
-    /// The partitions included in this request (for error reporting).
-    pub(crate) partitions: Vec<(String, i32)>,
-    pub(crate) generation: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +250,14 @@ mod tests {
 
         assert_eq!(cursor.next().expect("record 100").offset, 100);
         assert_eq!(cursor.next().expect("record 101").offset, 101);
+    }
+
+    #[test]
+    fn exhausted_cursor_reports_completion() {
+        let batch = batch_with_offsets(0, 1);
+        let mut cursor = RecordBatchCursor::new("t".to_string(), 0, batch, 0);
+        assert!(!cursor.is_exhausted());
+        assert!(cursor.next().is_some());
+        assert!(cursor.is_exhausted());
     }
 }

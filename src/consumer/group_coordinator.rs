@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::interval;
 use tracing::{debug, warn};
 
@@ -39,7 +39,11 @@ pub(crate) enum GroupCommand {
         previous_assignment: HashMap<String, Vec<i32>>,
     },
     /// Leave the group (stop heartbeat, orchestrator handles the Leave RPC).
-    Leave,
+    ///
+    /// The optional reply is resolved once the coordinator has reset its
+    /// membership state, so the orchestrator can order a subsequent `Join`
+    /// after it.
+    Leave { reply: Option<oneshot::Sender<()>> },
     /// Shut down the coordinator task.
     Shutdown,
 }
@@ -59,15 +63,44 @@ pub(crate) enum GroupEvent {
     FatalError(KafkaError),
 }
 
+/// How long `shutdown` waits for the coordinator task to stop.
+const COORDINATOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(crate) struct GroupCoordinatorHandle {
     pub cmd_tx: mpsc::UnboundedSender<GroupCommand>,
-    #[allow(dead_code)]
     pub join_handle: tokio::task::JoinHandle<()>,
 }
 
 impl GroupCoordinatorHandle {
+    /// Ask the coordinator to stop heartbeating and reset its membership state.
+    ///
+    /// Waits (bounded) until the command was processed, so a `Join` sent
+    /// afterwards is guaranteed to see the reset state.
+    pub async fn leave(&self) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(GroupCommand::Leave { reply: Some(tx) })
+            .is_err()
+        {
+            return false;
+        }
+        tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .is_ok()
+    }
+
+    /// Ask the coordinator to stop and wait (bounded) for its task to finish.
+    ///
+    /// A blocking JoinGroup/Heartbeat RPC can outlive the timeout; in that case
+    /// the task is detached instead of blocking `close()` forever.
     pub async fn shutdown(self) {
         let _ = self.cmd_tx.send(GroupCommand::Shutdown);
+        match tokio::time::timeout(COORDINATOR_SHUTDOWN_TIMEOUT, self.join_handle).await {
+            Ok(Ok(())) => debug!("GroupCoordinator stopped"),
+            Ok(Err(e)) => warn!("GroupCoordinator task failed: {e}"),
+            Err(_) => warn!("GroupCoordinator did not stop within the shutdown timeout"),
+        }
     }
 }
 
@@ -105,6 +138,16 @@ pub(crate) fn spawn_group_coordinator(
         join_handle,
     };
     (handle, event_rx)
+}
+
+/// Why `join_with_retry` returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinLoopExit {
+    /// Stopped joining (joined successfully, or a Leave interrupted it); the
+    /// actor continues to serve commands.
+    Continue,
+    /// The actor received Shutdown (or the orchestrator is gone) and must exit.
+    Shutdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,10 +190,15 @@ impl GroupCoordinator {
                                 }) => {
                                     self.subscribed_topics = topics;
                                     self.previous_assignment = previous_assignment;
-                                    self.join_with_retry().await;
+                                    if self.join_with_retry().await == JoinLoopExit::Shutdown {
+                                        break;
+                                    }
                                 }
-                                Some(GroupCommand::Leave) => {
+                                Some(GroupCommand::Leave { reply }) => {
                                     self.reset_state();
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(());
+                                    }
                                 }
                                 Some(GroupCommand::Shutdown) | None => break,
                             }
@@ -172,10 +220,15 @@ impl GroupCoordinator {
                                 }) => {
                                     self.subscribed_topics = topics;
                                     self.previous_assignment = previous_assignment;
-                                    self.join_with_retry().await;
+                                    if self.join_with_retry().await == JoinLoopExit::Shutdown {
+                                        break;
+                                    }
                                 }
-                                Some(GroupCommand::Leave) => {
+                                Some(GroupCommand::Leave { reply }) => {
                                     self.reset_state();
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(());
+                                    }
                                 }
                                 Some(GroupCommand::Shutdown) | None => break,
                             }
@@ -194,7 +247,7 @@ impl GroupCoordinator {
     /// - Random jitter of ±50% to avoid thundering herd
     ///
     /// The loop is interruptible by `Leave` and `Shutdown` commands.
-    async fn join_with_retry(&mut self) {
+    async fn join_with_retry(&mut self) -> JoinLoopExit {
         const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
         let max_backoff = {
             let raw = self.config.session_timeout / 2;
@@ -211,7 +264,7 @@ impl GroupCoordinator {
                 // Send an immediate heartbeat to establish the session,
                 // rather than waiting for the next interval tick.
                 self.handle_heartbeat_tick().await;
-                return; // success
+                return JoinLoopExit::Continue; // success
             }
 
             // Join failed — sleep with backoff, listen for interrupts
@@ -229,11 +282,14 @@ impl GroupCoordinator {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
-                        Some(GroupCommand::Leave) => {
+                        Some(GroupCommand::Leave { reply }) => {
                             self.reset_state();
-                            return;
+                            if let Some(reply) = reply {
+                                let _ = reply.send(());
+                            }
+                            return JoinLoopExit::Continue;
                         }
-                        Some(GroupCommand::Shutdown) | None => return,
+                        Some(GroupCommand::Shutdown) | None => return JoinLoopExit::Shutdown,
                         _ => {} // other commands: ignore, continue retry
                     }
                 }
@@ -457,7 +513,6 @@ impl GroupCoordinator {
         };
         let response: Result<crate::protocol::HeartbeatResponse> =
             self.cluster.send_to_broker(coord, &request).await;
-
         match response {
             Ok(r) => {
                 if let Err(e) =
@@ -465,6 +520,9 @@ impl GroupCoordinator {
                 {
                     match &e {
                         KafkaError::RebalanceRequired => {
+                            debug!(
+                                "Heartbeat reported REBALANCE_IN_PROGRESS; notifying orchestrator"
+                            );
                             if self.event_tx.send(GroupEvent::RebalanceRequired).is_err() {
                                 debug!("Orchestrator dropped, shutting down GroupCoordinator");
                                 return false;

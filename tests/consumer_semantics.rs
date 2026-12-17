@@ -1,0 +1,321 @@
+//! Consumer semantics integration tests (D-02).
+//!
+//! Covers:
+//! - `READ_COMMITTED` filtering of aborted transactional records while
+//!   committed and non-transactional records remain visible
+//! - `poll()` never returning more than `max_poll_records` in one call
+//! - `seek_and_wait` invalidating fetched/prefetched data and replaying from
+//!   the requested offset without stale duplicates
+//!
+//! Run locally:
+//!   KAFKA_BOOTSTRAP=127.0.0.1:9092 KAFKA_CLUSTER_SIZE=1 \
+//!     cargo test --test consumer_semantics --features integration_tests -- --nocapture
+
+#![cfg(feature = "integration_tests")]
+
+mod common;
+
+use common::{build_test_client, compose, run_with_timeout};
+use kafka_client::{ConsumerConfig, ProducerConfig, ProducerRecord};
+use std::collections::HashSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+async fn setup() {
+    compose::ensure(&compose::clusters::THREE_BROKER).await;
+}
+
+fn unique(name: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{name}-{nanos}")
+}
+
+async fn delete_topics(client: &kafka_client::Client, topics: &[&str]) {
+    for topic in topics {
+        if let Err(e) = client.admin().delete_topic(topic).await {
+            eprintln!("  cleanup: delete_topic({topic}) failed: {e}");
+        }
+    }
+}
+
+/// Drain a direct-assignment consumer until `expected` records have been seen
+/// or the deadline expires. Returns all records in delivery order.
+async fn collect_direct(
+    client: &kafka_client::Client,
+    topic: &str,
+    config: ConsumerConfig,
+    expected: usize,
+    timeout: Duration,
+) -> Vec<kafka_client::ConsumerRecord> {
+    let mut consumer = client.consumer(config);
+    consumer
+        .assign(topic.to_string(), vec![0])
+        .await
+        .expect("assign");
+    let mut all = Vec::new();
+    let deadline = Instant::now() + timeout;
+    while all.len() < expected && Instant::now() < deadline {
+        all.extend(
+            consumer
+                .poll_timeout(Duration::from_millis(1500))
+                .await
+                .expect("poll"),
+        );
+    }
+    // Give an extra poll window so a record that should have been filtered
+    // (or a duplicate) has a chance to surface before assertions run.
+    if all.len() >= expected {
+        if let Ok(extra) = consumer.poll_timeout(Duration::from_millis(300)).await
+            && !extra.is_empty()
+        {
+            all.extend(extra);
+        }
+    }
+    consumer.close().await.expect("close");
+    all
+}
+
+fn values(records: &[kafka_client::ConsumerRecord]) -> HashSet<String> {
+    records
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn read_committed_filters_aborted_and_keeps_committed() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let topic = unique("cs-read-committed");
+        common::create_topic(&client, &topic, 1).await;
+        common::wait_for_topic_ready(&client, &topic, 1).await;
+
+        // Aborted transaction: must never be visible to READ_COMMITTED.
+        let producer = client
+            .producer(ProducerConfig::new().with_transactional_id(unique("cs-txn")))
+            .await;
+        producer.init_transactions().await.unwrap();
+        producer.begin_transaction().await.unwrap();
+        producer
+            .send(ProducerRecord::new(topic.clone(), "aborted-1".into()))
+            .await
+            .unwrap();
+        producer
+            .send(ProducerRecord::new(topic.clone(), "aborted-2".into()))
+            .await
+            .unwrap();
+        producer.abort_transaction().await.unwrap();
+
+        // Committed transaction: visible to both isolation levels.
+        producer.begin_transaction().await.unwrap();
+        producer
+            .send(ProducerRecord::new(topic.clone(), "committed-1".into()))
+            .await
+            .unwrap();
+        producer
+            .send(ProducerRecord::new(topic.clone(), "committed-2".into()))
+            .await
+            .unwrap();
+        producer.commit_transaction().await.unwrap();
+
+        // Non-transactional record: always visible.
+        let plain = client.producer(ProducerConfig::new()).await;
+        plain
+            .send(ProducerRecord::new(topic.clone(), "plain-1".into()))
+            .await
+            .unwrap();
+        plain.flush().await.unwrap();
+        drop(plain);
+
+        // READ_UNCOMMITTED (default): all five data records.
+        let uncommitted = collect_direct(
+            &client,
+            &topic,
+            ConsumerConfig::new().with_earliest(),
+            5,
+            Duration::from_secs(20),
+        )
+        .await;
+        let uncommitted_values = values(&uncommitted);
+        assert_eq!(
+            uncommitted_values,
+            HashSet::from([
+                "aborted-1".to_string(),
+                "aborted-2".to_string(),
+                "committed-1".to_string(),
+                "committed-2".to_string(),
+                "plain-1".to_string(),
+            ]),
+            "READ_UNCOMMITTED should expose every data record (control markers excluded)"
+        );
+
+        // READ_COMMITTED: aborted records filtered out.
+        let committed = collect_direct(
+            &client,
+            &topic,
+            ConsumerConfig::new().with_earliest().with_read_committed(),
+            3,
+            Duration::from_secs(20),
+        )
+        .await;
+        let committed_values = values(&committed);
+        assert_eq!(
+            committed_values,
+            HashSet::from([
+                "committed-1".to_string(),
+                "committed-2".to_string(),
+                "plain-1".to_string(),
+            ]),
+            "READ_COMMITTED must filter aborted records and return committed/plain ones"
+        );
+        assert_eq!(
+            committed.len(),
+            3,
+            "no duplicate or control records expected: {:?}",
+            committed
+                .iter()
+                .map(|r| (r.offset, String::from_utf8_lossy(&r.value).into_owned()))
+                .collect::<Vec<_>>()
+        );
+
+        delete_topics(&client, &[&topic]).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn poll_never_exceeds_max_poll_records() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let topic = unique("cs-poll-cap");
+        common::create_topic(&client, &topic, 1).await;
+        common::wait_for_topic_ready(&client, &topic, 1).await;
+        common::produce_messages(&client, &topic, 30).await;
+
+        let mut consumer = client.consumer(
+            ConsumerConfig::new()
+                .with_earliest()
+                .with_max_poll_records(5),
+        );
+        consumer
+            .assign(topic.clone(), vec![0])
+            .await
+            .expect("assign");
+
+        let mut all = Vec::new();
+        let mut largest_batch = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while all.len() < 30 && Instant::now() < deadline {
+            let batch = consumer
+                .poll_timeout(Duration::from_millis(1500))
+                .await
+                .expect("poll");
+            largest_batch = largest_batch.max(batch.len());
+            all.extend(batch);
+        }
+        consumer.close().await.unwrap();
+
+        assert_eq!(all.len(), 30, "all 30 records should be consumed");
+        assert!(
+            largest_batch <= 5,
+            "max_poll_records=5 violated: one poll returned {largest_batch} records"
+        );
+        let mut offsets: Vec<i64> = all.iter().map(|r| r.offset).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, (0..30).collect::<Vec<_>>());
+
+        delete_topics(&client, &[&topic]).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn seek_and_wait_replays_from_requested_offset_without_stale_duplicates() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let topic = unique("cs-seek-epoch");
+        common::create_topic(&client, &topic, 1).await;
+        common::wait_for_topic_ready(&client, &topic, 1).await;
+        common::produce_messages(&client, &topic, 12).await;
+
+        let mut consumer = client.consumer(
+            ConsumerConfig::new()
+                .with_earliest()
+                .with_max_poll_records(4),
+        );
+        consumer
+            .assign(topic.clone(), vec![0])
+            .await
+            .expect("assign");
+
+        // Read far enough that later fetches may already be in flight/prefetched.
+        let mut first_pass = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !first_pass
+            .iter()
+            .any(|r: &kafka_client::ConsumerRecord| r.offset >= 8)
+            && Instant::now() < deadline
+        {
+            first_pass.extend(
+                consumer
+                    .poll_timeout(Duration::from_millis(1500))
+                    .await
+                    .expect("poll"),
+            );
+        }
+        assert!(
+            first_pass.iter().any(|r| r.offset >= 8),
+            "should have advanced past offset 8 before seeking: {first_pass:?}"
+        );
+
+        // Seek back to offset 4 and wait for the epoch invalidation ack.
+        consumer
+            .seek_and_wait(topic.clone(), 0, 4)
+            .await
+            .expect("seek_and_wait");
+
+        let mut replay = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while replay.len() < 8 && Instant::now() < deadline {
+            replay.extend(
+                consumer
+                    .poll_timeout(Duration::from_millis(1500))
+                    .await
+                    .expect("poll after seek"),
+            );
+        }
+        consumer.close().await.unwrap();
+
+        let offsets: Vec<i64> = replay.iter().map(|r| r.offset).collect();
+        assert!(
+            offsets.iter().all(|&o| o >= 4),
+            "stale pre-seek records leaked after seek: {offsets:?}"
+        );
+        let unique_offsets: HashSet<i64> = offsets.iter().copied().collect();
+        assert_eq!(
+            unique_offsets.len(),
+            offsets.len(),
+            "duplicate offsets after seek: {offsets:?}"
+        );
+        assert!(
+            offsets.contains(&4),
+            "replay should start at the requested offset 4: {offsets:?}"
+        );
+        assert_eq!(
+            unique_offsets,
+            (4..12).collect::<HashSet<_>>(),
+            "replay should cover offsets 4..12 exactly: {offsets:?}"
+        );
+
+        delete_topics(&client, &[&topic]).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}

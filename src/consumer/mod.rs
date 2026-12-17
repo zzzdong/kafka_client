@@ -1,65 +1,152 @@
-//! Consumer — high-level Kafka message consumer
+//! Consumer — high-level Kafka message consumer.
 //!
-//! Architecture:
+//! # Architecture
 //!
 //! ```text
-//! Consumer (unified facade)
-//!   └── cmd_tx → ConsumerTask (single tokio background task)
-//!         ├── [group_id == ""] Direct mode: fetch all partitions from metadata
-//!         ├── [group_id != ""] Group mode: join/sync/heartbeat/commit
-//!         └── Shared FetchEngine:
-//!               ├── by-broker parallel fetch requests
-//!               ├── per-partition RecordBatchCursor buffer
-//!               └── record_tx → Consumer::poll()
+//! Consumer (public facade, pull-based)
+//!   └── cmd_tx → ConsumerOrchestrator (single tokio background task)
+//!         ├── [group_id == None] Direct mode: fetch all partitions from metadata
+//!         ├── [group_id == Some] Group mode: join/sync/heartbeat/commit
+//!         ├── Fetcher: incremental fetch sessions (KIP-227), per-broker fetch
+//!         │            requests, read-committed filtering, retry backoff
+//!         ├── Positions: fetch vs delivered offsets
+//!         └── GroupSession: commit / heartbeat / leave RPCs
 //! ```
 //!
-//! Both modes use the same fetch pipeline. The difference is only how
-//! partition assignments and offsets are managed.
+//! Both modes share the same fetch pipeline; only partition assignment and
+//! offset initialization differ.
+//!
+//! # Modules
+//!
+//! * [`orchestrator`] — event loop, commands, assignment lifecycle, shutdown
+//! * [`fetcher`] — fetch scheduling, response processing, background fetch tasks
+//! * [`fetch_state`] — buffered cursors, redelivery buffer, stalled partitions
+//! * [`delivery`] — poll/reply hand-off that never loses records on cancellation
+//! * [`epochs`] — assignment generation / per-partition request epochs
+//! * [`fetch_session`] — KIP-227 incremental fetch session state machine
+//! * [`read_committed`] — aborted-transaction tracking / filtering (KIP-98)
+//! * [`positions`] — fetch/delivered position tracking and offset initialization
+//! * [`group_rpc`] — group commit / heartbeat / leave RPC glue
+//! * [`group_coordinator`] — join/sync protocol actor and heartbeat loop
+//! * [`poll_state`] — `max.poll.interval` state machine
+//! * [`backoff`] — exponential retry backoff
 
+mod backoff;
 mod config;
+mod delivery;
+mod epochs;
+mod fetch_session;
+mod fetch_state;
+mod fetcher;
 mod group_coordinator;
+mod group_rpc;
 mod handles;
-mod reactor;
+mod orchestrator;
+mod poll_state;
+mod positions;
+mod read_committed;
 mod types;
 mod util;
 
 // Re-export public API types
-pub use config::{AutoOffsetReset, ConsumerConfig, PartitionAssignmentStrategy};
+pub use config::{AutoOffsetReset, ConsumerConfig, IsolationLevel, PartitionAssignmentStrategy};
 pub use handles::{GroupHandle, OffsetHandle};
 pub use types::ConsumerRecord;
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cluster::ClusterClient;
-use crate::consumer::reactor::spawn_consumer_task;
-use crate::error::Result;
+use crate::consumer::orchestrator::spawn_consumer_task;
+use crate::consumer::positions::validate_seek_offset;
+use crate::error::{KafkaError, Result};
+
+/// Upper bound for the facade-side `try_poll` round trip. The background task
+/// answers from local buffers without network I/O; if it is busy with an inline
+/// RPC, `try_poll` returns "no data" instead of blocking the caller.
+const TRY_POLL_FACADE_TIMEOUT: Duration = Duration::from_millis(20);
 
 // ===========================================================================
 // ConsumerStream — auto-closing streaming wrapper
 // ===========================================================================
 
+/// What `ConsumerStream` should do when a poll returns an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamAction {
+    /// Wait for the next record immediately (the consumer is recovering, e.g.
+    /// after a `max.poll.interval` rejoin).
+    Retry,
+    /// Back off briefly, then keep waiting.
+    RetryAfter(Duration),
+    /// The stream cannot continue.
+    End,
+}
+
+/// Classify a poll error for `ConsumerStream`.
+///
+/// Recoverable conditions keep the stream alive: an empty/reset poll is not
+/// EOF, and a `RebalanceRequired` or `NoOffsetStored` error must not silently
+/// terminate the stream. Only unrecoverable errors end it.
+fn stream_error_action(error: &KafkaError) -> StreamAction {
+    match error {
+        KafkaError::RebalanceRequired => StreamAction::Retry,
+        KafkaError::NoOffsetStored => StreamAction::RetryAfter(Duration::from_millis(200)),
+        KafkaError::RequestTimeout | KafkaError::GroupError { .. } => {
+            StreamAction::RetryAfter(Duration::from_millis(50))
+        }
+        _ => StreamAction::End,
+    }
+}
+
 /// A streaming wrapper that yields individual [`ConsumerRecord`] values.
 ///
 /// The consumer's background task is automatically shut down when dropped.
+///
+/// Each record is fetched from the background task individually, so the
+/// committed position advances only for records that were actually yielded.
+/// Transient conditions (`RebalanceRequired`, `NoOffsetStored`, an empty poll)
+/// are retried instead of ending the stream; only unrecoverable errors or a
+/// terminated background task make [`recv`](Self::recv) return `None`.
 pub struct ConsumerStream {
-    rx: mpsc::Receiver<Vec<ConsumerRecord>>,
     cmd_tx: mpsc::UnboundedSender<types::ConsumerCommand>,
-    buffer: VecDeque<ConsumerRecord>,
 }
 
 impl ConsumerStream {
     /// Receive the next record.
+    ///
+    /// Returns `None` once the background consumer task has terminated or an
+    /// unrecoverable error occurred.
     pub async fn recv(&mut self) -> Option<ConsumerRecord> {
         loop {
-            if let Some(record) = self.buffer.pop_front() {
-                mark_delivered(&self.cmd_tx, std::slice::from_ref(&record));
-                return Some(record);
+            let (tx, rx) = oneshot::channel();
+            self.cmd_tx
+                .send(types::ConsumerCommand::Poll {
+                    max_records: 1,
+                    timeout: None,
+                    reply: tx,
+                })
+                .ok()?;
+            match rx.await {
+                Ok(Ok(records)) => {
+                    if let Some(record) = records.into_iter().next() {
+                        return Some(record);
+                    }
+                    // An empty poll is not EOF: keep waiting for the next record.
+                }
+                Ok(Err(error)) => match stream_error_action(&error) {
+                    StreamAction::Retry => continue,
+                    StreamAction::RetryAfter(delay) => {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    StreamAction::End => {
+                        tracing::warn!("ConsumerStream stopping: {error}");
+                        return None;
+                    }
+                },
+                Err(_) => return None,
             }
-            let batch = self.rx.recv().await?;
-            self.buffer.extend(batch);
         }
     }
 }
@@ -72,52 +159,29 @@ impl Drop for ConsumerStream {
     }
 }
 
-/// Publish the positions of records that have been handed to the caller.
-///
-/// The background task commits only these positions, so records that are
-/// merely prefetched (and could be lost on a crash) are never committed.
-fn mark_delivered(
-    cmd_tx: &mpsc::UnboundedSender<types::ConsumerCommand>,
-    records: &[ConsumerRecord],
-) {
-    if records.is_empty() {
-        return;
-    }
-    let mut offsets: HashMap<String, HashMap<i32, i64>> = HashMap::new();
-    for record in records {
-        let partition_offsets = offsets.entry(record.topic.clone()).or_default();
-        let next = record.offset + 1;
-        let entry = partition_offsets.entry(record.partition).or_insert(next);
-        *entry = (*entry).max(next);
-    }
-    let _ = cmd_tx.send(types::ConsumerCommand::MarkDelivered { offsets });
-}
-
 // ===========================================================================
 // Consumer (unified facade)
 // ===========================================================================
 pub struct Consumer {
     cmd_tx: mpsc::UnboundedSender<types::ConsumerCommand>,
-    record_rx: mpsc::Receiver<Vec<ConsumerRecord>>,
     offset_handle: handles::OffsetHandle,
     group_handle: handles::GroupHandle,
     is_group: bool,
-    started: bool,
+    max_poll_records: usize,
 }
 
 impl Consumer {
     pub(crate) fn new(cluster: Arc<ClusterClient>, config: ConsumerConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (record_tx, record_rx) = mpsc::channel(64);
 
         let is_group = config.group_id.is_some();
+        let max_poll_records = config.max_poll_records.max(1);
 
-        spawn_consumer_task(cluster, config, cmd_rx, record_tx);
+        spawn_consumer_task(cluster, config, cmd_rx);
 
         let cmd_tx_clone = cmd_tx.clone();
         Self {
             cmd_tx,
-            record_rx,
             offset_handle: handles::OffsetHandle {
                 cmd_tx: cmd_tx_clone.clone(),
             },
@@ -125,7 +189,7 @@ impl Consumer {
                 cmd_tx: cmd_tx_clone,
             },
             is_group,
-            started: false,
+            max_poll_records,
         }
     }
 
@@ -139,6 +203,9 @@ impl Consumer {
     ///
     /// This method blocks until partition assignment and offset initialization
     /// are complete. In group mode, this may take up to the rebalance timeout.
+    /// Offset initialization failures (for example ListOffsets errors, or a
+    /// committed-offset lookup failure) are returned as an error instead of
+    /// being silently treated as "no offsets".
     pub async fn subscribe(&mut self, topics: Vec<String>) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -146,9 +213,8 @@ impl Consumer {
                 topics,
                 reply: Some(tx),
             })
-            .map_err(|_| crate::error::KafkaError::ConnectionClosed)?;
-        rx.await
-            .map_err(|_| crate::error::KafkaError::ConnectionClosed)?
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+        rx.await.map_err(|_| KafkaError::ConnectionClosed)?
     }
 
     /// Manually assign specific partitions to consume (direct mode only).
@@ -165,21 +231,66 @@ impl Consumer {
                 partitions,
                 reply: Some(tx),
             })
-            .map_err(|_| crate::error::KafkaError::ConnectionClosed)?;
-        rx.await
-            .map_err(|_| crate::error::KafkaError::ConnectionClosed)?
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+        rx.await.map_err(|_| KafkaError::ConnectionClosed)?
     }
 
-    /// Seek to a specific offset for a partition (direct mode only).
+    /// Seek to a specific offset for a partition.
+    ///
+    /// The seek is applied asynchronously: the background task bumps the
+    /// partition's request epoch (so in-flight fetch responses for the old
+    /// position are discarded) and drops any buffered records of that partition.
+    /// Use [`seek_and_wait`](Self::seek_and_wait) when you need to wait until the
+    /// invalidation has happened before issuing the next `poll()`.
+    ///
+    /// The delivered position of the partition is set to `offset` as well, so a
+    /// subsequent commit publishes the seek position; seeking backwards lowers
+    /// the committed position accordingly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KafkaError::InvalidConfiguration`] for a negative offset.
     pub async fn seek(&self, topic: impl Into<String>, partition: i32, offset: i64) -> Result<()> {
+        validate_seek_offset(offset)?;
         self.cmd_tx
             .send(types::ConsumerCommand::Seek {
                 topic: topic.into(),
                 partition,
                 offset,
+                reply: None,
             })
-            .map_err(|_| crate::error::KafkaError::ConnectionClosed)?;
+            .map_err(|_| KafkaError::ConnectionClosed)?;
         Ok(())
+    }
+
+    /// Seek and wait until the seek has been acknowledged by the background task.
+    ///
+    /// Once this returns, any fetch response or buffered record for the
+    /// partition that was produced *before* the seek is invalidated: the next
+    /// `poll()` can only return records at or after `offset`. This is the
+    /// deterministic variant of [`seek`](Self::seek) (which stays
+    /// fire-and-forget for compatibility).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KafkaError::InvalidConfiguration`] for a negative offset.
+    pub async fn seek_and_wait(
+        &self,
+        topic: impl Into<String>,
+        partition: i32,
+        offset: i64,
+    ) -> Result<()> {
+        validate_seek_offset(offset)?;
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(types::ConsumerCommand::Seek {
+                topic: topic.into(),
+                partition,
+                offset,
+                reply: Some(tx),
+            })
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+        rx.await.map_err(|_| KafkaError::ConnectionClosed)?
     }
 
     /// Unsubscribe from all topics.
@@ -194,103 +305,131 @@ impl Consumer {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(types::ConsumerCommand::Unsubscribe { reply: tx })
-            .map_err(|_| crate::error::KafkaError::ConnectionClosed)?;
-        rx.await
-            .map_err(|_| crate::error::KafkaError::ConnectionClosed)?
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+        rx.await.map_err(|_| KafkaError::ConnectionClosed)?
     }
 
-    /// Block until records are available or the channel is closed.
+    /// Wait for the next batch of records.
     ///
-    /// The first call signals the background task to start fetching (if not
-    /// already started by `into_stream`). Subsequent calls continue reading
-    /// from the prefetched buffer.
+    /// The first call also starts the fetch pipeline. At most
+    /// `max_poll_records` (from [`ConsumerConfig`]) records are returned by a
+    /// single call, and a call returns as soon as at least one record is
+    /// available. Records of the same partition are always returned in offset
+    /// order; across partitions the starting partition rotates between polls so
+    /// no partition is starved when `max_poll_records` is small.
+    ///
+    /// A cancelled poll future never loses records: records are marked
+    /// delivered (and therefore committed) only after the reply reached the
+    /// caller, and a poll dropped mid-flight leaves the records buffered for the
+    /// next poll.
+    ///
+    /// # `max.poll.interval`
+    ///
+    /// In group mode, if more than `max_poll_interval` (default 5 minutes)
+    /// elapsed since the previous poll, the consumer voluntarily leaves the
+    /// group and starts rejoining. This call then returns
+    /// [`KafkaError::RebalanceRequired`]; the next `poll()` waits for the fresh
+    /// assignment and resumes transparently. Heartbeats keep running while the
+    /// application is not polling, exactly like the official clients, so the
+    /// broker does not see the member as dead.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::KafkaError::ConnectionClosed`] if the background
-    /// consumer task has terminated (e.g. due to a fatal error).
+    /// * [`KafkaError::ConnectionClosed`] if the background consumer task has
+    ///   terminated.
+    /// * [`KafkaError::RebalanceRequired`] when `max.poll.interval` was
+    ///   exceeded (see above).
+    /// * [`KafkaError::NoOffsetStored`] if `auto.offset.reset = none` and a
+    ///   partition has no valid position.
     pub async fn poll(&mut self) -> Result<Vec<ConsumerRecord>> {
-        if !self.started {
-            self.cmd_tx
-                .send(types::ConsumerCommand::StartPolling)
-                .map_err(|_| crate::error::KafkaError::ConnectionClosed)?;
-            self.started = true;
-        }
-        let batch = self
-            .record_rx
-            .recv()
-            .await
-            .ok_or(crate::error::KafkaError::ConnectionClosed)?;
-        let mut records = batch;
-        while let Ok(batch) = self.record_rx.try_recv() {
-            records.extend(batch);
-        }
-        mark_delivered(&self.cmd_tx, &records);
-        Ok(records)
+        self.poll_records(None).await
     }
 
     /// Poll with a timeout.
     ///
-    /// Returns an empty `Vec` on timeout, or
-    /// [`crate::error::KafkaError::ConnectionClosed`] if the background consumer
-    /// task has terminated.
+    /// Waits up to `timeout` for records; returns an empty `Vec` on timeout.
+    /// The timeout is enforced on both sides: the background task answers with
+    /// an empty batch at the deadline, and the facade also caps the wait with a
+    /// local timer, so `poll_timeout` returns within `timeout` even if the
+    /// background task is busy with an inline broker RPC. Records that were not
+    /// handed over before the deadline stay buffered and are returned by the
+    /// next poll.
+    ///
+    /// The `max_poll_records` cap, partition ordering and `max.poll.interval`
+    /// semantics are the same as for [`poll`](Self::poll).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`poll`](Self::poll); in particular
+    /// [`KafkaError::ConnectionClosed`] if the background consumer task has
+    /// terminated.
     pub async fn poll_timeout(&mut self, timeout: Duration) -> Result<Vec<ConsumerRecord>> {
-        if !self.started {
-            self.cmd_tx
-                .send(types::ConsumerCommand::StartPolling)
-                .map_err(|_| crate::error::KafkaError::ConnectionClosed)?;
-            self.started = true;
-        }
-        let mut records = Vec::new();
-        while let Ok(batch) = self.record_rx.try_recv() {
-            records.extend(batch);
-        }
-        if !records.is_empty() {
-            mark_delivered(&self.cmd_tx, &records);
-            return Ok(records);
-        }
-        match tokio::time::timeout(timeout, self.record_rx.recv()).await {
-            Ok(Some(batch)) => {
-                records = batch;
-                while let Ok(batch) = self.record_rx.try_recv() {
-                    records.extend(batch);
-                }
-                mark_delivered(&self.cmd_tx, &records);
-                Ok(records)
-            }
-            Ok(None) => Err(crate::error::KafkaError::ConnectionClosed),
+        match tokio::time::timeout(timeout, self.poll_records(Some(timeout))).await {
+            Ok(result) => result,
             Err(_) => Ok(Vec::new()),
         }
     }
 
     /// Non-blocking poll: returns immediately with whatever is buffered.
     ///
-    /// Returns an empty `Vec` if no data is currently buffered. Does NOT
-    /// indicate a closed connection — use [`poll`](Self::poll) to
-    /// distinguish between "no data" and "consumer terminated".
+    /// The background task answers from its local buffers only (no waiting for
+    /// data, no network I/O); a short facade-side cap keeps the call
+    /// non-blocking even if the task is busy with an inline broker RPC, in
+    /// which case an empty `Vec` is returned. Returns an empty `Vec` if no data
+    /// is currently buffered; this does NOT indicate a closed connection — use
+    /// [`poll`](Self::poll) to distinguish "no data" from "consumer
+    /// terminated". The `max_poll_records` cap applies here as well.
+    ///
+    /// The first `try_poll()` also starts the fetch pipeline in the background;
+    /// data may arrive after it returns and is then available to the next
+    /// `try_poll()` / `poll()`.
     pub async fn try_poll(&mut self) -> Result<Vec<ConsumerRecord>> {
-        if !self.started {
-            self.cmd_tx
-                .send(types::ConsumerCommand::StartPolling)
-                .map_err(|_| crate::error::KafkaError::ConnectionClosed)?;
-            self.started = true;
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(types::ConsumerCommand::TryPoll {
+                max_records: self.max_poll_records,
+                reply: tx,
+            })
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+        match tokio::time::timeout(TRY_POLL_FACADE_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(KafkaError::ConnectionClosed),
+            Err(_) => Ok(Vec::new()),
         }
-        let mut records = Vec::new();
-        while let Ok(batch) = self.record_rx.try_recv() {
-            records.extend(batch);
-        }
-        mark_delivered(&self.cmd_tx, &records);
-        Ok(records)
     }
 
-    /// Close the consumer, shutting down the background task.
+    async fn poll_records(&mut self, timeout: Option<Duration>) -> Result<Vec<ConsumerRecord>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(types::ConsumerCommand::Poll {
+                max_records: self.max_poll_records,
+                timeout,
+                reply: tx,
+            })
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+        rx.await.map_err(|_| KafkaError::ConnectionClosed)?
+    }
+
+    /// Close the consumer.
+    ///
+    /// Waits until the background task has finished its shutdown sequence:
+    ///
+    /// 1. a final commit of the delivered positions (group mode with
+    ///    auto-commit enabled),
+    /// 2. a LeaveGroup request so the group rebalances immediately,
+    /// 3. closing fetch sessions with a final epoch,
+    /// 4. stopping the fetch manager and group coordinator tasks.
+    ///
+    /// Returns [`KafkaError::ConnectionClosed`] if the task was already gone or
+    /// its shutdown acknowledgement was lost.
     pub async fn close(&self) -> Result<()> {
         let (done_tx, done_rx) = oneshot::channel();
-        let _ = self.cmd_tx.send(types::ConsumerCommand::Shutdown {
-            done: Some(done_tx),
-        });
-        let _ = done_rx.await;
-        Ok(())
+        self.cmd_tx
+            .send(types::ConsumerCommand::Shutdown {
+                done: Some(done_tx),
+            })
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+        done_rx.await.map_err(|_| KafkaError::ConnectionClosed)
     }
 
     /// Access offset management handle.
@@ -322,16 +461,53 @@ impl Consumer {
     ///     println!("Got offset: {}", record.offset);
     /// }
     /// ```
-    pub fn into_stream(mut self) -> ConsumerStream {
-        if !self.started {
-            let _ = self.cmd_tx.send(types::ConsumerCommand::StartPolling);
-            self.started = true;
-        }
-
+    pub fn into_stream(self) -> ConsumerStream {
         ConsumerStream {
-            rx: self.record_rx,
             cmd_tx: self.cmd_tx.clone(),
-            buffer: VecDeque::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::KafkaErrorCode;
+
+    #[test]
+    fn stream_keeps_waiting_on_recoverable_errors() {
+        assert_eq!(
+            stream_error_action(&KafkaError::RebalanceRequired),
+            StreamAction::Retry,
+            "a rebalance must not end the stream"
+        );
+        assert!(matches!(
+            stream_error_action(&KafkaError::NoOffsetStored),
+            StreamAction::RetryAfter(_)
+        ));
+        assert!(matches!(
+            stream_error_action(&KafkaError::RequestTimeout),
+            StreamAction::RetryAfter(_)
+        ));
+        assert!(matches!(
+            stream_error_action(&KafkaError::GroupError {
+                group_id: "g".into(),
+                error: KafkaErrorCode::REBALANCE_IN_PROGRESS,
+            }),
+            StreamAction::RetryAfter(_)
+        ));
+    }
+
+    #[test]
+    fn stream_ends_on_unrecoverable_errors() {
+        assert_eq!(
+            stream_error_action(&KafkaError::ConnectionClosed),
+            StreamAction::End
+        );
+        assert_eq!(
+            stream_error_action(&KafkaError::Protocol(
+                "Fetch failed for t/0: TOPIC_AUTHORIZATION_FAILED (terminal, not retried)".into()
+            )),
+            StreamAction::End
+        );
     }
 }

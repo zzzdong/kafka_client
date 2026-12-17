@@ -3,6 +3,7 @@ use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::cluster::ClusterClient;
 use crate::consumer::config::PartitionAssignmentStrategy;
@@ -347,41 +348,159 @@ pub(crate) async fn compute_all_assignments(
         .collect())
 }
 
+/// Fetch the committed offsets of `assignment` from the group coordinator.
+///
+/// Topic names are resolved through the topic id in the response (OffsetFetch
+/// v10+ may omit the name); an unresolvable topic id is an error, never a
+/// fabricated `unknown-<uuid>` name. Partition-level and group-level error codes
+/// are propagated as well: a failed offset fetch must not be treated as "this
+/// partition has no committed offset", because that would silently reset the
+/// position and skip data (Q-03).
 pub(crate) async fn fetch_committed_offsets_raw(
     cluster: &Arc<ClusterClient>,
     group_id: &str,
     coord: SocketAddr,
     assignment: &HashMap<String, Vec<i32>>,
+    require_stable: bool,
 ) -> Result<HashMap<String, HashMap<i32, i64>>> {
-    let mut topic_ids = Vec::with_capacity(assignment.len());
-    for topic in assignment.keys() {
-        let tid = cluster
+    let mut entries = Vec::with_capacity(assignment.len());
+    for (topic, partitions) in assignment {
+        let topic_id = cluster
             .metadata()
             .get_topic(topic)
             .await
             .map(|t| t.topic_id)
             .unwrap_or_else(uuid::Uuid::nil);
-        topic_ids.push(tid);
+        entries.push(OffsetFetchEntry {
+            topic: topic.clone(),
+            topic_id,
+            partitions: partitions.clone(),
+        });
     }
 
-    let topics: Vec<OffsetFetchRequestTopics> = assignment
+    let request = build_offset_fetch_request(group_id, &entries, require_stable);
+
+    // UNSTABLE_OFFSET_COMMIT (only possible with `require_stable`) is retried
+    // with a short linear backoff; any other error is surfaced immediately.
+    const MAX_UNSTABLE_RETRIES: u32 = 5;
+    let mut unstable_attempts: u32 = 0;
+    let response: crate::protocol::OffsetFetchResponse = loop {
+        let response: crate::protocol::OffsetFetchResponse =
+            cluster.send_to_broker(coord, &request).await?;
+        if is_unstable_offset_commit(&response, group_id)
+            && unstable_attempts < MAX_UNSTABLE_RETRIES
+        {
+            unstable_attempts += 1;
+            tracing::debug!(
+                "OffsetFetch returned UNSTABLE_OFFSET_COMMIT for group '{group_id}' (attempt {unstable_attempts}/{MAX_UNSTABLE_RETRIES}); retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(100 * u64::from(unstable_attempts))).await;
+            continue;
+        }
+        break response;
+    };
+
+    let mut result: HashMap<String, HashMap<i32, i64>> = HashMap::new();
+
+    // OffsetFetch v8+ groups the response by group id.
+    if let Some(grp) = response.groups.iter().find(|grp| grp.group_id == group_id) {
+        if grp.error_code != 0 {
+            return Err(KafkaError::GroupError {
+                group_id: group_id.to_string(),
+                error: KafkaErrorCode::from_i16(grp.error_code),
+            });
+        }
+        for t in &grp.topics {
+            let name = resolve_offset_topic_name(cluster, t).await?;
+            let entry = result.entry(name).or_default();
+            for p in &t.partitions {
+                if p.error_code != 0 {
+                    return Err(KafkaError::GroupError {
+                        group_id: group_id.to_string(),
+                        error: KafkaErrorCode::from_i16(p.error_code),
+                    });
+                }
+                if p.committed_offset >= 0 {
+                    entry.insert(p.partition_index, p.committed_offset);
+                }
+            }
+        }
+        return Ok(result);
+    }
+
+    // A v8+ response that does not mention the requested group is malformed;
+    // treating it as "no offsets" would reset the whole assignment.
+    if !response.groups.is_empty() {
+        return Err(KafkaError::Protocol(format!(
+            "OffsetFetch response did not contain group '{group_id}'"
+        )));
+    }
+
+    // Legacy (OffsetFetch < v8) response.
+    if response.error_code != 0 {
+        return Err(KafkaError::GroupError {
+            group_id: group_id.to_string(),
+            error: KafkaErrorCode::from_i16(response.error_code),
+        });
+    }
+    for t in &response.topics {
+        if t.name.is_empty() {
+            return Err(KafkaError::Protocol(
+                "OffsetFetch response contained an empty topic name".to_string(),
+            ));
+        }
+        let entry = result.entry(t.name.clone()).or_default();
+        for p in &t.partitions {
+            if p.error_code != 0 {
+                return Err(KafkaError::GroupError {
+                    group_id: group_id.to_string(),
+                    error: KafkaErrorCode::from_i16(p.error_code),
+                });
+            }
+            if p.committed_offset >= 0 {
+                entry.insert(p.partition_index, p.committed_offset);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// One topic entry of an OffsetFetch request.
+#[derive(Debug, Clone)]
+pub(crate) struct OffsetFetchEntry {
+    pub topic: String,
+    pub topic_id: uuid::Uuid,
+    pub partitions: Vec<i32>,
+}
+
+/// Build the OffsetFetch request for a group.
+///
+/// `require_stable` must be `true` for READ_COMMITTED: the coordinator then
+/// only returns offsets of transactions whose state is final and answers with
+/// `UNSTABLE_OFFSET_COMMIT` while a transaction is still open (retried in
+/// [`fetch_committed_offsets_raw`]).
+pub(crate) fn build_offset_fetch_request(
+    group_id: &str,
+    entries: &[OffsetFetchEntry],
+    require_stable: bool,
+) -> OffsetFetchRequest {
+    let topics: Vec<OffsetFetchRequestTopics> = entries
         .iter()
-        .zip(topic_ids)
-        .map(|((topic, partitions), tid)| OffsetFetchRequestTopics {
-            name: topic.clone(),
-            topic_id: tid,
-            partition_indexes: partitions.clone(),
+        .map(|entry| OffsetFetchRequestTopics {
+            name: entry.topic.clone(),
+            topic_id: entry.topic_id,
+            partition_indexes: entry.partitions.clone(),
         })
         .collect();
-    let legacy: Vec<OffsetFetchRequestTopic> = assignment
+    let legacy: Vec<OffsetFetchRequestTopic> = entries
         .iter()
-        .map(|(topic, partitions)| OffsetFetchRequestTopic {
-            name: topic.clone(),
-            partition_indexes: partitions.clone(),
+        .map(|entry| OffsetFetchRequestTopic {
+            name: entry.topic.clone(),
+            partition_indexes: entry.partitions.clone(),
         })
         .collect();
 
-    let request = OffsetFetchRequest {
+    OffsetFetchRequest {
         group_id: String::new(),
         topics: if legacy.is_empty() {
             None
@@ -394,37 +513,86 @@ pub(crate) async fn fetch_committed_offsets_raw(
             member_epoch: -1,
             topics: Some(topics),
         }],
-        require_stable: false,
-    };
-    let response: crate::protocol::OffsetFetchResponse =
-        cluster.send_to_broker(coord, &request).await?;
-
-    let mut result: HashMap<String, HashMap<i32, i64>> = HashMap::new();
-    for grp in response.groups {
-        if grp.group_id != group_id {
-            continue;
-        }
-        for t in grp.topics {
-            let name = if !t.name.is_empty() {
-                t.name.clone()
-            } else if !t.topic_id.is_nil() {
-                cluster
-                    .metadata()
-                    .get_topic_name_by_id(t.topic_id)
-                    .await
-                    .unwrap_or_else(|| format!("unknown-{}", t.topic_id))
-            } else {
-                continue;
-            };
-            let entry = result.entry(name).or_default();
-            for p in t.partitions {
-                if p.error_code == 0 && p.committed_offset >= 0 {
-                    entry.insert(p.partition_index, p.committed_offset);
-                }
-            }
-        }
+        require_stable,
     }
-    Ok(result)
+}
+
+/// Build the ListOffsets request for one partition.
+///
+/// `isolation_level` must come from the consumer config: for READ_COMMITTED,
+/// `latest` resolves against the last stable offset (LSO) instead of the log
+/// end offset.
+pub(crate) fn build_list_offsets_request(
+    topic: &str,
+    partition: i32,
+    timestamp: i64,
+    isolation_level: i8,
+) -> ListOffsetsRequest {
+    ListOffsetsRequest {
+        replica_id: -1,
+        isolation_level,
+        topics: vec![ListOffsetsTopic {
+            name: topic.to_string(),
+            partitions: vec![ListOffsetsPartition {
+                partition_index: partition,
+                current_leader_epoch: -1,
+                timestamp,
+            }],
+        }],
+        timeout_ms: -1,
+    }
+}
+
+/// Whether an OffsetFetch response reports `UNSTABLE_OFFSET_COMMIT` (88),
+/// either at group level, partition level or (legacy responses) top level.
+fn is_unstable_offset_commit(
+    response: &crate::protocol::OffsetFetchResponse,
+    group_id: &str,
+) -> bool {
+    let unstable = KafkaErrorCode::UNSTABLE_OFFSET_COMMIT.code();
+    if let Some(grp) = response.groups.iter().find(|grp| grp.group_id == group_id) {
+        return grp.error_code == unstable
+            || grp
+                .topics
+                .iter()
+                .flat_map(|topic| &topic.partitions)
+                .any(|p| p.error_code == unstable);
+    }
+    response.groups.is_empty() && response.error_code == unstable
+}
+
+/// Resolve the topic name of an OffsetFetch v8+ topic entry.
+async fn resolve_offset_topic_name(
+    cluster: &Arc<ClusterClient>,
+    topic: &crate::protocol::OffsetFetchResponseTopics,
+) -> Result<String> {
+    if !topic.name.is_empty() {
+        return Ok(topic.name.clone());
+    }
+    if topic.topic_id.is_nil() {
+        return Err(KafkaError::Protocol(
+            "OffsetFetch response topic has neither a name nor a topic id".to_string(),
+        ));
+    }
+    if let Some(name) = cluster
+        .metadata()
+        .get_topic_name_by_id(topic.topic_id)
+        .await
+    {
+        return Ok(name);
+    }
+    // Metadata may be stale (topic created/renamed since the last refresh).
+    cluster.refresh_metadata().await?;
+    cluster
+        .metadata()
+        .get_topic_name_by_id(topic.topic_id)
+        .await
+        .ok_or_else(|| {
+            KafkaError::Protocol(format!(
+                "OffsetFetch response referenced unknown topic id {}",
+                topic.topic_id
+            ))
+        })
 }
 
 pub(crate) fn map_heartbeat_error(
@@ -448,25 +616,14 @@ pub(crate) async fn list_offset_for(
     topic: &str,
     partition: i32,
     timestamp: i64,
+    isolation_level: i8,
 ) -> Result<i64> {
     let leader_addr = cluster
         .metadata()
         .get_partition_leader(topic, partition)
         .await
         .ok_or_else(|| KafkaError::PartitionNotFound(topic.to_string(), partition))?;
-    let request = ListOffsetsRequest {
-        replica_id: -1,
-        isolation_level: 0,
-        topics: vec![ListOffsetsTopic {
-            name: topic.to_string(),
-            partitions: vec![ListOffsetsPartition {
-                partition_index: partition,
-                current_leader_epoch: -1,
-                timestamp,
-            }],
-        }],
-        timeout_ms: -1,
-    };
+    let request = build_list_offsets_request(topic, partition, timestamp, isolation_level);
     let response = cluster
         .send_to_broker::<ListOffsetsRequest, crate::protocol::ListOffsetsResponse>(
             leader_addr,
@@ -491,6 +648,7 @@ pub(crate) async fn list_offset_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consumer::positions::{EARLIEST_TIMESTAMP, LATEST_TIMESTAMP};
 
     fn parts(ps: &[(i32, &str)]) -> Vec<(String, i32)> {
         ps.iter().map(|(p, t)| (t.to_string(), *p)).collect()
@@ -584,5 +742,91 @@ mod tests {
         assert!(parse_previous_assignment(&[]).is_empty());
         assert!(parse_previous_assignment(&[0x00]).is_empty());
         assert!(parse_previous_assignment(&[0x00, 0x02, 0xff]).is_empty());
+    }
+
+    #[test]
+    fn list_offsets_request_carries_the_configured_isolation_level() {
+        let read_committed = build_list_offsets_request("t", 3, LATEST_TIMESTAMP, 1);
+        assert_eq!(
+            read_committed.isolation_level, 1,
+            "READ_COMMITTED ListOffsets must resolve latest against the LSO"
+        );
+        assert_eq!(read_committed.topics[0].name, "t");
+        assert_eq!(read_committed.topics[0].partitions[0].partition_index, 3);
+
+        let read_uncommitted = build_list_offsets_request("t", 3, EARLIEST_TIMESTAMP, 0);
+        assert_eq!(read_uncommitted.isolation_level, 0);
+    }
+
+    #[test]
+    fn offset_fetch_request_require_stable_follows_isolation_level() {
+        let entries = vec![OffsetFetchEntry {
+            topic: "t".to_string(),
+            topic_id: uuid::Uuid::nil(),
+            partitions: vec![0, 1],
+        }];
+        let read_committed = build_offset_fetch_request("g", &entries, true);
+        assert!(read_committed.require_stable);
+        assert_eq!(read_committed.groups.len(), 1);
+        assert_eq!(read_committed.groups[0].group_id, "g");
+        let topics = read_committed.groups[0].topics.as_ref().unwrap();
+        assert_eq!(topics[0].name, "t");
+        assert_eq!(topics[0].partition_indexes, vec![0, 1]);
+        // Legacy (< v8) fields are populated for brokers that negotiate an old
+        // OffsetFetch version.
+        assert_eq!(read_committed.topics.as_ref().unwrap()[0].name, "t");
+
+        let read_uncommitted = build_offset_fetch_request("g", &entries, false);
+        assert!(!read_uncommitted.require_stable);
+    }
+
+    #[test]
+    fn unstable_offset_commit_is_detected_at_every_response_level() {
+        let unstable = crate::protocol::OffsetFetchResponse {
+            groups: vec![crate::protocol::OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: 88,
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(is_unstable_offset_commit(&unstable, "g"));
+
+        let partition_level = crate::protocol::OffsetFetchResponse {
+            groups: vec![crate::protocol::OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: 0,
+                topics: vec![crate::protocol::OffsetFetchResponseTopics {
+                    name: "t".into(),
+                    topic_id: uuid::Uuid::nil(),
+                    partitions: vec![crate::protocol::OffsetFetchResponsePartitions {
+                        partition_index: 0,
+                        committed_offset: -1,
+                        committed_leader_epoch: -1,
+                        metadata: None,
+                        error_code: 88,
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        assert!(is_unstable_offset_commit(&partition_level, "g"));
+
+        let legacy = crate::protocol::OffsetFetchResponse {
+            groups: vec![],
+            error_code: 88,
+            ..Default::default()
+        };
+        assert!(is_unstable_offset_commit(&legacy, "g"));
+
+        let ok = crate::protocol::OffsetFetchResponse {
+            groups: vec![crate::protocol::OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: 0,
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(!is_unstable_offset_commit(&ok, "g"));
     }
 }

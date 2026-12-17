@@ -48,6 +48,26 @@ pub struct ConsumerConfig {
     pub max_wait: Duration,
     /// Maximum number of records returned by a single `poll()` call.
     pub max_poll_records: usize,
+    /// Transaction isolation level used for fetch requests (KIP-98).
+    ///
+    /// [`IsolationLevel::ReadCommitted`] makes the broker expose the last stable
+    /// offset (LSO) and return the list of aborted transactions, so records from
+    /// aborted transactions are filtered out before being handed to the caller.
+    pub isolation_level: IsolationLevel,
+    /// Maximum allowed time between two `poll()` calls in group mode.
+    ///
+    /// When a `poll()` arrives after more than this interval, the consumer
+    /// voluntarily leaves the group and rejoins it: the call returns
+    /// [`crate::KafkaError::RebalanceRequired`] and the next `poll()` waits for
+    /// the fresh assignment. This mirrors `max.poll.interval.ms` of the official
+    /// clients.
+    pub max_poll_interval: Duration,
+    /// Whether to use incremental fetch sessions (KIP-227) when the broker
+    /// supports them.
+    ///
+    /// Sessions are established automatically (FetchRequest v7+); this flag only
+    /// exists as an escape hatch to force sessionless fetches.
+    pub enable_fetch_sessions: bool,
     /// Group session timeout. If the coordinator receives no heartbeat within this
     /// window, the member is considered dead and its partitions are reassigned.
     pub session_timeout: Duration,
@@ -86,6 +106,9 @@ impl ConsumerConfig {
             partition_max_bytes: 1024 * 1024,
             max_wait: Duration::from_millis(500),
             max_poll_records: 500,
+            isolation_level: IsolationLevel::default(),
+            max_poll_interval: Duration::from_secs(5 * 60),
+            enable_fetch_sessions: true,
             session_timeout: Duration::from_secs(10),
             rebalance_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(3),
@@ -166,6 +189,31 @@ impl ConsumerConfig {
         self
     }
 
+    /// Set the transaction isolation level used for fetch requests.
+    pub fn with_isolation_level(mut self, isolation_level: IsolationLevel) -> Self {
+        self.isolation_level = isolation_level;
+        self
+    }
+
+    /// Convenience: only return records from committed (or non-transactional)
+    /// transactions.
+    pub fn with_read_committed(mut self) -> Self {
+        self.isolation_level = IsolationLevel::ReadCommitted;
+        self
+    }
+
+    /// Set the maximum allowed time between two `poll()` calls in group mode.
+    pub fn with_max_poll_interval(mut self, interval: Duration) -> Self {
+        self.max_poll_interval = interval;
+        self
+    }
+
+    /// Enable or disable incremental fetch sessions (KIP-227).
+    pub fn with_fetch_sessions(mut self, enabled: bool) -> Self {
+        self.enable_fetch_sessions = enabled;
+        self
+    }
+
     /// Set group session timeout.
     pub fn with_session_timeout(mut self, timeout: Duration) -> Self {
         self.session_timeout = timeout;
@@ -223,6 +271,40 @@ pub enum AutoOffsetReset {
     None,
 }
 
+/// Transaction isolation level for fetch requests (KIP-98).
+///
+/// Kafka stores transactional records until the transaction is either committed
+/// or aborted. A consumer that fetches with
+/// [`ReadUncommitted`](IsolationLevel::ReadUncommitted) (the default) sees every
+/// record, including records that will later be aborted. With
+/// [`ReadCommitted`](IsolationLevel::ReadCommitted) the broker only exposes
+/// records below the last stable offset (LSO) and reports the aborted
+/// transactions that overlap the response, which lets the consumer filter aborted
+/// records out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationLevel {
+    /// All records are visible, including records of aborted transactions.
+    #[default]
+    ReadUncommitted,
+    /// Only non-transactional and committed transactional records are visible.
+    ReadCommitted,
+}
+
+impl IsolationLevel {
+    /// Wire value of the fetch request `isolation_level` field.
+    pub(crate) fn as_i8(self) -> i8 {
+        match self {
+            IsolationLevel::ReadUncommitted => 0,
+            IsolationLevel::ReadCommitted => 1,
+        }
+    }
+
+    /// Whether aborted transaction records must be filtered out.
+    pub fn is_read_committed(self) -> bool {
+        matches!(self, IsolationLevel::ReadCommitted)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionAssignmentStrategy {
     /// Range assignment — each topic's partitions are divided contiguously
@@ -257,6 +339,9 @@ mod tests {
         assert_eq!(config.auto_offset_reset, AutoOffsetReset::Latest);
         assert_eq!(config.max_poll_records, 500);
         assert_eq!(config.max_wait, Duration::from_millis(500));
+        assert_eq!(config.isolation_level, IsolationLevel::ReadUncommitted);
+        assert_eq!(config.max_poll_interval, Duration::from_secs(300));
+        assert!(config.enable_fetch_sessions);
         assert!(!config.enable_at_least_once);
         assert_eq!(config.retries, 3);
     }
@@ -271,8 +356,36 @@ mod tests {
     }
 
     #[test]
-    fn with_at_least_once_flips_delivery_semantics() {
+    fn with_at_least_once_is_a_compatibility_flag() {
+        // `enable_at_least_once` is deprecated and a no-op: commits always
+        // track delivered records only. The builder is kept for source
+        // compatibility and must still set the flag.
         let config = ConsumerConfig::new().with_at_least_once();
         assert!(config.enable_at_least_once);
+        assert!(
+            !ConsumerConfig::new().enable_at_least_once,
+            "default keeps the safer delivered-only commit semantics"
+        );
+    }
+
+    #[test]
+    fn read_committed_maps_to_fetch_isolation_level() {
+        let config = ConsumerConfig::new().with_read_committed();
+        assert_eq!(config.isolation_level, IsolationLevel::ReadCommitted);
+        assert_eq!(config.isolation_level.as_i8(), 1);
+        assert!(config.isolation_level.is_read_committed());
+
+        let default = ConsumerConfig::new();
+        assert_eq!(default.isolation_level.as_i8(), 0);
+        assert!(!default.isolation_level.is_read_committed());
+    }
+
+    #[test]
+    fn poll_interval_and_session_escape_hatches() {
+        let config = ConsumerConfig::new()
+            .with_max_poll_interval(Duration::from_secs(30))
+            .with_fetch_sessions(false);
+        assert_eq!(config.max_poll_interval, Duration::from_secs(30));
+        assert!(!config.enable_fetch_sessions);
     }
 }

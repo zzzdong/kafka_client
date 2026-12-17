@@ -98,7 +98,7 @@ pub use producer::{
 // Consumer types
 pub use consumer::{
     AutoOffsetReset, Consumer, ConsumerConfig, ConsumerRecord, ConsumerStream, GroupHandle,
-    OffsetHandle, PartitionAssignmentStrategy,
+    IsolationLevel, OffsetHandle, PartitionAssignmentStrategy,
 };
 
 // Metadata types (read-only queries)
