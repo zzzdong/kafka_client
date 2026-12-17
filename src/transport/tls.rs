@@ -65,11 +65,70 @@ pub struct TlsNetworkStream {
     inner: tokio_rustls::client::TlsStream<TcpStream>,
 }
 
+/// A validated TLS client configuration ready to be used for a handshake.
+///
+/// Produced by [`TlsNetworkStream::prepare`]. Preparing performs all
+/// configuration validation and certificate/key file loading *without* any
+/// network I/O, so callers can report configuration errors as TLS failures
+/// before dialing the broker.
+pub struct PreparedTlsConfig {
+    connector: TlsConnector,
+    server_name: ServerName<'static>,
+}
+
 impl TlsNetworkStream {
     /// Establish a TLS connection (TCP connection + TLS handshake).
+    ///
+    /// The configuration is validated and prepared before dialing, so a bad
+    /// domain or mTLS configuration is reported as an `InvalidInput` /
+    /// file-read error even when the broker is unreachable.
+    ///
+    /// The returned [`io::Error`] does not distinguish TCP connection failures
+    /// from TLS handshake failures; callers that need to tell them apart (for
+    /// example to decide retryability) should use the staged API
+    /// ([`TcpNetworkStream::connect`](super::TcpNetworkStream::connect) +
+    /// [`TlsNetworkStream::prepare`] + [`TlsNetworkStream::handshake`]) or the
+    /// connection [`Builder`](crate::connection::Builder).
     pub async fn connect(addr: SocketAddr, config: TlsConfig) -> io::Result<Self> {
+        let prepared = Self::prepare(&config)?;
         let tcp = TcpStream::connect(addr).await?;
-        Self::from_stream(tcp, config).await
+        Self::handshake(tcp, prepared).await
+    }
+
+    /// Validate the TLS configuration and load its certificates/keys without
+    /// opening any connection.
+    ///
+    /// Errors are reported as [`io::Error`] and preserve their kind:
+    /// `InvalidInput` for an empty domain or half-configured mTLS, the
+    /// filesystem error kind for unreadable certificate/key files, and
+    /// `InvalidData` for malformed PEM or unusable certificates. A handshake
+    /// is only attempted when this returns `Ok`.
+    pub fn prepare(config: &TlsConfig) -> io::Result<PreparedTlsConfig> {
+        let domain = config.domain.clone();
+        let tls_config = Self::build_config(config)?;
+
+        let connector = TlsConnector::from(tls_config);
+        let server_name = ServerName::try_from(domain)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+        Ok(PreparedTlsConfig {
+            connector,
+            server_name,
+        })
+    }
+
+    /// Perform the TLS handshake over an already-established TCP stream using
+    /// a configuration returned by [`TlsNetworkStream::prepare`].
+    ///
+    /// Only the handshake runs here: errors are certificate/hostname/protocol
+    /// failures (or the peer closing the connection), never TCP dial failures.
+    pub async fn handshake(tcp: TcpStream, prepared: PreparedTlsConfig) -> io::Result<Self> {
+        let PreparedTlsConfig {
+            connector,
+            server_name,
+        } = prepared;
+        let tls_stream = connector.connect(server_name, tcp).await?;
+        Ok(Self { inner: tls_stream })
     }
 
     /// Perform the TLS handshake over an existing TCP stream.
@@ -79,15 +138,8 @@ impl TlsNetworkStream {
     /// - TCP-level failures (unreachable address, port not listening, etc.)
     /// - TLS-level failures (certificate errors, hostname mismatch, etc.)
     pub async fn from_stream(tcp: TcpStream, config: TlsConfig) -> io::Result<Self> {
-        let domain = config.domain.clone();
-        let tls_config = Self::build_config(&config)?;
-
-        let connector = TlsConnector::from(tls_config);
-        let server_name = ServerName::try_from(domain)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let tls_stream = connector.connect(server_name, tcp).await?;
-
-        Ok(Self { inner: tls_stream })
+        let prepared = Self::prepare(&config)?;
+        Self::handshake(tcp, prepared).await
     }
 
     /// Build a TLS client configuration.
@@ -259,6 +311,25 @@ mod tests {
         }
     }
 
+    /// Valid TLS configuration that trusts the checked-in test CA.
+    fn fixture_config() -> TlsConfig {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+        TlsConfig {
+            domain: "localhost".to_string(),
+            ca_cert_path: Some(format!("{dir}/ca-cert.pem")),
+            ..Default::default()
+        }
+    }
+
+    /// Reserve a local port and release it immediately so connecting is
+    /// refused.
+    fn closed_port() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        drop(listener);
+        addr
+    }
+
     #[test]
     fn empty_domain_is_rejected() {
         let config = TlsConfig::default();
@@ -305,6 +376,91 @@ mod tests {
         assert!(
             message.contains("/does/not/exist/client.crt"),
             "unexpected error: {message}"
+        );
+    }
+
+    // --- H1: staged connect helpers preserve the failing stage ---
+
+    #[test]
+    fn prepare_reports_configuration_errors_before_network_io() {
+        // Empty domain.
+        let err = TlsNetworkStream::prepare(&TlsConfig::default())
+            .err()
+            .expect("empty domain must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Half-configured mTLS.
+        let half = TlsConfig {
+            client_cert_path: Some("/does/not/exist/client.crt".to_string()),
+            ..fixture_config()
+        };
+        let err = TlsNetworkStream::prepare(&half)
+            .err()
+            .expect("half-configured mTLS must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Unreadable certificate/key files keep the filesystem error kind.
+        let missing = TlsConfig {
+            client_cert_path: Some("/does/not/exist/client.crt".to_string()),
+            client_key_path: Some("/does/not/exist/client.key".to_string()),
+            ..fixture_config()
+        };
+        let err = TlsNetworkStream::prepare(&missing)
+            .err()
+            .expect("missing certificate files must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn connect_to_closed_port_preserves_connection_refused_kind() {
+        let addr = closed_port();
+        let err = TlsNetworkStream::connect(addr, fixture_config())
+            .await
+            .err()
+            .expect("connecting to a closed port must fail");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused,
+            "TCP dial error kind must survive TlsNetworkStream::connect: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_validates_configuration_before_dialing() {
+        // Empty domain + closed port: the configuration error is reported
+        // (InvalidInput), not the TCP connection failure.
+        let err = TlsNetworkStream::connect(closed_port(), TlsConfig::default())
+            .await
+            .err()
+            .expect("empty domain must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn handshake_with_non_tls_server_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"not a tls server\n").await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let prepared = TlsNetworkStream::prepare(&fixture_config()).expect("prepare config");
+        let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+        let err = TlsNetworkStream::handshake(tcp, prepared)
+            .await
+            .err()
+            .expect("handshake against a non-TLS peer must fail");
+        let _ = server.await;
+        assert_ne!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused,
+            "a handshake failure must not look like a TCP dial failure: {err}"
         );
     }
 }

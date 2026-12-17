@@ -173,19 +173,42 @@ impl Builder {
 
         // 1. Establish the transport (TCP, optionally wrapped in TLS).
         //
-        // `TransportConnector` returns a plain `io::Error`; map it here so the
-        // per-stage error contract documented on `build()` is preserved.
-        let uses_tls = self.security_protocol.uses_tls();
-        let stream =
-            crate::transport::TransportConnector::connect(self.addr, &self.security_protocol)
-                .await
-                .map_err(|e| {
-                    if uses_tls {
-                        KafkaError::tls(self.addr.to_string(), e)
-                    } else {
+        // The two stages are kept separate so the error layer reflects the
+        // failing stage:
+        // * TLS configuration validation (empty domain, half-configured mTLS,
+        //   unreadable certificate/key files) runs before any network I/O and
+        //   maps to `TlsError` (terminal) even when the broker is unreachable;
+        // * the TCP connect maps to `KafkaError::Io`, preserving the original
+        //   `io::ErrorKind` and source so transient kinds (`ConnectionRefused`,
+        //   `TimedOut`, ...) stay retryable;
+        // * only the TLS handshake itself maps to `TlsError` (terminal), so a
+        //   certificate/hostname/protocol failure is never retried while a
+        //   dead broker behind TLS/SASL_SSL is.
+        let stream: Box<dyn crate::transport::NetworkStream> = match &self.security_protocol {
+            crate::transport::SecurityProtocol::Plaintext
+            | crate::transport::SecurityProtocol::SaslPlaintext => {
+                let tcp = crate::transport::TcpNetworkStream::connect(self.addr)
+                    .await
+                    .map_err(|e| {
                         KafkaError::io_context(format!("failed to connect to {}", self.addr), e)
-                    }
-                })?;
+                    })?;
+                Box::new(tcp)
+            }
+            crate::transport::SecurityProtocol::Ssl(config)
+            | crate::transport::SecurityProtocol::SaslSsl(config) => {
+                let prepared = crate::transport::TlsNetworkStream::prepare(config)
+                    .map_err(|e| KafkaError::tls(self.addr.to_string(), e))?;
+                let tcp = crate::transport::TcpNetworkStream::connect(self.addr)
+                    .await
+                    .map_err(|e| {
+                        KafkaError::io_context(format!("failed to connect to {}", self.addr), e)
+                    })?;
+                let tls = crate::transport::TlsNetworkStream::handshake(tcp.into_inner(), prepared)
+                    .await
+                    .map_err(|e| KafkaError::tls(self.addr.to_string(), e))?;
+                Box::new(tls)
+            }
+        };
 
         let framed = KafkaFramed::new(Framed::new(
             stream,
@@ -263,9 +286,13 @@ impl Builder {
     ///
     /// Errors are structured and keep their layer (see [`KafkaError`]):
     /// - [`KafkaError::Io`] — TCP connection failure (address unreachable, port
-    ///   not listening, etc.); retryable only for transient I/O kinds;
-    /// - [`KafkaError::TlsError`] — TLS handshake/certificate failure
-    ///   (terminal: security/configuration problem);
+    ///   not listening, etc.), including brokers behind TLS/SASL_SSL; retryable
+    ///   only for transient I/O kinds;
+    /// - [`KafkaError::TlsError`] — TLS configuration validation (empty domain,
+    ///   half-configured mTLS, unreadable certificate/key files), certificate
+    ///   or handshake failure (terminal: security/configuration problem). The
+    ///   configuration is validated before the TCP dial, so a misconfiguration
+    ///   is reported as `TlsError` even when the broker is unreachable;
     /// - [`KafkaError::Protocol`] — wire/protocol failure during the handshake
     ///   (for example a malformed `ApiVersions` response);
     /// - [`KafkaError::BrokerError`] — the broker rejected `ApiVersions`
@@ -364,6 +391,45 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
 
+    use crate::error::{BrokerConnError, BrokerConnErrors, ErrorLayer};
+    use crate::transport::{SecurityProtocol, TlsConfig};
+
+    /// Reserve a local port and release it immediately, so connecting to it is
+    /// refused (deterministic stand-in for a dead broker).
+    fn closed_port() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        drop(listener);
+        addr
+    }
+
+    /// A valid TLS configuration that does not depend on the system trust
+    /// store: it trusts the checked-in test CA and uses a matching domain.
+    fn tls_config_with_fixture_ca() -> TlsConfig {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+        TlsConfig {
+            domain: "localhost".to_string(),
+            ca_cert_path: Some(format!("{dir}/ca-cert.pem")),
+            ..Default::default()
+        }
+    }
+
+    fn test_builder(addr: SocketAddr, protocol: SecurityProtocol) -> Builder {
+        Builder::new(
+            addr,
+            protocol,
+            "test-client".to_string(),
+            "0.0.0".to_string(),
+        )
+    }
+
+    fn broker_conn_errors(addr: SocketAddr, error: &KafkaError) -> BrokerConnErrors {
+        BrokerConnErrors(vec![BrokerConnError {
+            addr: addr.to_string(),
+            error: error.clone(),
+        }])
+    }
+
     // --- SASL PLAIN plaintext gate (Builder defense in depth) ---
 
     #[tokio::test]
@@ -389,7 +455,7 @@ mod tests {
 
     #[tokio::test]
     async fn builder_allows_plain_sasl_with_explicit_opt_in() {
-        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addr = closed_port();
         let builder = Builder::new(
             addr,
             crate::transport::SecurityProtocol::SaslPlaintext,
@@ -408,6 +474,189 @@ mod tests {
             matches!(err, KafkaError::Io { .. }),
             "unexpected error: {err:?}"
         );
+    }
+
+    // --- H1: transport stage error layering (TCP vs TLS) ---
+
+    #[tokio::test]
+    async fn tls_tcp_connect_refused_is_retryable_io_error() {
+        let addr = closed_port();
+        for protocol in [
+            SecurityProtocol::Ssl(tls_config_with_fixture_ca()),
+            SecurityProtocol::SaslSsl(tls_config_with_fixture_ca()),
+        ] {
+            let err = test_builder(addr, protocol)
+                .build()
+                .await
+                .err()
+                .expect("expected TCP connect error");
+            assert!(
+                matches!(
+                    &err,
+                    KafkaError::Io {
+                        kind: std::io::ErrorKind::ConnectionRefused,
+                        ..
+                    }
+                ),
+                "a refused TCP connection behind TLS must be a transport Io error, got: {err:?}"
+            );
+            assert!(
+                err.is_retryable(),
+                "a dead broker behind TLS/SASL_SSL must stay retryable: {err:?}"
+            );
+            assert_eq!(err.layer(), ErrorLayer::Transport);
+
+            // Bootstrap aggregation keeps the retryable classification.
+            let aggregated = KafkaError::NoBootstrapBrokerAvailable(broker_conn_errors(addr, &err));
+            assert!(aggregated.is_retryable(), "{aggregated:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plaintext_connect_refused_is_retryable_io_error() {
+        let addr = closed_port();
+        let err = test_builder(addr, SecurityProtocol::Plaintext)
+            .build()
+            .await
+            .err()
+            .expect("expected TCP connect error");
+        assert!(
+            matches!(
+                &err,
+                KafkaError::Io {
+                    kind: std::io::ErrorKind::ConnectionRefused,
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(err.is_retryable());
+        assert_eq!(err.layer(), ErrorLayer::Transport);
+    }
+
+    #[tokio::test]
+    async fn tls_configuration_errors_are_terminal_tls_errors() {
+        // The broker address is deliberately unreachable: TLS configuration is
+        // validated before any TCP dial, so misconfiguration is reported as a
+        // terminal TLS error instead of a retryable connection failure.
+        let addr = closed_port();
+
+        // Empty domain.
+        let err = test_builder(addr, SecurityProtocol::Ssl(TlsConfig::default()))
+            .build()
+            .await
+            .err()
+            .expect("expected TLS configuration error");
+        assert!(
+            matches!(
+                &err,
+                KafkaError::TlsError {
+                    kind: std::io::ErrorKind::InvalidInput,
+                    ..
+                }
+            ),
+            "empty TLS domain must be a terminal TlsError, got: {err:?}"
+        );
+        assert!(!err.is_retryable());
+        assert_eq!(err.layer(), ErrorLayer::Transport);
+
+        // Half-configured mTLS (cert without key).
+        let half_mtls = TlsConfig {
+            client_cert_path: Some("/does/not/exist/client.crt".to_string()),
+            ..tls_config_with_fixture_ca()
+        };
+        let err = test_builder(addr, SecurityProtocol::Ssl(half_mtls))
+            .build()
+            .await
+            .err()
+            .expect("expected mTLS configuration error");
+        assert!(
+            matches!(
+                &err,
+                KafkaError::TlsError {
+                    kind: std::io::ErrorKind::InvalidInput,
+                    ..
+                }
+            ),
+            "half-configured mTLS must be a terminal TlsError, got: {err:?}"
+        );
+        assert!(!err.is_retryable());
+
+        // Unreadable client certificate/key files.
+        let missing_files = TlsConfig {
+            client_cert_path: Some("/does/not/exist/client.crt".to_string()),
+            client_key_path: Some("/does/not/exist/client.key".to_string()),
+            ..tls_config_with_fixture_ca()
+        };
+        let err = test_builder(addr, SecurityProtocol::Ssl(missing_files))
+            .build()
+            .await
+            .err()
+            .expect("expected certificate read error");
+        assert!(
+            matches!(&err, KafkaError::TlsError { .. }),
+            "unreadable mTLS files must be a terminal TlsError, got: {err:?}"
+        );
+        assert!(!err.is_retryable());
+
+        // A bootstrap list whose only failure is a TLS configuration error must
+        // not be retryable.
+        let aggregated = KafkaError::NoBootstrapBrokerAvailable(broker_conn_errors(addr, &err));
+        assert!(!aggregated.is_retryable(), "{aggregated:?}");
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_failure_is_terminal_tls_error() {
+        // Case 1: the TCP listener accepts and closes immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let err = test_builder(addr, SecurityProtocol::Ssl(tls_config_with_fixture_ca()))
+            .build()
+            .await
+            .err()
+            .expect("expected handshake failure");
+        server.await.expect("accept task");
+        assert!(
+            matches!(&err, KafkaError::TlsError { .. }),
+            "a failed TLS handshake must be a terminal TlsError, got: {err:?}"
+        );
+        assert!(!err.is_retryable());
+        assert_eq!(err.layer(), ErrorLayer::Transport);
+
+        // Case 2: the TCP listener accepts and sends non-TLS garbage.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"not a tls server\n").await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let err = test_builder(
+            addr,
+            SecurityProtocol::SaslSsl(tls_config_with_fixture_ca()),
+        )
+        .build()
+        .await
+        .err()
+        .expect("expected handshake failure");
+        server.await.expect("accept task");
+        assert!(
+            matches!(&err, KafkaError::TlsError { .. }),
+            "a non-TLS peer must fail the handshake as a terminal TlsError, got: {err:?}"
+        );
+        assert!(!err.is_retryable());
+        assert_eq!(err.layer(), ErrorLayer::Transport);
     }
 
     #[test]

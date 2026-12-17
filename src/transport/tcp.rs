@@ -22,6 +22,16 @@ impl TcpNetworkStream {
     pub fn from_stream(stream: TcpStream) -> Self {
         Self { inner: stream }
     }
+
+    /// Consume this wrapper and return the underlying [`TcpStream`].
+    ///
+    /// Used to split connection establishment into a TCP stage and a TLS
+    /// handshake stage (`TcpNetworkStream::connect` then
+    /// [`TlsNetworkStream::handshake`](super::TlsNetworkStream::handshake)),
+    /// so TCP failures can be classified separately from TLS failures.
+    pub fn into_inner(self) -> TcpStream {
+        self.inner
+    }
 }
 
 // AsyncRead implementation
