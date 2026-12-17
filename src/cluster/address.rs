@@ -28,6 +28,11 @@ pub(crate) async fn resolve(host: &str, port: i32) -> Result<SocketAddr> {
     let port = u16::try_from(port).map_err(|_| {
         KafkaError::InvalidConfiguration(format!("invalid broker port {port} for host '{host}'"))
     })?;
+    if port == 0 {
+        return Err(KafkaError::InvalidConfiguration(format!(
+            "invalid broker port 0 for host '{host}'"
+        )));
+    }
 
     // An empty (or whitespace-only) host must never reach `lookup_host`:
     // depending on the platform resolver it could be interpreted as a local
@@ -43,7 +48,14 @@ pub(crate) async fn resolve(host: &str, port: i32) -> Result<SocketAddr> {
     }
 
     let mut resolved = tokio::net::lookup_host((host, port)).await.map_err(|e| {
-        KafkaError::io_context(format!("failed to resolve address '{host}:{port}'"), e)
+        // A failed lookup is a transient transport problem, not a configuration
+        // error: normalize the platform-specific `Uncategorized`/`Other` kind to
+        // `AddrNotAvailable` so the central retry policy treats it as retryable,
+        // while keeping the original resolver error as the source.
+        KafkaError::io_context(
+            format!("failed to resolve address '{host}:{port}'"),
+            std::io::Error::new(ErrorKind::AddrNotAvailable, e),
+        )
     })?;
     resolved.next().ok_or_else(|| {
         KafkaError::io_message(
@@ -137,9 +149,11 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_port_is_rejected() {
-        let err = resolve("127.0.0.1", 70000).await.unwrap_err();
-        assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
-        assert!(err.to_string().contains("port"), "unexpected error: {err}");
+        for port in [0, 70000] {
+            let err = resolve("127.0.0.1", port).await.unwrap_err();
+            assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
+            assert!(err.to_string().contains("port"), "unexpected error: {err}");
+        }
     }
 
     #[tokio::test]
@@ -177,6 +191,23 @@ mod tests {
             err.to_string()
                 .contains("failed to resolve address 'host.invalid:9092'"),
             "unexpected error: {err}"
+        );
+        // Resolver failures are transient transport conditions: the normalized
+        // kind is retryable and the original resolver error remains the source.
+        assert!(
+            matches!(
+                &err,
+                KafkaError::Io {
+                    kind: ErrorKind::AddrNotAvailable,
+                    source: Some(_),
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            err.is_retryable(),
+            "DNS lookup failures should be retryable"
         );
     }
 

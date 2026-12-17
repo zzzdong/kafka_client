@@ -42,7 +42,8 @@ pub enum ErrorLayer {
     /// metadata/routing misses.
     Broker,
     /// Authentication layer: credentials, SASL mechanism exchange and
-    /// TLS/authentication identity failures.
+    /// authentication identity failures (TLS handshake/certificate failures
+    /// belong to [`ErrorLayer::Transport`]).
     Authentication,
     /// Configuration layer: invalid client configuration or caller input
     /// rejected before reaching a broker.
@@ -412,7 +413,7 @@ impl fmt::Display for BufferResource {
 /// | [`ErrorLayer::Transport`] | [`KafkaError::Io`], [`KafkaError::TlsError`], [`KafkaError::ConnectionClosed`], [`KafkaError::RequestTimeout`], [`KafkaError::NoBootstrapBrokerAvailable`], [`KafkaError::NoBrokerAvailable`], [`KafkaError::NoCoordinator`] | Socket/TLS/connection lifecycle and cluster connectivity |
 /// | [`ErrorLayer::Protocol`] | [`KafkaError::Protocol`], [`KafkaError::UnsupportedApi`], [`KafkaError::CorrelationIdMismatch`] | Kafka wire framing, encoding/decoding, response validation and version negotiation |
 /// | [`ErrorLayer::Broker`] | [`KafkaError::ProduceError`], [`KafkaError::TransactionError`], [`KafkaError::OffsetCommitError`], [`KafkaError::GroupError`], [`KafkaError::BrokerError`], [`KafkaError::TopicNotFound`], [`KafkaError::PartitionNotFound`], [`KafkaError::OffsetNotFound`] | Broker-reported Kafka error codes and cluster metadata/routing misses |
-/// | [`ErrorLayer::Authentication`] | [`KafkaError::AuthenticationFailed`], [`KafkaError::MechanismNotSupported`], [`KafkaError::SaslError`] | Credentials, SASL mechanism and TLS/authentication identity failures |
+/// | [`ErrorLayer::Authentication`] | [`KafkaError::AuthenticationFailed`], [`KafkaError::MechanismNotSupported`], [`KafkaError::SaslError`] | Credentials, SASL mechanism and authentication identity failures |
 /// | [`ErrorLayer::Configuration`] | [`KafkaError::InvalidConfiguration`], [`KafkaError::BufferLimitExceeded`] | Invalid client configuration or caller input rejected before reaching a broker |
 /// | [`ErrorLayer::ClientState`] | [`KafkaError::RebalanceRequired`], [`KafkaError::IllegalGeneration`], [`KafkaError::UnknownMemberId`], [`KafkaError::NoOffsetStored`], [`KafkaError::InvalidTransactionState`] | Client-side state-machine conditions (group membership, offsets, transactions) |
 ///

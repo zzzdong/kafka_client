@@ -24,7 +24,10 @@
 //!   `ToSocketAddrs` or `tokio::net::lookup_host` directly any more.
 //! * **Retries**: retryable broker codes follow the central
 //!   [`KafkaError::broker_code_is_retryable`] policy; transport and DNS
-//!   failures are retried only when the lookup opts in (`retry_transport`).
+//!   failures are retried only when the lookup opts in (`retry_transport`)
+//!   **and** the central [`KafkaError::is_retryable`] classification considers
+//!   them transient (TLS, authentication, configuration and protocol decode
+//!   failures are terminal and returned immediately).
 //!   Attempts are bounded by `max_attempts` (the first attempt always runs)
 //!   and, when set, by `deadline`; each RPC wait is raced against the deadline
 //!   and each backoff sleep is clamped to the remaining budget.
@@ -258,8 +261,12 @@ pub(crate) async fn find_coordinator(
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                // Retry transport failures only when the policy opts in and the
+                // central classification considers the error transient: TLS,
+                // authentication, configuration and protocol decode failures
+                // are terminal and must not be retried until the deadline.
                 match retry_decision(
-                    lookup.retry_transport,
+                    lookup.retry_transport && error.is_retryable(),
                     attempt,
                     lookup.max_attempts,
                     lookup.transport_retry_delay,
@@ -316,7 +323,7 @@ pub(crate) async fn find_coordinator(
             Ok(addr) => return Ok(addr),
             Err(error) => {
                 match retry_decision(
-                    lookup.retry_transport,
+                    lookup.retry_transport && error.is_retryable(),
                     attempt,
                     lookup.max_attempts,
                     lookup.transport_retry_delay,
