@@ -9,6 +9,13 @@
 > **2026-12-18，0.10.0 `5470da1`**：P-04（Option/tagged/encoded_as_bytes 编解码对称）
 > 与 P-05（RecordBatch 压缩/xerial Snappy）已修复并以 Kafka 4.4 golden 验证。
 > 详见 [README.md](README.md#0100-架构改造记录commit-5470da1)。
+>
+> **2026-12-18，0.11.0 `5be7c5b`**：Q-04 非测试 panic 面在 connection/cluster/
+> transport/sasl/wire 与 protocol-core 收敛（`decode_unsigned_varint` 兼容 API
+> 保留显式 panic 并文档+测试）；`FetchResponse` 多 batch 解码拒绝尾随/截断；
+> derive 非法属性/默认值改为编译错误；TLS 下 TCP 失败与握手失败分层。
+> R-10 的完全 SASLprep 与真实 broker `-PLUS` 互操作仍为遗留。
+> 详见 [README.md](README.md#0110-架构改造记录commit-5be7c5b)。
 
 ## R-01 协议解码多处无边界检查，可 panic
 

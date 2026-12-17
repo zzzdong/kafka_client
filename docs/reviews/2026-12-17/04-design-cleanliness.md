@@ -1,11 +1,13 @@
 # 设计差距与干净度
 
-> **状态（2026-12-18，0.10.0 `5470da1`）**：D-01、D-04 已修复；D-02 主体
-> （fetch session/read_committed/poll/seek/max.poll.interval）已修复，tombstone
-> `Option<Bytes>` 未做；D-03、D-05、D-07 仍 Open；D-06 完成连接池单飞重连与
-> 异步 DNS，coordinator/DNS 收敛待续；Q-01/Q-03/Q-04/Q-07 部分完成，Q-05 完成
-> （rustdoc 与 CI 全绿），Q-02/Q-06 待续。详见
-> [README.md](README.md#0100-架构改造记录commit-5470da1)。
+> **状态（2026-12-18，0.11.0 `5be7c5b`）**：D-01~D-07 均已关闭——
+> D-02 完成 tombstone `Option<Bytes>` 与 stale topic-id 恢复；D-03 完成标准
+> subscription/assignment 并以移除 `CooperativeSticky` 收口（KIP-429 未实现，
+> 文档明确）；D-05 分层错误模型完成；D-06 coordinator 查找与 DNS 收敛完成
+> （控制面 RPC 仍内联为已知遗留）；D-07 API 一致性完成。Q-01（admin/connection
+> 等拆分）、Q-02、Q-04、Q-05、Q-06、Q-07 完成；Q-03 部分修复（GSSAPI/SASL 探测
+> 错误保留 source 列入后续）。详见
+> [README.md](README.md#0110-架构改造记录commit-5be7c5b)。
 
 ## 设计 / 语义（D）
 

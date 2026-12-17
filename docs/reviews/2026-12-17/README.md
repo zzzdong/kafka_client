@@ -295,3 +295,78 @@ D-06 连接池基础设施、P-04/P-05 协议遗留，并拆分 producer/consume
 - **Q-01/Q-02/Q-03/Q-04/Q-06/Q-07**：admin.rs 拆分、死代码/吞错/unwrap 清理、
   注释语言统一、故障注入（断连/慢 broker/leader 迁移/ACL）测试；
   derive 非 Option 裸类型/路径限定类型的健壮性；协议层单响应多 RecordBatch 解码。
+
+## 0.11.0 架构改造记录（commit `5be7c5b`）
+
+0.11.0 收口 2026-12-17 审查剩余 P2 项（D-02 tombstone、D-03、D-05、D-06 残留、
+D-07、Q-01 剩余拆分、Q-02/Q-03/Q-04/Q-06/Q-07），并修复发布前独立复审发现的
+High/Medium 缺陷。本地 tag `v0.11.0` 指向 `5be7c5b`（未推送/未 publish）。
+版本：`kafka_client` 0.11.0，`kafka-client-protocol`/`-core`/`-derive` 与
+`krb5-gss` 0.3.1（`kafka-client-protocol-codegen` 保持 0.2.0，不发布）。
+
+| 范围 | 提交 |
+|---|---|
+| D-05 分层错误模型：`ErrorLayer`、结构化 `Io`/`TlsError`/`Protocol`、`ErrorSource`/`source()`、`broker_code()`、`BufferLimitExceeded`、集中 retry/terminal/corruption 策略、调用点迁移 | `bbe2fff` |
+| D-03 标准 `ConsumerProtocolSubscription`/`Assignment` 线格式（v2/v0-v1，Java v3 兼容）、`Sticky` 用标准 `owned_partitions`、移除 `CooperativeSticky`（KIP-429 未实现） | `fce8a86` |
+| D-02 tombstone：`ConsumerRecord`/`ProducerRecord.value: Option<Bytes>`、producer tombstone builders、null/empty 全链路与事务测试；D-07 API 一致性：`Client::close(self)`、可失败工厂 + `validate()`、`OffsetHandle`/`GroupHandle` 返回 `Result`、`NewTopic` 自动 `-1` | `fa3b770` |
+| Q-01 `connection` 拆分（handle/reactor/sequential/builder/handshake）、Q-02 死代码、Q-04 非测试 panic、Q-06 本范围注释英文化 + cluster/SCRAM 吞错/地址修复 | `635c979` |
+| D-06 coordinator 查找三处收敛（`cluster::coordinator`）+ 全部 DNS 经异步 `cluster::address` + bootstrap/host:port 解析 | `54b8546` |
+| Q-06 协议 crates / tests / examples 注释英文化、derive 死代码/吞错清理、`VersionRange::try_parse`、codegen 模板英文化 | `62f2f25` |
+| Q-07 `tests/java_interop.rs` + Java fixture（混组双向 leader）、`tests/fault_injection.rs`、connection 故障注入单测、broker 重连 single-flight/退避单测 | `7fb6961` |
+| Q-01 `admin.rs` 拆分为 `src/admin/{mod,types,topics,groups,configs,acls,records,offset_fetch,offset_commit}.rs` | `b4d3ee1` |
+| stale topic-id 恢复 F-1/F-2/F-3：group subscribe OffsetFetch、活动增量 fetch session、producer 重试重解析；测试 L1/L2/L3 | `f3c7de3` |
+| 复审修复：TLS/SASL_SSL 下 TCP 失败归可重试 `Io`（仅握手/配置/证书为 `TlsError`） | `55a1398` |
+| 复审修复：`FetchResponse` 多 RecordBatch（`Option<Vec<RecordBatch>>` + derive `Option<Vec<T>>` + fetcher 全量处理）；derive 版本范围/default 严格校验 | `bb09e68` |
+| 复审修复：心跳/协调者迁移与 Join/Sync 瞬时错误保留成员状态、异构订阅分配、sticky generation 裁决、`max_wait=0` 校验 | `6202aba` |
+| 复审修复：producer `PartitionNotFound`/`TopicNotFound` 重试刷新、`retries` 口径（不含首次尝试）、`MESSAGE_TOO_LARGE` 直接拆分、错误保留 | `357e643` |
+| 复审修复：OffsetFetch 保码优先于 name 解析、`UNKNOWN_TOPIC_OR_PARTITION` 分级、不可解析响应有界、OffsetCommit stale topic-id 重建重试；fault_injection 扩至 9 项（含 producer 重建窗口） | `ff5904f` |
+| 复审修复：coordinator 不重试 terminal 传输错误、DNS 失败规范化为可重试 `Io(AddrNotAvailable)`、port 0 拒绝、错误层文档修正 | `600b8be` |
+| 版本（0.11.0 / 0.3.1）、CHANGELOG、README、CI/run-all-tests、publish.sh、多 topic 可重复测试、Java fixture WARN 断言 | `5be7c5b` |
+
+### 逐项状态
+
+| ID | 状态 | 说明 |
+|---|---|---|
+| D-01 | Fixed (0.10) | 有界 accumulator/背压、per-broker 多分区合批、真实压缩、per-broker in-flight、数据面异步 I/O；控制面 RPC 仍在 actor 内联但均受 deadline 约束（遗留项见下） |
+| D-02 | Fixed (0.11) | 0.10 主体 + tombstone `Option<Bytes>`、多 batch FetchResponse 全量解码/交付、topic 删除重建后的 OffsetFetch/fetch session/OffsetCommit/producer 重试恢复（9 项故障注入测试） |
+| D-03 | Fixed (0.11) | 标准 subscription v2 + versioned assignment（Kafka 4.4 golden、Java 混组双向 leader 实跑）；`Sticky` 基于标准 `owned_partitions`；`CooperativeSticky` 移除、KIP-429 未实现（文档明确）；异构订阅按 topic 订阅者集合分配；sticky 冲突按 generation 优先。**残留**：跨实现粘性 best-effort（Java eager StickyAssignor 用私有 user_data）；`Range`/`RoundRobin` 与 Java 互操作仅由同一线格式推断，未单独实跑 |
+| D-04 | Fixed (0.10) | 变更操作不重放、NOT_CONTROLLER 仅全量时重试、offsets/组/配置错误逐项透传、不再伪造 topic |
+| D-05 | Fixed (0.11) | `ErrorLayer`/结构化 `Io`/`TlsError`/`Protocol`/`ErrorSource`/`broker_code`、中央 retryable/terminal/corruption 策略并迁移全部调用点；TLS 下 TCP 失败与握手失败分层；SCRAM 保留 `SaslError`。**残留**：GSSAPI/无凭据 SASL 探测错误仍以 `AuthenticationFailed` 字符串呈现，保留原始 `KerberosError`/source 尚未完成 |
+| D-06 | Fixed (0.11) | `cluster::coordinator` 统一三套查找（consumer/admin/transaction/EOS group），全部 DNS 经 `cluster::address` 异步解析；DNS 失败可重试且保留 source；bootstrap 支持 `[::1]:port`。**残留**：producer/consumer 事件循环的控制面 RPC 仍内联（受 deadline 约束）；DNS 仅取首个解析地址；`send_offsets_to_transaction` 的 group 查找采用 transaction 重试策略（已文档化） |
+| D-07 | Fixed (0.11) | `Client::close(self)`；`producer*`/`consumer*` 返回 `Result` 且构造前 `validate()`；`OffsetHandle`/`GroupHandle` 返回 `Result`；`NewTopic` 有 replica_assignments 自动 `-1/-1`；`max_wait=0` 等合法配置不再误拒 |
+| P-04 | Fixed (0.10) | Option 字段级/Message 封套、tagged Option/默认值/解码、非 Option `encoded_as_bytes`、codegen nullable struct、golden 校验；0.11 进一步严格化 derive 属性解析 |
+| P-05 | Fixed (0.10) | RecordBatch 真正压缩（gzip/snappy xerial/lz4/zstd）、xerial 编解码、CRC/长度/计数/attributes 一致性、Kafka 4.4 双向互操作验证 |
+| Q-01 | Fixed (0.11) | producer/consumer/connection/admin/gss/crypto 均已拆分（admin 单文件 ≤786 行；connection 单文件 ≤507 行）；`krb5-gss/src/kerberos/asn1.rs`（约 1400 行）不在原 Q-01 清单内，可作为后续可选拆分 |
+| Q-02 | Fixed (0.11) | 删除 cluster/SCRAM/derive/codegen 等死代码与无用参数；保留生成 crate `#![allow(unused)]`、测试 helper 与静态 invariant expect 并说明 |
+| Q-03 | 部分修复 | offsets/commit/描述/metadata/KDC/derive `.ok()` 等吞错已修复；保留 reactor `let _ = tx.send`（接收端可能已取消）与 GSSAPI/SASL 探测错误压平（见 D-05 残留） |
+| Q-04 | Fixed (0.11) | connection/cluster/transport/sasl/wire 与 protocol-core 非测试 panic 面收敛为 0（`decode_unsigned_varint` 兼容 API 保留显式 panic 并文档+测试）；derive 的 `expect` 均为编译期静态 invariant；`VersionRange::parse` 非法输入安全回退、新增 `try_parse` |
+| Q-05 | Fixed (0.10) | README 版本/示例更新；`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` 通过并纳入 CI；CI lint/unit/MSRV 改为 workspace；0.11 保持全绿并补充测试矩阵说明 |
+| Q-06 | Fixed (0.11) | `src/**`、protocol crates、tests、examples 注释/文档统一英文；生成 `version_map.rs` 注释与模板同步；仅历史审查文档保留中文 |
+| Q-07 | Fixed (0.11) | Java 混组双向 leader（2 场景）、9 项故障注入（断连/半包/慢 broker/重连 single-flight/元数据与 topic 重建恢复）、tombstone/read_committed/事务、connection/broker 单测；CI single-node 新增 `admin`/`producer_api`/`transactions`/`consumer_api`/`fault_injection`；`run-all-tests.sh` 启动单节点栈跑 `fault_injection` 与 opt-in `java_interop`。**残留**：ACL 拒绝路径需带非 superuser principal 的 ACL 集群；真实多 broker leader 迁移、3-broker 下 Java 混组与 `java_interop` 默认 CI 覆盖未做；`java_interop` 为 opt-in（需 JDK + kafka-clients） |
+
+### 发布前复审与验证
+
+- 发布前两路独立只读复审（消费者/生产者/协议语义；基础设施/错误模型/API/发布文档）发现并修复：
+  - TLS/SASL_SSL 下 TCP 建连失败被误判为 terminal `TlsError`（修复：分阶段 TCP/TLS 错误映射）；
+  - `FetchResponse` 多 batch 记录静默截断、`RecordBatch::decode_all` 无调用方（修复：`Option<Vec<RecordBatch>>` + derive `Option<Vec<T>>` + fetcher 逐 batch 处理，非法尾随/截断报错）；
+  - 心跳 `NOT_COORDINATOR`/`COORDINATOR_*` 与传输失败被静默忽略、Join/Sync 瞬时错误清空 member_id/previous_assignment 导致 ghost member/sticky 丢失（修复：协调者失效/重新发现 + 成员状态保留策略 + `CoordinatorChanged` 同步）；
+  - 异构订阅分配忽略成员 `topics`、sticky 冲突忽略 generation（修复：`consumer::assignor` 按订阅者集合分配、generation 优先）；
+  - derive 非法版本范围/default 静默回退（修复：编译错误）；
+  - producer `PartitionNotFound`/`TopicNotFound` 重试不刷新 metadata（重建窗口可能卡到 delivery timeout）、`retries=0` 多一次重试（修复：重试前有界 refresh/重解析、`retries` 不含首次尝试）；
+  - stale topic-id 遗留：OffsetFetch 解析失败退化为 Protocol 错误、`UNKNOWN_TOPIC_OR_PARTITION` 无条件重置 session/绕过 debounce、OffsetCommit 不刷新旧 topic id（修复：保码优先+退避、分级 stale 判定+不可解析有界、commit 重建重试）；
+  - coordinator 事务策略重试 terminal 错误、DNS 失败分类为 terminal、port 0 接受（修复：terminal 过滤、`AddrNotAvailable` 规范化、port 0 拒绝）；
+  - README 示例缺 import/`{error}` 不可编译、测试矩阵与脚本/CI 不一致、publish.sh 缺 `krb5-gss` 与硬编码版本、`tests/multi_topic.rs` 固定名称跨运行累积、Java fixture 提交失败仅 WARN（均已修）。
+- 最终验证（`5be7c5b` 代码状态）：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p kafka_client --all-targets --features integration_tests -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` 全部通过。
+  - `cargo test --workspace`：kafka_client **439**、krb5-gss **127**、protocol-core **46**、protocol **32**（+ 集成测试 2+2+3）、derive **13**、codegen **9**，全部通过（0 failed）。
+  - 本地 Kafka 4.4 KRaft 单 broker（PLAINTEXT，127.0.0.1:9092）集成回归 **18 个目标、71 项全部通过**：produce_consume(4)、produce_with_keys(1)、producer_acks(4)、large_batch(1)、multi_topic(1)、producer_accumulator(11)、consumer_semantics(5)、admin(11)、producer_api(6)、transactions(3)、consumer_api(3)、offset_commit(1)、offset_reset(1)、consumer_group(3)、consumer_seek(1)、cluster(4)、fault_injection(9)、java_interop(2，`KAFKA_INTEROP_JAVA=1` 实跑 Java 混组)。
+  - 未在本轮本地复跑：SASL/TLS/ACL/Kerberos 相关目标（需对应 compose 栈；CI 保留 job）；`tests/tls.rs` 未在 TLS broker 上回归，仅以 Builder/transport 单测覆盖 TLS 错误分层与握手失败。
+
+### 已知遗留（0.11 之后）
+
+- D-06：producer/consumer 控制面 RPC 移出 actor 事件循环（spawn + completion）。
+- D-03：KIP-429 cooperative rebalance；混合组中 Java eager `StickyAssignor` 的 `user_data` 兼容以保留跨实现粘性；`Range`/`RoundRobin` Java 互操作实跑覆盖。
+- D-05/Q-03：GSSAPI 与无凭据 SASL 探测错误保留 `KerberosError`/source，不再统一压成 `AuthenticationFailed`。
+- Q-07：ACL 拒绝路径（非 superuser principal）、真实多 broker leader 迁移、3-broker 下 `java_interop` 实跑；`java_interop` 纳入默认 CI（当前 opt-in）。
+- 协议：`ShareFetchResponse.records` 仍为单 batch、`FetchSnapshotResponse.unaligned_records` 单 batch；`kafka-client-protocol-core::decode_unsigned_varint` 兼容 API 保留 panic；`VersionRange::parse` 非法输入回退 `All`（`try_parse` 可用）；`Record::decode` 单响应多 batch 已支持，但 `FetchSnapshot` 多 batch 未评估。
+- 工程：`krb5-gss/src/kerberos/asn1.rs`（约 1400 行）可选拆分；`ClusterClient` 无 mock 使部分 fetcher/retry 路径以集成测试覆盖；DNS 只取首个解析地址；wire codec 负长度/超长帧按 terminal `Io(InvalidData)` 处理（未纳入 reconnect-retry-once）。

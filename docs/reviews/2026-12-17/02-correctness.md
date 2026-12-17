@@ -5,6 +5,12 @@
 > **状态（2026-12-17，0.9.0 `70d544f`）**：C-01 ~ C-12 已全部修复并在本地
 > Kafka 4.4 实测；C-11 在 0.9.0 由逐记录 `RecordDelivery` 句柄完成失败可观测性；
 > 详见 [README.md](README.md#090-修复记录commit-70d544f)。
+>
+> **2026-12-18，0.11.0 `5be7c5b`**：补充 tombstone `Option<Bytes>`、多 batch
+> FetchResponse 全量解码/交付、topic 删除重建后的 OffsetFetch/fetch session/
+> OffsetCommit/producer 重试恢复，以及 consumer group 协调者迁移与 Join/Sync
+> 瞬时错误的状态保留；详见
+> [README.md](README.md#0110-架构改造记录commit-5be7c5b)。
 
 ## C-01 commit/abort 前不 flush 缓冲
 
