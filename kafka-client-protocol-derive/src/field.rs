@@ -8,6 +8,29 @@ use quote::ToTokens;
 use quote::format_ident;
 use syn::{Field, GenericArgument, Ident, PathArguments, Type};
 
+/// `Option<T>` 字段内层类型的线格式分类。
+///
+/// Kafka 的可空性线格式按字段类型区分：可空 string/bytes/array 有各自的长
+/// 度前缀约定；灵活版本里的可空 struct 用 presence marker；而 `Option<T>` 的
+/// `Message` impl 只是自描述的可空消息体封装。derive 生成 encode/decode/size
+/// 时必须按这里的分类选择同一种线格式，保证三者严格对称。
+#[derive(Debug, Clone)]
+pub enum OptionInner {
+    /// `Option<Vec<T>>`，元素类型为 `T`。
+    Vec(Type),
+    /// `Option<String>`。
+    String,
+    /// `Option<Bytes>`。
+    Bytes,
+    /// `Option<T>` 且标记了 `encoded_as_bytes`（如 `Option<RecordBatch>`）。
+    EncodedAsBytes(Type),
+    /// `Option<Struct>`：灵活版本用 Kafka compact nullable struct 的单字节
+    /// marker（负数 = null，非负 = 存在；Kafka 写 -1 / 1）。
+    Struct(Type),
+    /// 其它（标量/Uuid 等）：使用 `Option<T>` 的“可空消息体”封套。
+    Scalar(Type),
+}
+
 /// 字段信息
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -272,6 +295,26 @@ impl FieldInfo {
         None
     }
 
+    /// 将 `Option<T>` 字段按线格式分类；非 `Option` 字段返回 `None`。
+    pub fn option_inner(&self) -> Option<OptionInner> {
+        let inner = Self::extract_option_inner(&self.ty)?;
+        if self.encoded_as_bytes {
+            return Some(OptionInner::EncodedAsBytes(inner));
+        }
+        if let Some(item) = Self::extract_vec_inner(&inner) {
+            return Some(OptionInner::Vec(item));
+        }
+        match type_token_string(&inner).as_str() {
+            "String" => Some(OptionInner::String),
+            "Bytes" => Some(OptionInner::Bytes),
+            // Kafka forbids nullable scalars/uuid; keep the self-describing
+            // `Option<T>` envelope for these Rust-only cases.
+            "bool" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f64"
+            | "Uuid" => Some(OptionInner::Scalar(inner)),
+            _ => Some(OptionInner::Struct(inner)),
+        }
+    }
+
     /// 从 Vec<T> 中提取内部类型
     pub fn extract_vec_inner(ty: &Type) -> Option<Type> {
         if let Type::Path(type_path) = ty
@@ -284,6 +327,13 @@ impl FieldInfo {
         }
         None
     }
+}
+
+/// 类型 token 的紧凑字符串表示（无空格），用于与已知类型名比较。
+fn type_token_string(ty: &Type) -> String {
+    quote::ToTokens::to_token_stream(ty)
+        .to_string()
+        .replace(' ', "")
 }
 
 /// 字段解析状态

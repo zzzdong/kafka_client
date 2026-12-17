@@ -144,6 +144,33 @@ fn parse_fields_simple_list(
     fields.iter().map(parse_field_simple).collect()
 }
 
+/// 字段类型是否属于 Kafka 协议中可为 null 的引用类型。
+///
+/// 可空类型：`string` / `bytes` / `records` / `uuid` / 数组（`[]...`）/ 结构体
+/// （内联字段或引用 commonStruct / 顶层 struct，即任何非标量命名类型）。
+/// Kafka 标量类型永远不能为 null；`ignorable` 也不代表可空。
+fn is_nullable_capable_type(field_type: &str) -> bool {
+    if matches!(field_type, "string" | "bytes" | "records" | "uuid") {
+        return true;
+    }
+    if field_type.starts_with("[]") {
+        return true;
+    }
+    !matches!(
+        field_type,
+        "bool"
+            | "int8"
+            | "uint8"
+            | "int16"
+            | "uint16"
+            | "int32"
+            | "uint32"
+            | "int64"
+            | "float32"
+            | "float64"
+    )
+}
+
 /// 递归解析字段（支持嵌套内联结构体）
 fn parse_field_recursive(
     field: &FieldDef,
@@ -160,12 +187,10 @@ fn parse_field_recursive(
 
     // 只有引用类型（string, bytes, records, uuid, [] 数组, 或自定义结构体类型）才能为 null
     // ignorable 只表示该字段可以跳过，不等于 null。不能将 ignorable 作为 nullable 的条件。
-    // 否则 int32 等标量类型会被错误地标记为 Option<i32>
-    let can_be_nullable = matches!(
-        field.field_type.as_str(),
-        "string" | "bytes" | "records" | "uuid"
-    ) || field.field_type.starts_with("[]")
-        || field.fields.is_some();
+    // 否则 int32 等标量类型会被错误地标记为 Option<i32>。
+    // 注意：结构体既可能是内联字段（field.fields），也可能是对 commonStruct /
+    // 顶层 struct 的引用（如 StreamsGroup* 的 UserEndpoint: Endpoint）。
+    let can_be_nullable = is_nullable_capable_type(&field.field_type);
 
     let nullable_versions = if can_be_nullable {
         // 只有引用类型才使用 nullable_versions
@@ -247,13 +272,8 @@ fn parse_field_simple(field: &FieldDef) -> ParsedField {
         _ => false,
     });
 
-    // 只有引用类型（string, bytes, records, uuid, [] 数组, 或自定义结构体类型）才能为 null
-    // ignorable 只表示该字段可以跳过，不等于 null。不能将 ignorable 作为 nullable 的条件。
-    let can_be_nullable = matches!(
-        field.field_type.as_str(),
-        "string" | "bytes" | "records" | "uuid"
-    ) || field.field_type.starts_with("[]")
-        || field.fields.is_some();
+    // 与 parse_field_recursive 保持一致：引用 commonStruct 的结构体字段也可空。
+    let can_be_nullable = is_nullable_capable_type(&field.field_type);
 
     let nullable_versions = if can_be_nullable {
         field.nullable_versions.clone()
@@ -295,4 +315,103 @@ fn extract_struct_name(type_str: &str) -> String {
         type_str
     };
     name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_capable_types_cover_referenced_structs_but_not_scalars() {
+        for ty in [
+            "string",
+            "bytes",
+            "records",
+            "uuid",
+            "[]int32",
+            "[]Endpoint",
+            "Endpoint",
+            "Topology",
+        ] {
+            assert!(
+                is_nullable_capable_type(ty),
+                "{ty} must be nullable-capable"
+            );
+        }
+        for ty in [
+            "bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "float32",
+            "float64",
+        ] {
+            assert!(!is_nullable_capable_type(ty), "{ty} must not be nullable");
+        }
+    }
+
+    #[test]
+    fn referenced_common_struct_fields_keep_nullable_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = r#"{
+            "apiKey": 900, "type": "request", "name": "ProbeRequest",
+            "validVersions": "0+", "flexibleVersions": "0+",
+            "commonStructs": [
+                { "name": "Endpoint", "versions": "0+", "fields": [
+                    { "name": "Host", "type": "string", "versions": "0+" },
+                    { "name": "Port", "type": "uint16", "versions": "0+" }
+                ]}
+            ],
+            "fields": [
+                { "name": "UserEndpoint", "type": "Endpoint", "versions": "0+", "nullableVersions": "0+", "default": "null" },
+                { "name": "Count", "type": "int32", "versions": "0+", "nullableVersions": "0+" }
+            ]
+        }"#;
+        fs::write(dir.path().join("ProbeRequest.json"), message).unwrap();
+
+        let (messages, structs) = parse_directory(dir.path()).unwrap();
+        assert!(structs.is_empty());
+        assert_eq!(messages.len(), 1);
+        let msg = &messages[0];
+        let endpoint = msg
+            .fields
+            .iter()
+            .find(|f| f.name == "UserEndpoint")
+            .expect("UserEndpoint field");
+        assert_eq!(
+            endpoint.nullable_versions.as_deref(),
+            Some("0+"),
+            "referenced struct with nullableVersions must keep the attribute"
+        );
+        assert_eq!(endpoint.rust_type, "Option<Endpoint>");
+
+        let count = msg.fields.iter().find(|f| f.name == "Count").unwrap();
+        assert_eq!(
+            count.nullable_versions, None,
+            "scalars must never become nullable even if nullableVersions is present"
+        );
+        assert_eq!(count.rust_type, "i32");
+    }
+
+    #[test]
+    fn parse_field_simple_keeps_nullable_versions_for_struct_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        // A shared struct file (`type: "struct"`) goes through parse_field_simple.
+        let shared = r#"{
+            "type": "struct", "name": "ProbeShared",
+            "validVersions": "0+", "flexibleVersions": "0+",
+            "fields": [
+                { "name": "Endpoint", "type": "Endpoint", "versions": "0+", "nullableVersions": "0+", "default": "null" },
+                { "name": "Name", "type": "string", "versions": "0+", "nullableVersions": "0+" }
+            ]
+        }"#;
+        fs::write(dir.path().join("ProbeShared.json"), shared).unwrap();
+
+        let (messages, structs) = parse_directory(dir.path()).unwrap();
+        assert!(messages.is_empty());
+        assert_eq!(structs.len(), 1);
+        let st = &structs[0];
+        let endpoint = st.fields.iter().find(|f| f.name == "Endpoint").unwrap();
+        assert_eq!(endpoint.nullable_versions.as_deref(), Some("0+"));
+        assert_eq!(endpoint.rust_type, "Option<Endpoint>");
+        let name = st.fields.iter().find(|f| f.name == "Name").unwrap();
+        assert_eq!(name.nullable_versions.as_deref(), Some("0+"));
+        assert_eq!(name.rust_type, "Option<String>");
+    }
 }

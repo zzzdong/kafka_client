@@ -65,6 +65,16 @@ pub trait Message: Sized + Default + PartialEq {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// 协议默认值：字段省略、旧版本字段缺失或 tagged 字段未出现时使用的值。
+    ///
+    /// 与 Rust 的 `Default` 不同，Kafka 字段的协议缺省值不一定是类型零值
+    /// （例如 `finalized_features_epoch` 默认 -1、`ReplicaState` 默认
+    /// (-1, -1)）。derive 会按字段的 `#[kafka(default = ...)]` 递归生成该值；
+    /// 手写 impl 未覆盖时回退到 [`Default::default`]。
+    fn protocol_default() -> Self {
+        Self::default()
+    }
 }
 
 // ============================================================================

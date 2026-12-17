@@ -4,15 +4,35 @@ use quote::quote;
 use syn::{Data, DeriveInput, Fields, parse_macro_input};
 
 mod decode;
+mod default;
 mod encode;
 mod field;
 mod size;
 mod version_range;
 
+use default::generate_default_value;
 use field::FieldInfo;
 use version_range::VersionRange;
 
 /// 派生 KafkaMessage trait
+///
+/// # 线格式约定
+///
+/// - **协议默认值**：`Message::protocol_default()` 按字段的
+///   `#[kafka(default = ...)]` 递归生成；`decode` 的旧版本缺省与 tagged 字段
+///   省略判断都使用它，而不是 Rust 派生 `Default` 的全零值。
+/// - **nullable / `Option<T>` 字段**：按 Kafka 字段级线格式编码（可空
+///   string/bytes/array；flexible 可空 struct 用单字节 marker `-1`/`1`），
+///   并同时生成 encode/size/decode 三条对称分支。
+/// - **`encoded_as_bytes` 字段**：线上是 records 字节块（`Option<T>` 为
+///   nullable bytes，非 `Option` 为非空 bytes：classic `INT32 len`、flexible
+///   `varint(len+1)` 后跟 payload）。
+/// - **tagged 字段**：仅在 flexible 版本写出，按 tag 升序；payload 是字段自身
+///   的 compact 线格式（**不是** `Option<T>` 封套）；值等于协议默认值时省略
+///   tag（如 `finalized_features_epoch = -1`、`high_watermark = i64::MAX`、
+///   `ReplicaState { -1, -1 }`）。解码时读取 tagged section，把已知 tag 还原
+///   到对应字段（校验 payload 无尾随字节），未知 tag 跳过，未出现的已知 tag
+///   使用协议默认值。
 ///
 /// # 示例
 /// ```ignore
@@ -112,6 +132,12 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
 
     let type_name = name.to_string();
 
+    // 协议默认值：按每个字段的 `#[kafka(default = ...)]` 生成（嵌套 struct 递归
+    // 使用 `Message::protocol_default()`），供 tagged 字段省略判断与旧版本缺省使用。
+    let field_names: Vec<_> = fields.iter().map(|f| &f.name).collect();
+    let field_defaults: Vec<proc_macro2::TokenStream> =
+        fields.iter().map(generate_default_value).collect();
+
     // 构建 Message trait 实现
     let message_impl = quote! {
         impl ::kafka_client_protocol_core::Message for #name {
@@ -134,6 +160,12 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
             #encode_impl
             #decode_impl
             #size_impl
+
+            fn protocol_default() -> Self {
+                Self {
+                    #(#field_names: #field_defaults,)*
+                }
+            }
         }
     };
 

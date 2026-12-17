@@ -125,6 +125,19 @@ pub fn varint_len(mut value: u32) -> usize {
     len
 }
 
+/// 计算 `value` 编码为 unsigned varint 所需的字节数（面向 `usize`，不截断）。
+///
+/// 用于 size 计算中可能出现的大 payload 长度，避免先转 `u32` 再 `+1` 时
+/// 发生截断或溢出；实际编码仍会拒绝超过协议上限的长度。
+pub fn varint_len_usize(mut value: usize) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        len += 1;
+        value >>= 7;
+    }
+    len
+}
+
 // ============================================================================
 // 字符串
 // ============================================================================
@@ -321,6 +334,69 @@ pub fn compact_bytes_size(data: &[u8]) -> usize {
     varint_len(data.len() as u32 + 1) + data.len()
 }
 
+/// 传统可空字节数组编码（INT32 长度，-1 表示 null）
+///
+/// 与 [`encode_bytes`] 的区别：`None` 编码为 `-1`，而空数组编码为长度 0。
+pub fn encode_nullable_bytes(buf: &mut BytesMut, data: &Option<Bytes>) {
+    match data {
+        Some(data) => encode_bytes(buf, data),
+        None => buf.put_i32(-1),
+    }
+}
+
+/// 传统可空字节数组解码（INT32 长度，负数表示 null）
+///
+/// 与 Kafka 客户端一致：任何负数长度都解码为 `null`（编码端固定写 -1）。
+pub fn decode_nullable_bytes(buf: &mut Bytes) -> ProtocolResult<Option<Bytes>> {
+    if buf.remaining() < 4 {
+        return Err(ProtocolError::insufficient_data(4, buf.remaining()));
+    }
+    let len = buf.get_i32();
+    if len < 0 {
+        return Ok(None);
+    }
+    if buf.remaining() < len as usize {
+        return Err(ProtocolError::insufficient_data(
+            len as usize,
+            buf.remaining(),
+        ));
+    }
+    Ok(Some(buf.copy_to_bytes(len as usize)))
+}
+
+/// Compact 可空字节数组编码（VARINT 长度 + 1，0 表示 null）
+pub fn encode_compact_nullable_bytes(buf: &mut BytesMut, data: &Option<Bytes>) {
+    match data {
+        Some(data) => encode_compact_bytes(buf, data),
+        None => encode_unsigned_varint(buf, 0),
+    }
+}
+
+/// Compact 可空字节数组解码（VARINT 长度 + 1，0 表示 null）
+pub fn decode_compact_nullable_bytes(buf: &mut Bytes) -> ProtocolResult<Option<Bytes>> {
+    let len = decode_unsigned_varint_checked(buf)? as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    if buf.remaining() < len - 1 {
+        return Err(ProtocolError::insufficient_data(len - 1, buf.remaining()));
+    }
+    Ok(Some(buf.copy_to_bytes(len - 1)))
+}
+
+/// 可空字节数组大小（传统格式）：`None` 为 4 字节 null 标记
+pub fn nullable_bytes_size(data: &Option<Bytes>) -> usize {
+    4 + data.as_ref().map(|d| d.len()).unwrap_or(0)
+}
+
+/// Compact 可空字节数组大小：`None` 为 1 字节 varint(0)
+pub fn compact_nullable_bytes_size(data: &Option<Bytes>) -> usize {
+    match data {
+        Some(data) => varint_len(data.len() as u32 + 1) + data.len(),
+        None => 1,
+    }
+}
+
 // ============================================================================
 // 数组
 // ============================================================================
@@ -422,6 +498,109 @@ where
     total
 }
 
+/// 传统可空数组编码（INT32 元素个数，-1 表示 null）
+pub fn encode_nullable_array<T, F, E>(
+    buf: &mut BytesMut,
+    items: &Option<Vec<T>>,
+    encode_item: F,
+) -> Result<(), E>
+where
+    F: FnMut(&mut BytesMut, &T) -> Result<(), E>,
+{
+    match items {
+        Some(items) => encode_array(buf, items, encode_item),
+        None => {
+            buf.put_i32(-1);
+            Ok(())
+        }
+    }
+}
+
+/// 传统可空数组解码（INT32 元素个数，负数表示 null）
+///
+/// 与 Kafka 客户端一致：任何负数长度都解码为 `null`（编码端固定写 -1）。
+pub fn decode_nullable_array<T, F>(
+    buf: &mut Bytes,
+    decode_item: F,
+) -> ProtocolResult<Option<Vec<T>>>
+where
+    F: Fn(&mut Bytes) -> ProtocolResult<T>,
+{
+    if buf.remaining() < 4 {
+        return Err(ProtocolError::insufficient_data(4, buf.remaining()));
+    }
+    let len = buf.get_i32();
+    if len < 0 {
+        return Ok(None);
+    }
+    let count = len as usize;
+    if count > buf.remaining() {
+        return Err(ProtocolError::insufficient_data(count, buf.remaining()));
+    }
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        items.push(decode_item(buf)?);
+    }
+    Ok(Some(items))
+}
+
+/// Compact 可空数组编码（VARINT 元素个数 + 1，0 表示 null）
+pub fn encode_compact_nullable_array<T, F, E>(
+    buf: &mut BytesMut,
+    items: &Option<Vec<T>>,
+    encode_item: F,
+) -> Result<(), E>
+where
+    F: FnMut(&mut BytesMut, &T) -> Result<(), E>,
+{
+    match items {
+        Some(items) => encode_compact_array(buf, items, encode_item),
+        None => {
+            encode_unsigned_varint(buf, 0);
+            Ok(())
+        }
+    }
+}
+
+/// Compact 可空数组解码（VARINT 元素个数 + 1，0 表示 null）
+pub fn decode_compact_nullable_array<T, F>(
+    buf: &mut Bytes,
+    decode_item: F,
+) -> ProtocolResult<Option<Vec<T>>>
+where
+    F: Fn(&mut Bytes) -> ProtocolResult<T>,
+{
+    let len = decode_unsigned_varint_checked(buf)? as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    let count = len - 1;
+    if count > buf.remaining() {
+        return Err(ProtocolError::insufficient_data(count, buf.remaining()));
+    }
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        items.push(decode_item(buf)?);
+    }
+    Ok(Some(items))
+}
+
+/// 可空数组大小（传统格式）：`None` 与空数组均为 4 字节
+pub fn nullable_array_size<T, F>(items: &Option<Vec<T>>, size_item: F) -> usize
+where
+    F: Fn(&T) -> usize,
+{
+    array_size(items.as_deref().unwrap_or(&[]), size_item)
+}
+
+/// Compact 可空数组大小：`None` 与空数组均为 1 字节 varint(1)
+pub fn compact_nullable_array_size<T, F>(items: &Option<Vec<T>>, size_item: F) -> usize
+where
+    F: Fn(&T) -> usize,
+{
+    compact_array_size(items.as_deref().unwrap_or(&[]), size_item)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +629,23 @@ mod tests {
     }
 
     #[test]
+    fn varint_len_usize_matches_encoding_for_wide_values() {
+        for value in [0usize, 1, 127, 128, 16_383, 16_384, u32::MAX as usize] {
+            let mut buf = BytesMut::new();
+            encode_unsigned_varint(&mut buf, value as u32);
+            assert_eq!(varint_len_usize(value), buf.len());
+        }
+        // Values beyond u32 are only used for size estimation; the encoding
+        // helper must not truncate or panic.
+        let wide = (u32::MAX as usize) + 1;
+        assert_eq!(varint_len_usize(wide), 5);
+        assert_eq!(
+            varint_len_usize(usize::MAX),
+            (usize::BITS as usize).div_ceil(7)
+        );
+    }
+
+    #[test]
     fn non_nullable_negative_lengths_are_errors() {
         let mut string = Bytes::from_static(&[0xFF, 0xFF]);
         assert!(decode_string(&mut string).is_err());
@@ -459,5 +655,144 @@ mod tests {
 
         let mut compact = Bytes::from_static(&[0x00]);
         assert!(decode_compact_string(&mut compact).is_err());
+    }
+
+    #[test]
+    fn nullable_bytes_distinguish_null_and_empty() {
+        // Classic: -1 = null, 0 = empty.
+        let mut buf = BytesMut::new();
+        encode_nullable_bytes(&mut buf, &None);
+        assert_eq!(&buf[..], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(nullable_bytes_size(&None), buf.len());
+        let mut bytes = buf.freeze();
+        assert_eq!(decode_nullable_bytes(&mut bytes).unwrap(), None);
+        assert!(bytes.is_empty());
+
+        let mut buf = BytesMut::new();
+        encode_nullable_bytes(&mut buf, &Some(Bytes::new()));
+        assert_eq!(&buf[..], &[0, 0, 0, 0]);
+        assert_eq!(nullable_bytes_size(&Some(Bytes::new())), buf.len());
+        let mut bytes = buf.freeze();
+        assert_eq!(
+            decode_nullable_bytes(&mut bytes).unwrap(),
+            Some(Bytes::new())
+        );
+
+        // Compact: 0 = null, 1 = empty.
+        let mut buf = BytesMut::new();
+        encode_compact_nullable_bytes(&mut buf, &None);
+        assert_eq!(&buf[..], &[0x00]);
+        assert_eq!(compact_nullable_bytes_size(&None), buf.len());
+        let mut bytes = buf.freeze();
+        assert_eq!(decode_compact_nullable_bytes(&mut bytes).unwrap(), None);
+
+        let mut buf = BytesMut::new();
+        encode_compact_nullable_bytes(&mut buf, &Some(Bytes::from_static(b"ab")));
+        assert_eq!(&buf[..], &[0x03, b'a', b'b']);
+        assert_eq!(
+            compact_nullable_bytes_size(&Some(Bytes::from_static(b"ab"))),
+            buf.len()
+        );
+        let mut bytes = buf.freeze();
+        assert_eq!(
+            decode_compact_nullable_bytes(&mut bytes).unwrap(),
+            Some(Bytes::from_static(b"ab"))
+        );
+    }
+
+    #[test]
+    fn nullable_bytes_reject_invalid_lengths() {
+        // Kafka decoders treat any negative nullable length as null.
+        let mut buf = Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFE]);
+        assert_eq!(decode_nullable_bytes(&mut buf).unwrap(), None);
+
+        let mut buf = Bytes::from_static(&[0, 0, 0, 4, 1, 2]);
+        assert!(decode_nullable_bytes(&mut buf).is_err());
+
+        let mut buf = Bytes::from_static(&[0x05, 1, 2]);
+        assert!(decode_compact_nullable_bytes(&mut buf).is_err());
+    }
+
+    #[test]
+    fn nullable_arrays_distinguish_null_and_empty() {
+        let item_decode = |b: &mut Bytes| read_i32(b);
+
+        // Classic: -1 = null, 0 = empty.
+        let mut buf = BytesMut::new();
+        encode_nullable_array::<i32, _, ProtocolError>(&mut buf, &None, |b, v| {
+            b.put_i32(*v);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&buf[..], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(nullable_array_size(&None::<Vec<i32>>, |_| 4), buf.len());
+        let mut bytes = buf.freeze();
+        assert_eq!(
+            decode_nullable_array(&mut bytes, item_decode).unwrap(),
+            None
+        );
+
+        let mut buf = BytesMut::new();
+        encode_nullable_array::<i32, _, ProtocolError>(&mut buf, &Some(vec![]), |b, v| {
+            b.put_i32(*v);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&buf[..], &[0, 0, 0, 0]);
+        assert_eq!(
+            nullable_array_size(&Some(Vec::<i32>::new()), |_| 4),
+            buf.len()
+        );
+        let mut bytes = buf.freeze();
+        assert_eq!(
+            decode_nullable_array(&mut bytes, item_decode).unwrap(),
+            Some(vec![])
+        );
+
+        // Compact: 0 = null, 1 = empty.
+        let mut buf = BytesMut::new();
+        encode_compact_nullable_array::<i32, _, ProtocolError>(&mut buf, &None, |b, v| {
+            b.put_i32(*v);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&buf[..], &[0x00]);
+        assert_eq!(
+            compact_nullable_array_size(&None::<Vec<i32>>, |_| 4),
+            buf.len()
+        );
+        let mut bytes = buf.freeze();
+        assert_eq!(
+            decode_compact_nullable_array(&mut bytes, item_decode).unwrap(),
+            None
+        );
+
+        let mut buf = BytesMut::new();
+        encode_compact_nullable_array::<i32, _, ProtocolError>(&mut buf, &Some(vec![7]), |b, v| {
+            b.put_i32(*v);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&buf[..], &[0x02, 0, 0, 0, 7]);
+        assert_eq!(
+            compact_nullable_array_size(&Some(vec![7i32]), |_| 4),
+            buf.len()
+        );
+        let mut bytes = buf.freeze();
+        assert_eq!(
+            decode_compact_nullable_array(&mut bytes, item_decode).unwrap(),
+            Some(vec![7])
+        );
+    }
+
+    #[test]
+    fn nullable_arrays_reject_invalid_lengths() {
+        let item_decode = |b: &mut Bytes| read_i32(b);
+        let mut buf = Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFE]);
+        assert_eq!(decode_nullable_array(&mut buf, item_decode).unwrap(), None);
+        let mut buf = Bytes::from_static(&[0, 0, 0, 4, 0, 0, 0, 1]);
+        assert!(decode_nullable_array(&mut buf, item_decode).is_err());
+        let mut buf = Bytes::from_static(&[0x05, 0, 0, 0, 1]);
+        assert!(decode_compact_nullable_array(&mut buf, item_decode).is_err());
     }
 }

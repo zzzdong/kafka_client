@@ -13,6 +13,41 @@ pub enum MessageType {
     Struct,
 }
 
+/// Escape Markdown link-like bracket groups in generated doc comments.
+///
+/// Kafka protocol descriptions contain text such as `Array[0]`, which rustdoc
+/// interprets as an intra-doc link (`[0]`) and fails under `-D warnings`.
+///
+/// Only `Word[digits]` groups **outside** existing inline-code spans are wrapped
+/// as a whole in a code span (`Array[0]` → `` `Array[0]` ``). Markdown links
+/// (`[text](url)`), bare bracket groups (`[0]`) and text already inside
+/// backticks are left untouched, so the rewrite is safe to apply to arbitrary
+/// descriptions.
+fn escape_doc_brackets(text: &str) -> String {
+    // Split on backticks: even-indexed segments are outside inline code, odd
+    // segments are already code and must not be rewritten (avoids nested
+    // backticks / broken spans).
+    let mut out = String::with_capacity(text.len() + 8);
+    for (index, segment) in text.split('`').enumerate() {
+        if index > 0 {
+            out.push('`');
+        }
+        if index % 2 == 1 {
+            out.push_str(segment);
+            continue;
+        }
+        out.push_str(&escape_doc_brackets_outside_code(segment));
+    }
+    out
+}
+
+/// Wrap `Word[digits]` groups in a code span; leave links / bare brackets alone.
+fn escape_doc_brackets_outside_code(text: &str) -> String {
+    let re =
+        regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_]*\[[0-9]+\]").expect("static doc-escaping regex");
+    re.replace_all(text, "`$0`").into_owned()
+}
+
 /// 生成 API 模块
 pub fn generate_api_module(
     messages: &[ParsedMessage],
@@ -98,7 +133,7 @@ fn generate_main_struct_def(content: &mut String, msg: &ParsedMessage, _msg_type
     }
 
     if let Some(about) = &msg.about {
-        content.push_str(&format!("/// {}\n", about));
+        content.push_str(&format!("/// {}\n", escape_doc_brackets(about)));
     }
 
     content.push_str("#[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]\n");
@@ -129,7 +164,7 @@ fn generate_inline_struct_def(content: &mut String, s: &InlineStructInfo) {
 /// 生成字段定义
 fn generate_field(content: &mut String, field: &ParsedField) {
     if let Some(about) = &field.about {
-        content.push_str(&format!("    /// {}\n", about));
+        content.push_str(&format!("    /// {}\n", escape_doc_brackets(about)));
     }
 
     let mut attrs = Vec::new();
@@ -260,7 +295,7 @@ fn generate_struct_file(s: &ParsedStruct, output_dir: &Path) -> Result<()> {
     content.push_str("use uuid::Uuid;\n\n");
 
     if let Some(about) = &s.about {
-        content.push_str(&format!("/// {}\n", about));
+        content.push_str(&format!("/// {}\n", escape_doc_brackets(about)));
     }
 
     // 共享结构体只需要 valid_versions，不需要 api_key 和 msg_type
@@ -391,5 +426,46 @@ fn parse_version_range(s: &str) -> (i16, i16) {
     } else {
         let v = s.parse::<i16>().unwrap_or(0);
         (v, v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_doc_brackets;
+
+    #[test]
+    fn word_digit_brackets_become_code_spans() {
+        assert_eq!(
+            escape_doc_brackets(
+                "Empty array: No metrics subscribed, Array[0] empty string: All metrics subscribed."
+            ),
+            "Empty array: No metrics subscribed, `Array[0]` empty string: All metrics subscribed."
+        );
+        assert_eq!(
+            escape_doc_brackets("First Foo[1], then Bar[22] and Baz_2[333]."),
+            "First `Foo[1]`, then `Bar[22]` and `Baz_2[333]`."
+        );
+    }
+
+    #[test]
+    fn existing_code_spans_are_not_rewritten() {
+        let text = "Already `Array[0]` and `Foo[1]` stay as-is.";
+        assert_eq!(escape_doc_brackets(text), text);
+        assert_eq!(
+            escape_doc_brackets("mixed `Array[0]` with Bar[2]"),
+            "mixed `Array[0]` with `Bar[2]`"
+        );
+    }
+
+    #[test]
+    fn links_and_bare_brackets_are_left_alone() {
+        for text in [
+            "See [KIP-74](https://cwiki.apache.org/confluence/display/KAFKA/KIP-74) for details.",
+            "Range [0] and [1, 2] are not touched.",
+            "Brackets [foo] and [](empty) stay.",
+            "Percent [100%] and [42] stay.",
+        ] {
+            assert_eq!(escape_doc_brackets(text), text, "text: {text}");
+        }
     }
 }

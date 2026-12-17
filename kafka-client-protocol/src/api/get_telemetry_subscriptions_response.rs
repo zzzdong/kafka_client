@@ -38,7 +38,7 @@ pub struct GetTelemetrySubscriptionsResponse {
     /// Flag to indicate monotonic/counter metrics are to be emitted as deltas or cumulative values.
     #[kafka(versions = "0+")]
     pub delta_temporality: bool,
-    /// Requested metrics prefix string match. Empty array: No metrics subscribed, Array[0] empty string: All metrics subscribed.
+    /// Requested metrics prefix string match. Empty array: No metrics subscribed, `Array[0]` empty string: All metrics subscribed.
     #[kafka(versions = "0+")]
     pub requested_metrics: Vec<String>,
 }

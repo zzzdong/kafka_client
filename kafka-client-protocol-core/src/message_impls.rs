@@ -228,6 +228,20 @@ impl Message for Bytes {
 // Option<T> 类型
 // ============================================================================
 
+/// `Option<T>` 作为“可空消息体”的统一封装。
+///
+/// Kafka 协议中字段级的空值语义是按底层类型定义的（可空 string/bytes/array
+/// 用长度 -1 或 compact varint 0 表示 null；可空 struct 在 flexible 版本里用
+/// presence marker 表示），这些线格式由 derive 宏按字段类型生成，**不**经过
+/// 本 impl。本 impl 只提供一个自描述的、可嵌套的“可空消息体”线格式：
+///
+/// - 标准格式：`i32 length`（-1 表示 null）后跟 `T::encode` 的字节。
+/// - flexible 格式：unsigned varint `length + 1`（0 表示 null）后跟
+///   `T::flexible_encode` 的字节。
+///
+/// 与 Kafka 的 nullable string/bytes 一样，`Some(T::default())` 编码为长度 0
+/// 的 payload（非 null），因此 null 与“空值”可区分。`encode`/`size`/`decode`
+/// 使用同一语义，三者必须保持严格对称。
 impl<T: Message> Message for Option<T> {
     fn type_name() -> &'static str {
         "Option"
@@ -247,7 +261,20 @@ impl<T: Message> Message for Option<T> {
 
     fn encode(&self, buf: &mut BytesMut, version: i16) -> ProtocolResult<()> {
         match self {
-            Some(v) => v.encode(buf, version),
+            Some(v) => {
+                // Length-delimited payload: the length is only known after
+                // encoding, so encode into a scratch buffer first.
+                let mut payload = BytesMut::new();
+                v.encode(&mut payload, version)?;
+                if payload.len() > i32::MAX as usize {
+                    return Err(ProtocolError::invalid_data(
+                        "Option<T> payload exceeds i32::MAX bytes",
+                    ));
+                }
+                buf.put_i32(payload.len() as i32);
+                buf.put_slice(&payload);
+                Ok(())
+            }
             None => {
                 buf.put_i32(-1);
                 Ok(())
@@ -257,7 +284,18 @@ impl<T: Message> Message for Option<T> {
 
     fn flexible_encode(&self, buf: &mut BytesMut, version: i16) -> ProtocolResult<()> {
         match self {
-            Some(v) => v.flexible_encode(buf, version),
+            Some(v) => {
+                let mut payload = BytesMut::new();
+                v.flexible_encode(&mut payload, version)?;
+                if payload.len() >= u32::MAX as usize {
+                    return Err(ProtocolError::invalid_data(
+                        "Option<T> payload exceeds u32::MAX bytes",
+                    ));
+                }
+                encode_unsigned_varint(buf, payload.len() as u32 + 1);
+                buf.put_slice(&payload);
+                Ok(())
+            }
             None => {
                 encode_unsigned_varint(buf, 0);
                 Ok(())
@@ -266,42 +304,55 @@ impl<T: Message> Message for Option<T> {
     }
 
     fn decode(buf: &mut Bytes, version: i16) -> ProtocolResult<Self> {
-        if buf.remaining() < 4 {
-            return Err(ProtocolError::insufficient_data(4, buf.remaining()));
+        let len = read_i32(buf)?;
+        if len == -1 {
+            return Ok(None);
         }
-        let len = buf.get_i32();
-        if len < 0 {
-            Ok(None)
-        } else {
-            let value = T::decode(buf, version)?;
-            Ok(Some(value))
+        if len < -1 {
+            return Err(ProtocolError::invalid_data(format!(
+                "invalid nullable length {len}: only -1 (null) or >= 0 are allowed"
+            )));
         }
+        let len = len as usize;
+        if buf.remaining() < len {
+            return Err(ProtocolError::insufficient_data(len, buf.remaining()));
+        }
+        let mut payload = buf.split_to(len);
+        let value = T::decode(&mut payload, version)?;
+        if payload.has_remaining() {
+            return Err(ProtocolError::invalid_data(format!(
+                "Option<{}> payload has {} trailing bytes",
+                T::type_name(),
+                payload.remaining()
+            )));
+        }
+        Ok(Some(value))
     }
 
     fn flexible_decode(buf: &mut Bytes, version: i16) -> ProtocolResult<Self> {
-        // Compact nullable encoding: varint(0) = null (single 0x00 byte).
-        // Non-null values always start with a non-zero varint byte.
-        // We can peek at the first byte without consuming it:
-        //   - 0x00 → null, consume 1 byte and return None
-        //   - otherwise → pass through to T::flexible_decode directly
-        if buf.is_empty() {
-            return Err(ProtocolError::insufficient_data(1, 0));
-        }
-        if buf[0] == 0 {
-            buf.advance(1);
+        let len = decode_unsigned_varint_checked(buf)? as usize;
+        if len == 0 {
             return Ok(None);
         }
-        let value = T::flexible_decode(buf, version)?;
+        let len = len - 1;
+        if buf.remaining() < len {
+            return Err(ProtocolError::insufficient_data(len, buf.remaining()));
+        }
+        let mut payload = buf.split_to(len);
+        let value = T::flexible_decode(&mut payload, version)?;
+        if payload.has_remaining() {
+            return Err(ProtocolError::invalid_data(format!(
+                "Option<{}> payload has {} trailing bytes",
+                T::type_name(),
+                payload.remaining()
+            )));
+        }
         Ok(Some(value))
     }
 
     fn size(&self, version: i16) -> usize {
         match self {
-            Some(v) => {
-                let inner_size = v.size(version);
-                // In standard format, Option has 4-byte null flag
-                4 + inner_size
-            }
+            Some(v) => 4usize.saturating_add(v.size(version)),
             None => 4,
         }
     }
@@ -310,9 +361,10 @@ impl<T: Message> Message for Option<T> {
         match self {
             Some(v) => {
                 let inner_size = v.flexible_size(version);
-                // Need to add the varint prefix overhead that the encoder writes
-                // In compact format, Option encodes as varint(inner_size + 1)
-                varint_len((inner_size as u32) + 1) + inner_size
+                // Compact prefix is `varint(inner_size + 1)`. Use the
+                // usize-width helper so huge sizes cannot truncate or overflow
+                // before the encoder rejects them.
+                varint_len_usize(inner_size.saturating_add(1)).saturating_add(inner_size)
             }
             None => 1,
         }
@@ -422,5 +474,207 @@ impl Message for uuid::Uuid {
 
     fn flexible_size(&self, _version: i16) -> usize {
         16
+    }
+}
+
+// ============================================================================
+// 测试
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::KafkaMessage;
+
+    /// Derive stays available for nested `Option<struct>` probes.
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(valid_versions = "0+")]
+    struct Empty {}
+
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(valid_versions = "0+")]
+    struct Point {
+        #[kafka(versions = "0+")]
+        x: i32,
+        #[kafka(versions = "0+")]
+        y: i32,
+    }
+
+    /// Assert that `encode`, `size` and `decode` agree for one format.
+    fn assert_roundtrip<T: Message + std::fmt::Debug>(value: &T, version: i16, flexible: bool) {
+        let mut buf = BytesMut::new();
+        if flexible {
+            value.flexible_encode(&mut buf, version).unwrap();
+            assert_eq!(
+                value.flexible_size(version),
+                buf.len(),
+                "flexible size mismatch for {}",
+                T::type_name()
+            );
+            let decoded = T::flexible_decode(&mut buf.freeze(), version).unwrap();
+            assert_eq!(&decoded, value, "flexible roundtrip for {}", T::type_name());
+        } else {
+            value.encode(&mut buf, version).unwrap();
+            assert_eq!(
+                value.size(version),
+                buf.len(),
+                "standard size mismatch for {}",
+                T::type_name()
+            );
+            let decoded = T::decode(&mut buf.freeze(), version).unwrap();
+            assert_eq!(&decoded, value, "standard roundtrip for {}", T::type_name());
+        }
+    }
+
+    fn assert_roundtrip_both<T: Message + std::fmt::Debug>(value: &T) {
+        assert_roundtrip(value, 0, false);
+        assert_roundtrip(value, 0, true);
+    }
+
+    #[test]
+    fn option_scalar_is_length_delimited_in_both_formats() {
+        let some: Option<i32> = Some(42);
+        assert_roundtrip_both(&some);
+        let none: Option<i32> = None;
+        assert_roundtrip_both(&none);
+
+        let mut buf = BytesMut::new();
+        some.encode(&mut buf, 0).unwrap();
+        // i32 length(4) + payload(4)
+        assert_eq!(&buf[..], &[0, 0, 0, 4, 0, 0, 0, 42]);
+        assert_eq!(some.size(0), buf.len());
+
+        let mut buf = BytesMut::new();
+        none.encode(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(none.size(0), 4);
+    }
+
+    #[test]
+    fn option_compact_uses_varint_length_plus_one() {
+        let some: Option<i32> = Some(42);
+        let mut buf = BytesMut::new();
+        some.flexible_encode(&mut buf, 0).unwrap();
+        // varint(4 + 1) + i32 payload
+        assert_eq!(&buf[..], &[0x05, 0, 0, 0, 42]);
+        assert_eq!(some.flexible_size(0), buf.len());
+
+        let none: Option<i32> = None;
+        let mut buf = BytesMut::new();
+        none.flexible_encode(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..], &[0x00]);
+        assert_eq!(none.flexible_size(0), 1);
+    }
+
+    #[test]
+    fn null_and_empty_payload_are_distinguishable() {
+        // `Empty` encodes to zero bytes, so `Some(Empty)` has an empty payload
+        // that must not be confused with `None`.
+        assert_roundtrip_both(&Some(Empty {}));
+        assert_roundtrip_both(&(None::<Empty>));
+
+        let mut buf = BytesMut::new();
+        Some(Empty {}).encode(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..], &[0, 0, 0, 0]);
+
+        let mut buf = BytesMut::new();
+        Some(Empty {}).flexible_encode(&mut buf, 0).unwrap();
+        // varint(1 + 1) + one byte for Empty's empty tagged-field section.
+        assert_eq!(&buf[..], &[0x02, 0x00]);
+    }
+
+    #[test]
+    fn nested_option_roundtrips() {
+        assert_roundtrip_both(&(Some(Some(7i32))));
+        assert_roundtrip_both(&(Some(None::<i32>)));
+        assert_roundtrip_both(&(None::<Option<i32>>));
+        assert_roundtrip_both(&(Some(Some(0i32))));
+    }
+
+    #[test]
+    fn option_struct_roundtrips() {
+        assert_roundtrip_both(&Some(Point { x: 1, y: -2 }));
+        assert_roundtrip_both(&(None::<Point>));
+    }
+
+    #[test]
+    fn option_decode_rejects_malformed_lengths() {
+        // len = -2 is not a valid nullable length.
+        let mut buf = Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFE]);
+        assert!(Option::<i32>::decode(&mut buf, 0).is_err());
+
+        // len = 8 but only 4 payload bytes present.
+        let mut buf = Bytes::from_static(&[0, 0, 0, 8, 0, 0, 0, 1]);
+        assert!(Option::<i32>::decode(&mut buf, 0).is_err());
+
+        // Compact payload length 3 but only 2 payload bytes present.
+        let mut buf = Bytes::from_static(&[0x04, 0, 0]);
+        assert!(Option::<i32>::flexible_decode(&mut buf, 0).is_err());
+    }
+
+    #[test]
+    fn option_decode_rejects_trailing_payload_bytes() {
+        // len = 5 for a 4-byte i32 payload: the envelope is self-describing,
+        // so a payload larger than the inner encoding is corrupt.
+        let mut buf = Bytes::from_static(&[0, 0, 0, 5, 0, 0, 0, 1, 0]);
+        assert!(Option::<i32>::decode(&mut buf, 0).is_err());
+
+        // varint(5 + 1) + 4-byte payload + 1 trailing byte inside the envelope.
+        let mut buf = Bytes::from_static(&[0x06, 0, 0, 0, 1, 0]);
+        assert!(Option::<i32>::flexible_decode(&mut buf, 0).is_err());
+    }
+
+    #[test]
+    fn option_decode_is_bounded_by_payload_length() {
+        // The envelope must not let the inner decoder consume bytes that
+        // belong to the following field.
+        let mut buf = BytesMut::new();
+        Some(Point { x: 1, y: 2 }).encode(&mut buf, 0).unwrap();
+        buf.put_i32(0x7FFF_FFFF);
+        let mut bytes = buf.freeze();
+        let decoded = Option::<Point>::decode(&mut bytes, 0).unwrap();
+        assert_eq!(decoded, Some(Point { x: 1, y: 2 }));
+        assert_eq!(bytes.remaining(), 4);
+    }
+
+    /// A pathological inner message whose reported size is `usize::MAX`.
+    #[derive(Debug, Default, PartialEq)]
+    struct Huge;
+
+    impl Message for Huge {
+        fn type_name() -> &'static str {
+            "Huge"
+        }
+        fn max_version() -> i16 {
+            i16::MAX
+        }
+        fn min_version() -> i16 {
+            0
+        }
+        fn encode(&self, _buf: &mut BytesMut, _version: i16) -> ProtocolResult<()> {
+            Ok(())
+        }
+        fn flexible_encode(&self, _buf: &mut BytesMut, _version: i16) -> ProtocolResult<()> {
+            Ok(())
+        }
+        fn decode(_buf: &mut Bytes, _version: i16) -> ProtocolResult<Self> {
+            Ok(Huge)
+        }
+        fn flexible_decode(_buf: &mut Bytes, _version: i16) -> ProtocolResult<Self> {
+            Ok(Huge)
+        }
+        fn size(&self, _version: i16) -> usize {
+            usize::MAX
+        }
+        fn flexible_size(&self, _version: i16) -> usize {
+            usize::MAX
+        }
+    }
+
+    #[test]
+    fn option_size_does_not_overflow_for_huge_inner_sizes() {
+        let huge: Option<Huge> = Some(Huge);
+        assert_eq!(huge.size(0), usize::MAX);
+        assert_eq!(huge.flexible_size(0), usize::MAX);
     }
 }

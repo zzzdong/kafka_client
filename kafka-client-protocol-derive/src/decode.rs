@@ -1,5 +1,6 @@
 // src/decode.rs
-use crate::field::FieldInfo;
+use crate::default::generate_default_value;
+use crate::field::{FieldInfo, OptionInner};
 use crate::version_range::VersionRange;
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -35,8 +36,66 @@ fn generate_decode_single(
     let field_names: Vec<_> = fields.iter().map(|f| &f.name).collect();
 
     let tagged_decode = if flexible {
+        let mut tagged_fields: Vec<&FieldInfo> = fields
+            .iter()
+            .filter(|f| f.tagged_versions.is_some())
+            .collect();
+        // Kafka requires tagged fields to be written in ascending tag order;
+        // decoding order does not matter, but sorting keeps generated code and
+        // diagnostics deterministic.
+        tagged_fields.sort_by_key(|f| f.tag.unwrap_or(0));
+
+        let tagged_assignments: Vec<TokenStream> = tagged_fields
+            .iter()
+            .map(|field| {
+                let field_name = &field.name;
+                let tag = field.tag.expect("tagged field must have a tag");
+                let condition = field.versions.as_check_expr();
+                let decode_body = generate_decode_body(field, true);
+                let assign = quote! {
+                    if let Some(__kafka_tagged) = __kafka_tagged_fields
+                        .iter()
+                        .find(|__kafka_t| __kafka_t.tag == #tag)
+                    {
+                        // Decode inside a nested block so the shadowed `buf` /
+                        // payload variable names cannot collide with struct
+                        // fields named `buf` / `value` / `tagged`.
+                        let __kafka_tagged_value = {
+                            let mut __kafka_tagged_buf = __kafka_tagged.data.clone();
+                            let buf = &mut __kafka_tagged_buf;
+                            let __kafka_value = { #decode_body };
+                            if buf.has_remaining() {
+                                return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                                    format!(
+                                        "tagged field {} has {} trailing bytes",
+                                        #tag,
+                                        buf.remaining()
+                                    ),
+                                ));
+                            }
+                            __kafka_value
+                        };
+                        #field_name = __kafka_tagged_value;
+                    }
+                };
+                if field.versions == VersionRange::All {
+                    assign
+                } else {
+                    quote! {
+                        if #condition {
+                            #assign
+                        }
+                    }
+                }
+            })
+            .collect();
+
         quote! {
-            let _ = ::kafka_client_protocol_core::header::decode_tagged_fields(buf)?;
+            // Flexible 版本：读取 tagged fields，并把已知 tag 还原到对应字段；
+            // 未知 tag 被跳过，未出现的已知 tag 保留协议默认值。
+            let __kafka_tagged_fields =
+                ::kafka_client_protocol_core::header::decode_tagged_fields(buf)?;
+            #(#tagged_assignments)*
         }
     } else {
         TokenStream::new()
@@ -49,92 +108,12 @@ fn generate_decode_single(
 
             #(#decode_fields)*
 
-            // 灵活版本：跳过 tagged fields
             #tagged_decode
 
             Ok(Self {
                 #(#field_names,)*
             })
         }
-    }
-}
-
-/// 生成默认值表达式
-fn generate_default_value(field: &FieldInfo) -> TokenStream {
-    if let Some(default) = &field.default {
-        let inner_ty = FieldInfo::extract_option_inner(&field.ty);
-        let kind = inner_ty
-            .as_ref()
-            .map(|ty| {
-                quote::ToTokens::to_token_stream(ty)
-                    .to_string()
-                    .replace(' ', "")
-            })
-            .unwrap_or_else(|| field.type_str());
-
-        if default == "null" || default == "None" {
-            return if field.is_option() {
-                quote! { None }
-            } else {
-                default_token("", &kind)
-            };
-        }
-
-        let value = default_token(default, &kind);
-        return if field.is_option() {
-            quote! { Some(#value) }
-        } else {
-            value
-        };
-    }
-
-    // 根据类型生成默认值
-    if field.is_option() {
-        quote! { None }
-    } else if field.is_string() {
-        quote! { String::new() }
-    } else if field.is_bytes() {
-        quote! { ::kafka_client_protocol_core::bytes::Bytes::new() }
-    } else if field.is_vec() {
-        quote! { Vec::new() }
-    } else if field.is_bool() {
-        quote! { false }
-    } else if field.is_integer() {
-        quote! { 0 }
-    } else if field.is_float() {
-        quote! { 0.0 }
-    } else {
-        quote! { Default::default() }
-    }
-}
-
-/// Turn a normalised default string into a token expression for `kind`
-/// (`i32`, `String`, `Bytes`, `Vec<...>`, ...).
-fn default_token(default: &str, kind: &str) -> TokenStream {
-    if default.is_empty() {
-        return match kind {
-            "String" => quote! { String::new() },
-            "Bytes" => quote! { ::kafka_client_protocol_core::bytes::Bytes::new() },
-            k if k.starts_with("Vec<") => quote! { Vec::new() },
-            _ => quote! { Default::default() },
-        };
-    }
-    if default == "true" || default == "false" {
-        let value = default == "true";
-        return quote! { #value };
-    }
-    if let Ok(value) = default.parse::<i128>() {
-        let literal = proc_macro2::Literal::i128_unsuffixed(value);
-        return quote! { #literal };
-    }
-    if let Ok(value) = default.parse::<f64>() {
-        let literal = proc_macro2::Literal::f64_unsuffixed(value);
-        return quote! { #literal };
-    }
-    match kind {
-        "String" => quote! { #default.to_string() },
-        "Bytes" => quote! { ::kafka_client_protocol_core::bytes::Bytes::new() },
-        _ => quote! { Default::default() },
     }
 }
 
@@ -163,20 +142,18 @@ fn generate_decode_field(field: &FieldInfo, flexible: bool) -> TokenStream {
     let default_expr = generate_default_value(field);
 
     // Tagged fields are NOT decoded inline — they appear in the tagged section
-    // at the end of the struct in compact format. Use default value for inline decode.
-    // In non-flexible mode, tagged fields ARE inlined with their default value.
+    // at the end of the struct in compact format. Declare them with their
+    // protocol default here; `generate_decode_single` assigns decoded payloads
+    // after the inline fields. Classic (non-flexible) messages have no tagged
+    // section, so tagged fields keep their protocol default.
     if field.tagged_versions.is_some() {
         if flexible {
             return quote! {
-                let #field_name = #default_expr;
+                let mut #field_name = #default_expr;
             };
         } else {
             return quote! {
-                let #field_name = if #condition {
-                    #default_expr
-                } else {
-                    #default_expr
-                };
+                let #field_name = #default_expr;
             };
         }
     }
@@ -200,8 +177,11 @@ fn generate_decode_field(field: &FieldInfo, flexible: bool) -> TokenStream {
 
 /// 生成字段解码体
 fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
-    // encoded_as_bytes 字段：线上是 bytes（需读取长度前缀），但映射为结构化类型
+    // encoded_as_bytes 字段：线上是 bytes（需读取长度前缀），但映射为结构化类型。
+    // 可空 `Option<T>` 变体由下面的可空路径处理；非 Option 变体走普通
+    // records 字节（flexible: varint(len+1)+payload；classic: i32 len+payload）。
     if field.encoded_as_bytes
+        && field.is_option()
         && let Some(nullable_versions) = &field.nullable_versions
     {
         let null_condition = nullable_versions.as_check_expr();
@@ -280,74 +260,224 @@ fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
         }
     }
 
-    // Option 类型特殊处理
-    if field.is_option() {
-        let inner_decode = generate_decode_body_inner(field, flexible);
+    if field.encoded_as_bytes && !field.is_option() {
+        return generate_non_option_encoded_as_bytes_decode(field, flexible);
+    }
 
-        if let Some(nullable_versions) = &field.nullable_versions {
-            let null_condition = nullable_versions.as_check_expr();
-            if flexible {
-                return quote! {
-                    if #null_condition {
-                        // Compact nullable: varint(0) = null (0x00 byte).
-                        // Peek first byte: 0x00 → null; otherwise pass through.
-                        if buf.is_empty() {
-                            return Err(
-                                ::kafka_client_protocol_core::ProtocolError::insufficient_data(1, 0)
-                            );
-                        }
-                        if buf[0] == 0 {
-                            buf.advance(1);
-                            None
-                        } else {
-                            Some(#inner_decode)
-                        }
-                    } else {
-                        Some(#inner_decode)
-                    }
-                };
-            } else {
-                // Legacy nullable strings use an INT16 length; nullable
-                // bytes/arrays/structs use INT32. Peeking the wrong width
-                // turns `null` into `Some("")` (or consumes extra bytes).
-                let inner_ty = FieldInfo::extract_option_inner(&field.ty);
-                let is_string = inner_ty
-                    .as_ref()
-                    .map(|ty| quote::ToTokens::to_token_stream(ty).to_string() == "String")
-                    .unwrap_or(false);
-                let (peek, advance) = if is_string {
-                    (2usize, 2usize)
-                } else {
-                    (4usize, 4usize)
-                };
-                return quote! {
-                    if #null_condition {
-                        let is_null = if buf.remaining() >= #peek {
-                            if #is_string {
-                                i16::from_be_bytes([buf[0], buf[1]]) == -1
-                            } else {
-                                i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) == -1
-                            }
-                        } else {
-                            false
-                        };
-                        if is_null {
-                            buf.advance(#advance);
-                            None
-                        } else {
-                            Some(#inner_decode)
-                        }
-                    } else {
-                        Some(#inner_decode)
-                    }
-                };
-            }
-        } else {
-            return quote! { Some(#inner_decode) };
-        }
+    // Option 类型特殊处理：按内层类型的 Kafka 线格式解码，必须与 encode/size
+    // 使用完全相同的分支。
+    if field.is_option() {
+        let inner = field
+            .option_inner()
+            .expect("Option field must have an inner type");
+        return generate_option_decode(field, &inner, flexible);
     }
 
     generate_decode_body_inner(field, flexible)
+}
+
+/// 非 `Option` 的 `encoded_as_bytes` 字段（如 `FetchSnapshotResponse` 的
+/// `unaligned_records: RecordBatch`）：线上是 records 字节块，而不是裸
+/// `RecordBatch` 编码。
+fn generate_non_option_encoded_as_bytes_decode(field: &FieldInfo, flexible: bool) -> TokenStream {
+    let inner_ty = &field.ty;
+    if flexible {
+        quote! {
+            {
+                let len = decode_unsigned_varint_checked(buf)? as usize;
+                if len == 0 {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "null compact records for non-nullable field",
+                    ));
+                }
+                let data_len = len - 1;
+                if buf.remaining() < data_len {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "encoded_as_bytes data exceeds remaining buffer",
+                    ));
+                }
+                let mut batch_buf = buf.split_to(data_len);
+                <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(&mut batch_buf, version)?
+            }
+        }
+    } else {
+        quote! {
+            {
+                let len = read_i32(buf)?;
+                if len < 0 {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "unexpected negative length for non-nullable records",
+                    ));
+                }
+                let data_len = len as usize;
+                if buf.remaining() < data_len {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "encoded_as_bytes data exceeds remaining buffer",
+                    ));
+                }
+                let mut batch_buf = buf.split_to(data_len);
+                <#inner_ty as ::kafka_client_protocol_core::Message>::decode(&mut batch_buf, version)?
+            }
+        }
+    }
+}
+
+/// 生成 `Option<T>` 字段的解码体（返回 `Option<Inner>`）。
+///
+/// 可空版本上读取该类型的 null 标记：classic string 用 INT16 长度 -1，
+/// classic 其它类型用 INT32 长度 -1，compact 用 varint 0；compact 可空 struct
+/// 用单字节 marker（负数 = null，非负 = 存在，Kafka 写 -1/1）。非可空版本按
+/// 普通字段解码并包成 `Some`。
+fn generate_option_decode(field: &FieldInfo, inner: &OptionInner, flexible: bool) -> TokenStream {
+    let may_be_null = field
+        .nullable_versions
+        .as_ref()
+        .map(|v| v.as_check_expr())
+        .unwrap_or_else(|| quote! { true });
+
+    let nullable_decode = generate_option_nullable_decode(inner, flexible);
+    let raw_decode = generate_option_raw_decode(inner, flexible);
+
+    quote! {
+        if #may_be_null {
+            #nullable_decode
+        } else {
+            Some(#raw_decode)
+        }
+    }
+}
+
+/// 可空版本上读取 `Option<Inner>`。
+fn generate_option_nullable_decode(inner: &OptionInner, flexible: bool) -> TokenStream {
+    match (inner, flexible) {
+        (OptionInner::Vec(item), true) => quote! {
+            decode_compact_nullable_array(buf, |b| <#item as ::kafka_client_protocol_core::Message>::flexible_decode(b, version))?
+        },
+        (OptionInner::Vec(item), false) => quote! {
+            decode_nullable_array(buf, |b| <#item as ::kafka_client_protocol_core::Message>::decode(b, version))?
+        },
+        (OptionInner::String, true) => quote! { decode_compact_nullable_string(buf)? },
+        (OptionInner::String, false) => quote! { decode_nullable_string(buf)? },
+        (OptionInner::Bytes, true) => quote! { decode_compact_nullable_bytes(buf)? },
+        (OptionInner::Bytes, false) => quote! { decode_nullable_bytes(buf)? },
+        (OptionInner::EncodedAsBytes(inner_ty), true) => quote! {
+            {
+                let len = decode_unsigned_varint_checked(buf)? as usize;
+                // Keep the historical lenient behavior shared with the
+                // fetch-response path: null (0) and empty (1) both map to None.
+                if len <= 1 {
+                    None
+                } else {
+                    let data_len = len - 1;
+                    if buf.remaining() < data_len {
+                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                            "encoded_as_bytes data exceeds remaining buffer",
+                        ));
+                    }
+                    let mut batch_buf = buf.split_to(data_len);
+                    Some(<#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(&mut batch_buf, version)?)
+                }
+            }
+        },
+        (OptionInner::EncodedAsBytes(inner_ty), false) => quote! {
+            {
+                let len = read_i32(buf)?;
+                // Empty (0) or null (<0) records payloads both map to None;
+                // a non-null empty payload cannot contain a RecordBatch.
+                if len <= 0 {
+                    None
+                } else {
+                    let data_len = len as usize;
+                    if buf.remaining() < data_len {
+                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                            "encoded_as_bytes data exceeds remaining buffer",
+                        ));
+                    }
+                    let mut batch_buf = buf.split_to(data_len);
+                    Some(<#inner_ty as ::kafka_client_protocol_core::Message>::decode(&mut batch_buf, version)?)
+                }
+            }
+        },
+        (OptionInner::Struct(inner_ty), true) => quote! {
+            {
+                // Kafka compact nullable struct: one signed marker byte,
+                // negative = null, non-negative (canonical 1) = present.
+                let marker = read_i8(buf)?;
+                if marker < 0 {
+                    None
+                } else {
+                    Some(<#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(buf, version)?)
+                }
+            }
+        },
+        (OptionInner::Struct(inner_ty), false) => quote! {
+            <::core::option::Option<#inner_ty> as ::kafka_client_protocol_core::Message>::decode(buf, version)?
+        },
+        (OptionInner::Scalar(inner_ty), true) => quote! {
+            <::core::option::Option<#inner_ty> as ::kafka_client_protocol_core::Message>::flexible_decode(buf, version)?
+        },
+        (OptionInner::Scalar(inner_ty), false) => quote! {
+            <::core::option::Option<#inner_ty> as ::kafka_client_protocol_core::Message>::decode(buf, version)?
+        },
+    }
+}
+
+/// 非可空版本上按普通字段线格式读取 `Inner`。
+fn generate_option_raw_decode(inner: &OptionInner, flexible: bool) -> TokenStream {
+    match (inner, flexible) {
+        (OptionInner::Vec(item), true) => quote! {
+            decode_compact_array(buf, |b| <#item as ::kafka_client_protocol_core::Message>::flexible_decode(b, version))?
+        },
+        (OptionInner::Vec(item), false) => quote! {
+            decode_array(buf, |b| <#item as ::kafka_client_protocol_core::Message>::decode(b, version))?
+        },
+        (OptionInner::String, true) => quote! { decode_compact_string(buf)? },
+        (OptionInner::String, false) => quote! { decode_string(buf)? },
+        (OptionInner::Bytes, true) => quote! { decode_compact_bytes(buf)? },
+        (OptionInner::Bytes, false) => quote! { decode_bytes(buf)? },
+        (OptionInner::EncodedAsBytes(inner_ty), true) => quote! {
+            {
+                let len = decode_unsigned_varint_checked(buf)? as usize;
+                if len == 0 {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "null compact records for non-nullable field",
+                    ));
+                }
+                let data_len = len - 1;
+                if buf.remaining() < data_len {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "encoded_as_bytes data exceeds remaining buffer",
+                    ));
+                }
+                let mut batch_buf = buf.split_to(data_len);
+                <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(&mut batch_buf, version)?
+            }
+        },
+        (OptionInner::EncodedAsBytes(inner_ty), false) => quote! {
+            {
+                let len = read_i32(buf)?;
+                if len < 0 {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "unexpected negative length for non-nullable records",
+                    ));
+                }
+                let data_len = len as usize;
+                if buf.remaining() < data_len {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "encoded_as_bytes data exceeds remaining buffer",
+                    ));
+                }
+                let mut batch_buf = buf.split_to(data_len);
+                <#inner_ty as ::kafka_client_protocol_core::Message>::decode(&mut batch_buf, version)?
+            }
+        },
+        (OptionInner::Struct(inner_ty) | OptionInner::Scalar(inner_ty), true) => quote! {
+            <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(buf, version)?
+        },
+        (OptionInner::Struct(inner_ty) | OptionInner::Scalar(inner_ty), false) => quote! {
+            <#inner_ty as ::kafka_client_protocol_core::Message>::decode(buf, version)?
+        },
+    }
 }
 
 /// 生成内部类型的解码体
