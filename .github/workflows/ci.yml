@@ -364,11 +364,11 @@ jobs:
       - name: Build static test binary (musl)
         working-directory: .
         run: |
-          cargo test --no-run --target x86_64-unknown-linux-musl \
-            --features integration_tests --test kerberos_multi
-          mkdir -p target/test-bin
-          cp "$(ls target/x86_64-unknown-linux-musl/debug/deps/kerberos_multi-* | grep -v '\.d$' | head -1)" \
-             target/test-bin/kerberos_multi
+          # Do not glob target/*/debug/deps/ for the test binary: Cargo's
+          # artifact layout is not stable (it currently places test
+          # executables under target/<triple>/debug/build/.../out/).
+          scripts/build-test-binary.sh kerberos_multi \
+            x86_64-unknown-linux-musl target/test-bin/kerberos_multi
       - name: Start KDC + Kerberos multi-broker cluster
         run: |
           docker compose -f docker-compose.kerberos-multi.yml up -d --build

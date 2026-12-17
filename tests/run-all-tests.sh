@@ -69,20 +69,11 @@ if ! rustup target list --installed | grep -q "${MUSL_TARGET}"; then
     }
 fi
 if [ -z "${SKIP_MUSL_BUILD:-}" ] \
-    && cargo test --no-run --target "${MUSL_TARGET}" \
-        --features integration_tests --test kerberos_multi 2>/dev/null; then
-    mkdir -pv target/test-bin
-    BIN="$(ls target/${MUSL_TARGET}/debug/deps/kerberos_multi-* 2>/dev/null | grep -v '\.d$' | head -1)"
-    if [ -n "${BIN}" ]; then
-        cp -v "${BIN}" target/test-bin/kerberos_multi
-        echo "  musl test binary ready: target/test-bin/kerberos_multi"
-    else
-        echo "  ERROR: musl test binary not found — multi-broker Kerberos integration tests cannot run"
-        SKIP_MUSL_BUILD=1
-        MUSL_BUILD_FAILED=1
-    fi
+    && scripts/build-test-binary.sh kerberos_multi "${MUSL_TARGET}" \
+        target/test-bin/kerberos_multi; then
+    echo "  musl test binary ready: target/test-bin/kerberos_multi"
 else
-    echo "  ERROR: musl build failed — multi-broker Kerberos integration tests cannot run"
+    echo "  ERROR: musl test binary unavailable — multi-broker Kerberos integration tests cannot run"
     SKIP_MUSL_BUILD=1
     MUSL_BUILD_FAILED=1
 fi

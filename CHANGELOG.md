@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **CI**: the Kerberos multi-broker job no longer globs
+  `target/<triple>/debug/deps/kerberos_multi-*` for the musl test binary.
+  Recent Cargo versions place test executables under
+  `target/<triple>/debug/build/<pkg>/<hash>/out/`, which made the glob fail.
+  `scripts/build-test-binary.sh` (shared by CI and `tests/run-all-tests.sh`)
+  now asks Cargo for the exact path via `--message-format=json`.
+
 ## [0.8.1] - 2026-12-17
 
 ### Fixed
