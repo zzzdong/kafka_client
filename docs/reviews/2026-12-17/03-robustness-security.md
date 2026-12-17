@@ -5,6 +5,10 @@
 > R-06、R-07、R-08 mTLS 严格校验、R-10 的 `-PLUS` channel binding 在 0.9.0 完成。
 > R-10 的 `-PLUS` 需对端 broker 支持（Kafka 4.4 的 SCRAM 实现仅支持非 `-PLUS`）。
 > 详见 [README.md](README.md#090-修复记录commit-70d544f)。
+>
+> **2026-12-18，0.10.0 `5470da1`**：P-04（Option/tagged/encoded_as_bytes 编解码对称）
+> 与 P-05（RecordBatch 压缩/xerial Snappy）已修复并以 Kafka 4.4 golden 验证。
+> 详见 [README.md](README.md#0100-架构改造记录commit-5470da1)。
 
 ## R-01 协议解码多处无边界检查，可 panic
 

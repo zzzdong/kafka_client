@@ -636,11 +636,11 @@ pub fn random_key(etype: Etype) -> Result<Vec<u8>> {
 /// For etypes 17/18 (RFC 3962):
 ///   1. HMAC = HMAC(Ki, confounder || plaintext)
 ///   2. C = AES-CTS(Ke, confounder || plaintext)
-///   3. Output = C || HMAC[..h]
+///   3. Output = C || `HMAC[..h]`
 ///
 /// For etypes 19/20 (RFC 8009):
 ///   1. C = AES-CTS(Ke, confounder || plaintext, IV=0)
-///   2. H = HMAC(Ki, IV || C)[:h]
+///   2. H = `HMAC(Ki, IV || C)[:h]`
 ///   3. Output = C || H
 pub fn encrypt(etype: Etype, key: &[u8], usage: u32, plaintext: &[u8]) -> Result<Vec<u8>> {
     if etype.is_rfc8009() {

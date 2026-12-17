@@ -859,10 +859,10 @@ pub struct KdcErrorData {
 /// 解码 KRB-ERROR (APPLICATION 30), 提取错误码与 PA-ETYPE-INFO2。
 ///
 /// RFC 4120 §5.9.1 定义的 KRB-ERROR (MIT krb5 实现):
-///   [0] pvno, [1] msg-type, [2] ctime(opt), [3] cusec(opt),
-///   [4] stime, [5] susec, [6] error-code,
-///   [7] crealm(opt), [8] cname(opt), [9] realm, [10] sname,
-///   [11] e-text(opt), [12] e-data(opt)
+///   `[0]` pvno, `[1]` msg-type, `[2]` ctime(opt), `[3]` cusec(opt),
+///   `[4]` stime, `[5]` susec, `[6]` error-code,
+///   `[7]` crealm(opt), `[8]` cname(opt), `[9]` realm, `[10]` sname,
+///   `[11]` e-text(opt), `[12]` e-data(opt)
 pub fn decode_krb_error(data: &[u8]) -> Result<KdcErrorData> {
     let (tag, c, _) = take_tlv(data)?;
     if tag != 0x7E {

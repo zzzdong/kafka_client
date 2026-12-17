@@ -798,10 +798,10 @@ pub fn unwrap_ap_req_token(token: &[u8]) -> Result<(Ticket, EncryptedData)> {
 ///
 /// Designed for server-first multi-round SASL/GSSAPI services (e.g. Kafka, LDAP):
 ///
-/// 1. [`initial_token`] — returns the first client token (wrapped AP-REQ GSS token)
-/// 2. [`handle_challenge`] — processes the peer's challenge (AP-REP),
+/// 1. [`Self::initial_token`] — returns the first client token (wrapped AP-REQ GSS token)
+/// 2. [`Self::handle_challenge`] — processes the peer's challenge (AP-REP),
 ///    returns `None` when authentication is complete; caller sends an empty token to finish
-/// 3. [`is_complete`] — checks whether the context is established
+/// 3. [`Self::is_complete`] — checks whether the context is established
 pub trait GssContext: Send {
     /// Returns the first GSS token to send to the acceptor (AP-REQ).
     fn initial_token(&mut self) -> Result<Vec<u8>>;
@@ -821,11 +821,11 @@ pub trait GssContext: Send {
 
     /// Standard GSS-API `init_sec_context` style step interface (recommended for external use).
     ///
-    /// Unifies [`initial_token`] / [`handle_challenge`] into a single loop:
+    /// Unifies [`Self::initial_token`] / [`Self::handle_challenge`] into a single loop:
     ///
     /// - First call with `None` returns `Ok(Some(token))` — the first token to send to the acceptor (AP-REQ);
     /// - Subsequent calls with `Some(challenge)` (acceptor's reply token) return the next token to send;
-    /// - When the handshake completes, returns `Ok(None)` and [`is_complete`] becomes `true`.
+    /// - When the handshake completes, returns `Ok(None)` and [`Self::is_complete`] becomes `true`.
     ///
     /// ```ignore
     /// let mut ctx = gss.context_for("kafka/broker.example.com").await?;

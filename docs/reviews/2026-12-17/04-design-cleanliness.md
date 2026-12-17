@@ -1,5 +1,12 @@
 # 设计差距与干净度
 
+> **状态（2026-12-18，0.10.0 `5470da1`）**：D-01、D-04 已修复；D-02 主体
+> （fetch session/read_committed/poll/seek/max.poll.interval）已修复，tombstone
+> `Option<Bytes>` 未做；D-03、D-05、D-07 仍 Open；D-06 完成连接池单飞重连与
+> 异步 DNS，coordinator/DNS 收敛待续；Q-01/Q-03/Q-04/Q-07 部分完成，Q-05 完成
+> （rustdoc 与 CI 全绿），Q-02/Q-06 待续。详见
+> [README.md](README.md#0100-架构改造记录commit-5470da1)。
+
 ## 设计 / 语义（D）
 
 ### D-01 生产者缺少 accumulator 语义
@@ -133,4 +140,3 @@ fetcher / offsets / group glue；gss → token / wrap / context。
   （业务代码），依赖与 MSRV 已更新。
 - wire/connection 层文档质量高，边界与责任写得清楚，是仓库里
   最"干净"的部分。
-

@@ -6,7 +6,7 @@
 //! based on tokio `TcpStream` for out-of-the-box use, but integrators may implement this trait
 //! to reuse their own TCP/DNS/proxy stack, or even do KDC forwarding or custom krb5.conf parsing.
 //! Both implementations can be fully unit-tested offline (using fake implementations like
-//! [`MockKdcTransport`] to drive the state machine).
+//! `MockKdcTransport` to drive the state machine).
 //!
 //! Frame format convention: `exchange` receives `req` as ASN.1 DER-encoded AS-REQ / TGS-REQ bytes,
 //! and should return the AS-REP / TGS-REP response body **without** the 4-byte big-endian length

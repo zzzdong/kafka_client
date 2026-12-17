@@ -81,8 +81,8 @@
 | P-01 | P1 | derive 的 tagged field 编码生成坏帧 | 已确认（潜伏） | Fixed (0.8.1) |
 | P-02 | P1 | `default = ...` 属性整体失效 | 已确认 | Fixed (0.8.1) |
 | P-03 | P1 | 旧版可空 String/Bytes 误按 i32 判定 | 已确认（旧 broker） | Fixed (0.8.1) |
-| P-04 | P2 | `Option<T>` 的 size/decode 编解码不对称 | 部分确认（潜伏） | Open |
-| P-05 | P2 | `with_compression` 无编码实现；Snappy framing 疑不兼容 | 部分确认 | Open |
+| P-04 | P2 | `Option<T>` 的 size/decode 编解码不对称 | 部分确认（潜伏） | Fixed (0.10) |
+| P-05 | P2 | `with_compression` 无编码实现；Snappy framing 疑不兼容 | 部分确认 | Fixed (0.10) |
 
 设计与干净度问题（D / Q 系列）见 [04-design-cleanliness.md](04-design-cleanliness.md)。
 
@@ -216,3 +216,82 @@ docker-compose 设置的 `offsets.topic.replication.factor=3`（本机 broker �
 - R-03 的握手期 WRAP 协商 token 是否计入首条 SND_SEQ（需真实 broker 抓包确认）；
 - R-07 的派生临时密钥（`dk_for` 等）零化、`handshake` 中请求 `Bytes` 副本的清理；
 - P2 架构项：D-01~D-07、Q-01~Q-08、P-04/P-05。
+
+## 0.10.0 架构改造记录（commit `5470da1`）
+
+0.10.0 完成 D-01 生产者 accumulator、D-02 消费者语义主体、D-04 管理端、
+D-06 连接池基础设施、P-04/P-05 协议遗留，并拆分 producer/consumer 大文件、
+修复全部 rustdoc 告警；本地 tag `v0.10.0` 指向 `5470da1`（未推送/未 publish）。
+
+| 范围 | 提交 |
+|---|---|
+| P-04/P-05 协议线格式（Option/tagged/默认值/压缩/xerial Snappy/Kafka 4.4 golden） | `2406ac1` |
+| D-06 基础：broker 单飞重连 + 指数退避 + 异步 DNS + no-replay 发送/版本查询 | `7109aa4` |
+| D-01 producer accumulator：有界缓冲、per-broker 合批、压缩、in-flight、sequence 安全模型、模块拆分 | `37d4c08` |
+| D-02 consumer：KIP-227 fetch session、READ_COMMITTED、pull-based poll、seek/epoch、max.poll.interval、模块拆分 | `5d98b78` |
+| D-04 admin：controller 变更不重放、逐资源错误、GroupOffsets/GroupList、get_broker_config Result | `bd9885c` |
+| 版本（kafka_client 0.10.0、protocol crates 0.3.0）、CHANGELOG、README、CI 文档/工作区检查 | `5470da1` |
+
+### 逐项状态
+
+| ID | 状态 | 说明 |
+|---|---|---|
+| D-01 | Fixed (0.10) | 有界 accumulator/背压、per-broker 多分区合批、真实压缩、per-broker in-flight、数据面异步 I/O；控制面 RPC 仍在 actor 内联但均受 deadline 约束（遗留项见下） |
+| D-02 | 部分修复 | fetch session、READ_COMMITTED、poll cap/超时/取消安全、max.poll.interval、seek_and_wait/epoch、backoff、close 等已实现；**tombstone `Option<Bytes>` 未改**（下一阶段） |
+| D-03 | Open | `ConsumerProtocolSubscription` 仍把 previous assignment 放在 user_data；cooperative-sticky 仍未增量实现（下一阶段） |
+| D-04 | Fixed (0.10) | 变更操作不重放、NOT_CONTROLLER 仅全量时重试、offsets/组/配置错误逐项透传、不再伪造 topic |
+| D-05 | Open | 错误模型仍 stringly-typed（`Io(String)`/`Protocol(String)` 等），下一阶段分层并保留 source/retryable 分类 |
+| D-06 | 部分修复 | broker 连接单飞+退避、cluster/metadata 异步 DNS 已完成；coordinator 查找仍有三套实现、admin/consumer/producer 的 DNS/重连工具尚未收敛（下一阶段） |
+| D-07 | Open | `Client::close` 消费 self、`producer()` 可失败构造、`OffsetHandle` 默认值等 API 一致性问题留待下一阶段 |
+| P-04 | Fixed (0.10) | Option 字段级/Message 封套、tagged Option/默认值/解码、非 Option encoded_as_bytes、codegen nullable struct、golden 校验 |
+| P-05 | Fixed (0.10) | RecordBatch 真正压缩（gzip/snappy xerial/lz4/zstd）、xerial 编解码、CRC/长度/计数/attributes 一致性、Kafka 4.4 双向互操作验证 |
+| Q-01 | 部分修复 | producer/consumer 已拆分；admin.rs、gss.rs、crypto.rs、connection/mod.rs 仍偏大 |
+| Q-02 | 部分修复 | 删除 `spawn_health_check`、`send_to_partition_no_response` 等；其余死代码待清理 |
+| Q-03 | 部分修复 | 修复 offsets/commit/描述等吞错路径；其余 `let _ =` 与 derive `.ok()` 待清理 |
+| Q-04 | 部分修复 | producer 的 Mutex unwrap 收敛为 poison 恢复；其余 panic 面待评估 |
+| Q-05 | Fixed (0.10) | README 版本/示例更新；`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` 通过并纳入 CI；CI lint/unit/MSRV 改为 workspace |
+| Q-06 | Open | 注释语言混杂仍存在（公共 API 文档基本英文，内部中文注释较多） |
+| Q-07 | 部分修复 | 新增 producer_accumulator(11)/consumer_semantics(3)/admin 错误路径(11) 等集成测试；故障注入（断连/慢 broker/leader 迁移）仍缺 |
+
+### 复审与验证
+
+- 独立复审发现并修复的阻断/重要项：
+  - producer：ambiguous 失败回滚复用 sequence、MESSAGE_TOO_LARGE 拆批水位错乱、
+    flush/commit 遗忘已失败记录、事务 fatal/并发 commit 竞态、聚合请求 deadline 归因；
+  - consumer：取消 poll 丢记录并推进提交位点、回退 seek 后 delivered 不回退、
+    KIP-227 同 epoch 流水线导致会话反复重置、leave/unsubscribe 后自动重入组、
+    increment assign 丢预取记录、READ_COMMITTED 的 ListOffsets/require_stable 缺口；
+  - admin：controller 故障后陈旧路由、`send_to_broker` 同 broker 重放、
+    `.any()` 混合响应整批重放、get_broker_config 部分失败误报 Ok(None)、
+    v10 未知 topic 名称归属、describe_groups 单组失败拖垮全部；
+  - protocol：tagged `Option` 被新封套二次包裹、非 Option `encoded_as_bytes`、
+    codegen 引用 struct 丢 `nullable_versions`、tagged 默认值用 Rust 全零而非协议默认、
+    flexible 解码丢弃 tag；并发现 consumer FetchRequest 使用 Rust 默认值
+    (`ReplicaState(0,0)`/`high_watermark=0`) 会被 Kafka 当作 follower fetch 的
+    跨模块问题（已在 consumer 修复）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`、
+  `cargo test --workspace` 全部通过（kafka_client 276 单测、krb5-gss 127、
+  protocol-core 42、protocol 22+2、derive 2、codegen 6）。
+- 本地 Kafka 4.4（PLAINTEXT 单 broker）集成回归 16 个目标、共 55 项全部通过：
+  admin(11)、cluster(4)、consumer_api(3)、consumer_group(3)、consumer_seek(1)、
+  consumer_semantics(3)、large_batch(1)、multi_topic(1)、offset_commit(1)、
+  offset_reset(1)、produce_consume(4)、produce_with_keys(1)、
+  producer_accumulator(11)、producer_acks(4)、producer_api(6)、transactions(3)。
+- 协议层和压缩与真实 Kafka 4.4.0 做了 golden/双向互操作比对；TLS/SASL/Kerberos
+  与多 broker 场景未在本轮本地复跑（CI 中保留对应 job）。
+
+### 转入下一阶段（0.11 / 后续主题版本）
+
+- **D-03 + D-02 残留**：标准 `ConsumerProtocolSubscription`（topics + user_data
+  + owned_partitions + generation）、真正的 cooperative-sticky（KIP-429）或移除/改名；
+  tombstone `Option<Bytes>` 与 `ConsumerRecord.value` API 变更及配套测试迁移。
+- **D-05**：分层错误模型（transport/broker/protocol/auth/config），保留
+  `ErrorKind`/source/retryable，统一 `is_retriable` 判断并清理字符串错误。
+- **D-07**：`Client::close` 消费 self、`producer()`/`consumer()` 可失败构造、
+  `OffsetHandle`/`GroupHandle` 错误可见性、`NewTopic` 自动分配字段等。
+- **D-06 残留**：coordinator 查找三处收敛、admin/consumer/producer 的 DNS/重连复用；
+  把 producer/consumer 的事件循环控制面 RPC 移出（spawn + completion）。
+- **Q-01/Q-02/Q-03/Q-04/Q-06/Q-07**：admin.rs 拆分、死代码/吞错/unwrap 清理、
+  注释语言统一、故障注入（断连/慢 broker/leader 迁移/ACL）测试；
+  derive 非 Option 裸类型/路径限定类型的健壮性；协议层单响应多 RecordBatch 解码。
