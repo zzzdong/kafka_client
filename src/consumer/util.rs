@@ -421,6 +421,14 @@ pub(crate) async fn compute_all_assignments(
 /// are propagated as well: a failed offset fetch must not be treated as "this
 /// partition has no committed offset", because that would silently reset the
 /// position and skip data (Q-03).
+///
+/// A stale topic id (`UNKNOWN_TOPIC_ID` / `INCONSISTENT_TOPIC_ID`, at group or
+/// partition level) means the assignment was resolved against metadata that
+/// predates a topic delete + same-name recreate. The request is rebuilt with
+/// fresh topic ids after a metadata refresh and retried a bounded number of
+/// times, so a new group can `subscribe()` to the recreated topic. All other
+/// error codes keep their original behaviour (including the
+/// `UNSTABLE_OFFSET_COMMIT` retry and error-code pass-through).
 pub(crate) async fn fetch_committed_offsets_raw(
     cluster: &Arc<ClusterClient>,
     group_id: &str,
@@ -428,28 +436,18 @@ pub(crate) async fn fetch_committed_offsets_raw(
     assignment: &HashMap<String, Vec<i32>>,
     require_stable: bool,
 ) -> Result<HashMap<String, HashMap<i32, i64>>> {
-    let mut entries = Vec::with_capacity(assignment.len());
-    for (topic, partitions) in assignment {
-        let topic_id = cluster
-            .metadata()
-            .get_topic(topic)
-            .await
-            .map(|t| t.topic_id)
-            .unwrap_or_else(uuid::Uuid::nil);
-        entries.push(OffsetFetchEntry {
-            topic: topic.clone(),
-            topic_id,
-            partitions: partitions.clone(),
-        });
-    }
-
-    let request = build_offset_fetch_request(group_id, &entries, require_stable);
-
     // UNSTABLE_OFFSET_COMMIT (only possible with `require_stable`) is retried
-    // with a short linear backoff; any other error is surfaced immediately.
+    // with a short linear backoff.
     const MAX_UNSTABLE_RETRIES: u32 = 5;
+    // Stale-topic-id recoveries: each one refreshes metadata and rebuilds the
+    // request with the new topic ids. Bounded so a missing/permanently stale
+    // topic still surfaces the broker error instead of looping forever.
+    const MAX_STALE_TOPIC_RETRIES: u32 = 2;
     let mut unstable_attempts: u32 = 0;
+    let mut stale_topic_attempts: u32 = 0;
+    let mut entries = offset_fetch_entries(cluster, assignment).await;
     let response: crate::protocol::OffsetFetchResponse = loop {
+        let request = build_offset_fetch_request(group_id, &entries, require_stable);
         let response: crate::protocol::OffsetFetchResponse =
             cluster.send_to_broker(coord, &request).await?;
         if is_unstable_offset_commit(&response, group_id)
@@ -460,6 +458,21 @@ pub(crate) async fn fetch_committed_offsets_raw(
                 "OffsetFetch returned UNSTABLE_OFFSET_COMMIT for group '{group_id}' (attempt {unstable_attempts}/{MAX_UNSTABLE_RETRIES}); retrying"
             );
             tokio::time::sleep(Duration::from_millis(100 * u64::from(unstable_attempts))).await;
+            continue;
+        }
+        if let Some(code) = stale_topic_offset_fetch_error(&response, group_id)
+            && stale_topic_attempts < MAX_STALE_TOPIC_RETRIES
+        {
+            stale_topic_attempts += 1;
+            tracing::debug!(
+                "OffsetFetch returned {code} for group '{group_id}' (stale topic id, attempt {stale_topic_attempts}/{MAX_STALE_TOPIC_RETRIES}); refreshing metadata and rebuilding the request with fresh topic ids"
+            );
+            if let Err(error) = cluster.refresh_metadata().await {
+                tracing::warn!(
+                    "Metadata refresh after OffsetFetch {code} for group '{group_id}' failed: {error}"
+                );
+            }
+            entries = offset_fetch_entries(cluster, assignment).await;
             continue;
         }
         break response;
@@ -626,6 +639,82 @@ fn is_unstable_offset_commit(
                 .any(|p| p.error_code == unstable);
     }
     response.groups.is_empty() && response.error_code == unstable
+}
+
+/// Build OffsetFetch request entries from the topic ids currently cached in
+/// metadata.
+///
+/// Called once before the first request and again after a stale-topic-id
+/// metadata refresh, so the retried request carries the recreated topic's new
+/// topic id. A topic missing from metadata keeps the request builder's existing
+/// nil-UUID fallback (the broker then reports the missing/stale topic).
+async fn offset_fetch_entries(
+    cluster: &Arc<ClusterClient>,
+    assignment: &HashMap<String, Vec<i32>>,
+) -> Vec<OffsetFetchEntry> {
+    let mut entries = Vec::with_capacity(assignment.len());
+    for (topic, partitions) in assignment {
+        let topic_id = cluster
+            .metadata()
+            .get_topic(topic)
+            .await
+            .map(|t| t.topic_id)
+            .unwrap_or_else(uuid::Uuid::nil);
+        entries.push(OffsetFetchEntry {
+            topic: topic.clone(),
+            topic_id,
+            partitions: partitions.clone(),
+        });
+    }
+    entries
+}
+
+/// Whether an OffsetFetch response reports a stale-topic-id error
+/// (`UNKNOWN_TOPIC_ID` / `INCONSISTENT_TOPIC_ID`), at group level, partition
+/// level or (legacy responses) top level.
+///
+/// This is checked before topic-name resolution and before the error
+/// pass-through, so a stale response triggers a metadata refresh and a bounded
+/// retry with rebuilt topic ids instead of surfacing the stale id error.
+fn stale_topic_offset_fetch_error(
+    response: &crate::protocol::OffsetFetchResponse,
+    group_id: &str,
+) -> Option<KafkaErrorCode> {
+    fn stale(code: i16) -> Option<KafkaErrorCode> {
+        match KafkaErrorCode::from_i16(code) {
+            code @ (KafkaErrorCode::UNKNOWN_TOPIC_ID | KafkaErrorCode::INCONSISTENT_TOPIC_ID) => {
+                Some(code)
+            }
+            _ => None,
+        }
+    }
+    if let Some(grp) = response.groups.iter().find(|grp| grp.group_id == group_id) {
+        if let Some(code) = stale(grp.error_code) {
+            return Some(code);
+        }
+        for topic in &grp.topics {
+            for partition in &topic.partitions {
+                if let Some(code) = stale(partition.error_code) {
+                    return Some(code);
+                }
+            }
+        }
+        return None;
+    }
+    // Legacy (< v8) response: only top-level and per-partition error codes exist.
+    if response.groups.is_empty() {
+        if let Some(code) = stale(response.error_code) {
+            return Some(code);
+        }
+        for topic in &response.topics {
+            for partition in &topic.partitions {
+                if let Some(code) = stale(partition.error_code) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Resolve the topic name of an OffsetFetch v8+ topic entry.
@@ -1388,5 +1477,121 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_unstable_offset_commit(&ok, "g"));
+    }
+
+    #[test]
+    fn stale_topic_offset_fetch_errors_are_detected_at_every_response_level() {
+        use crate::protocol::{
+            OffsetFetchResponse, OffsetFetchResponseGroup, OffsetFetchResponsePartitions,
+            OffsetFetchResponseTopics,
+        };
+
+        let group_level = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&group_level, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID),
+            "a group-level UNKNOWN_TOPIC_ID must trigger refresh + retry"
+        );
+
+        let partition_level = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: 0,
+                topics: vec![OffsetFetchResponseTopics {
+                    name: String::new(),
+                    topic_id: uuid::Uuid::from_u128(0x01),
+                    partitions: vec![OffsetFetchResponsePartitions {
+                        partition_index: 0,
+                        committed_offset: -1,
+                        committed_leader_epoch: -1,
+                        metadata: None,
+                        error_code: KafkaErrorCode::INCONSISTENT_TOPIC_ID.code(),
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&partition_level, "g"),
+            Some(KafkaErrorCode::INCONSISTENT_TOPIC_ID),
+            "a partition-level INCONSISTENT_TOPIC_ID must trigger refresh + retry"
+        );
+
+        let legacy = OffsetFetchResponse {
+            groups: vec![],
+            error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&legacy, "g"),
+            Some(KafkaErrorCode::UNKNOWN_TOPIC_ID)
+        );
+
+        // Other error codes keep their existing pass-through / retry behaviour.
+        let unstable = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: KafkaErrorCode::UNSTABLE_OFFSET_COMMIT.code(),
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(stale_topic_offset_fetch_error(&unstable, "g"), None);
+
+        let authorization = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "g".into(),
+                error_code: KafkaErrorCode::GROUP_AUTHORIZATION_FAILED.code(),
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(stale_topic_offset_fetch_error(&authorization, "g"), None);
+
+        let other_group = OffsetFetchResponse {
+            groups: vec![OffsetFetchResponseGroup {
+                group_id: "other".into(),
+                error_code: KafkaErrorCode::UNKNOWN_TOPIC_ID.code(),
+                topics: vec![],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            stale_topic_offset_fetch_error(&other_group, "g"),
+            None,
+            "only the requested group's error may trigger the stale-topic retry"
+        );
+    }
+
+    #[test]
+    fn rebuilt_offset_fetch_request_carries_the_refreshed_topic_id() {
+        let old = OffsetFetchEntry {
+            topic: "orders".to_string(),
+            topic_id: uuid::Uuid::from_u128(0x01),
+            partitions: vec![0],
+        };
+        let stale_request = build_offset_fetch_request("g", &[old], false);
+        let stale_topic = &stale_request.groups[0].topics.as_ref().unwrap()[0];
+        assert_eq!(stale_topic.topic_id, uuid::Uuid::from_u128(0x01));
+
+        // After the metadata refresh the same assignment is rebuilt with the
+        // recreated topic's new id.
+        let refreshed = OffsetFetchEntry {
+            topic: "orders".to_string(),
+            topic_id: uuid::Uuid::from_u128(0x02),
+            partitions: vec![0],
+        };
+        let retry_request = build_offset_fetch_request("g", &[refreshed], false);
+        let retried_topic = &retry_request.groups[0].topics.as_ref().unwrap()[0];
+        assert_eq!(retried_topic.name, "orders");
+        assert_eq!(retried_topic.topic_id, uuid::Uuid::from_u128(0x02));
+        assert_eq!(retried_topic.partition_indexes, vec![0]);
     }
 }

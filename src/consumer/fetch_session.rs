@@ -303,6 +303,31 @@ impl FetchSessionTracker {
         }
     }
 
+    /// Forget the broker's session and return the broker-side session id that
+    /// was active (if any), so the caller can release it with a best-effort
+    /// final-epoch close.
+    ///
+    /// Used when a fetch response proves the session is unusable (for example a
+    /// partition error because the session still remembers a topic's old topic
+    /// id after the topic was deleted and recreated). The next `prepare()` is a
+    /// fresh full request that lists every desired partition again.
+    pub(crate) fn abort_and_take_session_id(&mut self, broker: SocketAddr) -> Option<i32> {
+        let state = self.brokers.get_mut(&broker)?;
+        let session_id =
+            (state.active && state.session_id != NO_SESSION_ID).then_some(state.session_id);
+        state.clear_session();
+        session_id
+    }
+
+    /// Currently tracked session id for a broker (`None` when no session is
+    /// active or sessions are disabled).
+    pub(crate) fn active_session_id(&self, broker: SocketAddr) -> Option<i32> {
+        self.brokers
+            .get(&broker)
+            .filter(|state| state.active)
+            .map(|state| state.session_id)
+    }
+
     /// Reconcile a response that belongs to an older assignment generation.
     ///
     /// The data of such a response is always discarded by the caller; this only
@@ -400,10 +425,7 @@ impl FetchSessionTracker {
     /// Currently tracked session id for a broker (tests).
     #[cfg(test)]
     pub(crate) fn session_id_for(&self, broker: SocketAddr) -> Option<i32> {
-        self.brokers
-            .get(&broker)
-            .filter(|state| state.active)
-            .map(|state| state.session_id)
+        self.active_session_id(broker)
     }
 
     /// Confirmed offsets for a broker (tests).
@@ -532,6 +554,37 @@ mod tests {
             0,
             "known only changes on complete"
         );
+    }
+
+    #[test]
+    fn abort_and_take_session_id_releases_the_session_for_a_full_retry() {
+        let mut tracker = FetchSessionTracker::new(true);
+        let broker = addr(1);
+        let full = tracker.prepare(broker, &[part("t", 0, 0), part("t", 1, 2)]);
+        tracker.complete(broker, &full, 42, KafkaErrorCode::NONE);
+        assert_eq!(tracker.active_session_id(broker), Some(42));
+
+        // A normal incremental request is in flight when the broker reports a
+        // stale-topic error. The caller discards the session and receives the
+        // id to release on the broker.
+        let incremental = tracker.prepare(broker, &[part("t", 0, 5), part("t", 1, 2)]);
+        assert_eq!(incremental.kind, SessionKind::Incremental);
+        assert_eq!(tracker.abort_and_take_session_id(broker), Some(42));
+        assert_eq!(tracker.active_sessions(), 0);
+        assert!(tracker.known_for(broker).is_empty());
+        assert_eq!(tracker.active_session_id(broker), None);
+
+        // Second abort is a no-op: the id is only returned once.
+        assert_eq!(tracker.abort_and_take_session_id(broker), None);
+
+        // The next request is a full request listing every desired partition
+        // again (so the caller's request builder re-resolves their topic ids).
+        let retry = tracker.prepare(broker, &[part("t", 0, 5), part("t", 1, 2)]);
+        assert_eq!(retry.kind, SessionKind::Full);
+        assert_eq!(retry.session_id, NO_SESSION_ID);
+        assert_eq!(retry.epoch, INITIAL_EPOCH);
+        assert_eq!(retry.partitions, vec![part("t", 0, 5), part("t", 1, 2)]);
+        assert!(retry.forgotten.is_empty());
     }
 
     #[test]

@@ -681,12 +681,35 @@ pub(crate) trait ChunkTransport {
 
 /// Real transport: one single-partition ProduceRequest attempt with the
 /// current identity snapshot, bounded by the chunk's enqueue-anchored
-/// deadline. Retryable errors refresh metadata (bounded) before returning.
+/// deadline. Retryable errors refresh metadata (bounded) before returning, and
+/// every attempt re-resolves the topic id from the current metadata cache so a
+/// retry after a metadata refresh carries a recreated topic's new id.
 struct KafkaChunkTransport {
     cluster: Arc<ClusterClient>,
     config: ProducerConfig,
+    /// Topic ids captured when the request was first scheduled. Used only as a
+    /// fallback when the metadata cache has no entry for the topic; retries
+    /// always prefer the current metadata id.
     topic_ids: HashMap<String, Uuid>,
     transactional_id: Option<String>,
+}
+
+/// Topic-id map for one [`KafkaChunkTransport`] attempt.
+///
+/// Prefers the topic id currently in metadata so a retry after a stale-topic
+/// error (which refreshes metadata) sends the recreated topic's new id; falls
+/// back to the dispatch-time map captured when the request was first scheduled,
+/// and finally to the nil UUID (the historical default of
+/// [`build_produce_request`]).
+fn attempt_topic_ids(
+    topic: &str,
+    metadata_topic_id: Option<Uuid>,
+    dispatch_topic_ids: &HashMap<String, Uuid>,
+) -> HashMap<String, Uuid> {
+    let topic_id = metadata_topic_id
+        .or_else(|| dispatch_topic_ids.get(topic).copied())
+        .unwrap_or_else(Uuid::nil);
+    HashMap::from([(topic.to_string(), topic_id)])
 }
 
 impl ChunkTransport for KafkaChunkTransport {
@@ -706,11 +729,22 @@ impl ChunkTransport for KafkaChunkTransport {
             } else {
                 None
             };
+            // Re-resolve the topic id on every attempt: the dispatch-time map
+            // was captured before the in-send retry loop, and after a retryable
+            // stale-topic error (which refreshes metadata) the retry must carry
+            // the recreated topic's new id or it can never succeed.
+            let metadata_topic_id = self
+                .cluster
+                .metadata()
+                .get_topic(&chunk.topic)
+                .await
+                .map(|topic| topic.topic_id);
+            let topic_ids = attempt_topic_ids(&chunk.topic, metadata_topic_id, &self.topic_ids);
             let request = match build_produce_request(
                 &self.config,
                 identity,
                 transactional_id,
-                &self.topic_ids,
+                &topic_ids,
                 &[payload],
             ) {
                 Ok(request) => request,
@@ -764,7 +798,7 @@ impl ChunkTransport for KafkaChunkTransport {
                     _ => AttemptOutcome::Ambiguous(error),
                 },
                 Ok(Ok(response)) => {
-                    let results = parse_partition_results(&response, &self.topic_ids);
+                    let results = parse_partition_results(&response, &topic_ids);
                     match results.get(&key).copied() {
                         // Missing partition entry: outcome unknown.
                         None => AttemptOutcome::Retryable {
@@ -1132,6 +1166,10 @@ pub(crate) async fn run_broker_batch(
         transactional_id: transactional_id.clone(),
     };
     let mut retry_tasks: Vec<ChunkTask> = Vec::new();
+    // Metadata is refreshed at most once before handing rejected partitions to
+    // the per-partition retry tree, so the retry attempts re-resolve topic ids
+    // and leaders from fresh metadata within this same send.
+    let mut metadata_refreshed = false;
 
     match timeout_at(
         request_deadline,
@@ -1201,6 +1239,20 @@ pub(crate) async fn run_broker_batch(
                                 // Explicit broker rejection: this attempt did
                                 // not append the batch. The retry tree decides
                                 // against the partition's own deadline.
+                                // Stale-metadata codes (UNKNOWN_TOPIC_ID after
+                                // a topic delete + recreate, leader changes,
+                                // ...) refresh metadata here so the retry
+                                // tree's next attempt builds its request with
+                                // the refreshed topic id/leader and self-heals
+                                // inside this send.
+                                if !metadata_refreshed
+                                    && KafkaError::broker_code_needs_metadata_refresh(code)
+                                {
+                                    metadata_refreshed = true;
+                                    let _ =
+                                        timeout_at(request_deadline, cluster.refresh_metadata())
+                                            .await;
+                                }
                                 retry_tasks.push(task);
                             }
                         }
@@ -1224,6 +1276,9 @@ pub(crate) async fn run_broker_batch(
                     | KafkaError::InvalidConfiguration(_)
             );
             if error.is_retryable() {
+                if is_leader_error(&error) {
+                    let _ = timeout_at(request_deadline, cluster.refresh_metadata()).await;
+                }
                 for mut task in tasks {
                     task.maybe_accepted = !not_sent;
                     retry_tasks.push(task);
@@ -2158,6 +2213,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_topic_id_rejection_retries_with_the_same_sequence_and_identity() {
+        let (shared, sequences) = test_shared(true, false);
+        let (task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        let config = ProducerConfig::new()
+            .with_retries(2)
+            .with_delivery_timeout(60_000);
+
+        // First attempt was definitely rejected with UNKNOWN_TOPIC_ID (the
+        // batch was not appended); the retried attempt with the refreshed topic
+        // id succeeds inside the same send.
+        let transport = MockTransport::new(vec![
+            AttemptOutcome::Retryable {
+                error: KafkaError::ProduceError(KafkaErrorCode::UNKNOWN_TOPIC_ID),
+                maybe_accepted: false,
+            },
+            delivered(0),
+        ]);
+        let outcome = deliver_chunk_tree(&transport, &shared, &sequences, &config, task).await;
+        assert_eq!(
+            transport.calls(),
+            vec![(1, 0, false), (1, 0, false)],
+            "a definite stale-topic rejection keeps the sequence and must not mark maybe_accepted"
+        );
+        assert_eq!(outcome.resolved, 1);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(seq_of(&sequences, 0), Some(1));
+        let sh = lock_shared(&shared);
+        assert!(
+            !sh.needs_reinit,
+            "a definite UNKNOWN_TOPIC_ID rejection must not reset the identity"
+        );
+        assert!(sh.initialized);
+        drop(sh);
+        let offsets = collect_offsets(receivers);
+        assert_eq!(ok_offset(&offsets[0]), Some(0));
+    }
+
+    #[tokio::test]
     async fn retry_exhaustion_when_never_sent_rolls_back() {
         let (shared, sequences) = test_shared(true, false);
         let (task, receivers) = make_task(&shared, &sequences, &["v"], false);
@@ -2412,6 +2505,94 @@ mod tests {
         assert_eq!(named.timestamp, 5);
         let by_id = results.get(&("by-id".to_string(), 3)).expect("by id");
         assert_eq!(by_id.error_code, 6);
+    }
+
+    #[test]
+    fn retry_attempt_resolves_the_topic_id_from_refreshed_metadata() {
+        let old_id = Uuid::from_u128(0x01);
+        let new_id = Uuid::from_u128(0x02);
+        let dispatch_ids = HashMap::from([("orders".to_string(), old_id)]);
+        let config = ProducerConfig::new();
+
+        // First attempt: metadata still holds the old topic id (pinned cache).
+        let first_ids = attempt_topic_ids("orders", Some(old_id), &dispatch_ids);
+        let first = build_produce_request(
+            &config,
+            &identity(true),
+            None,
+            &first_ids,
+            &[payload("orders", 0, "v")],
+        )
+        .expect("first produce request");
+        assert_eq!(first.topic_data.len(), 1);
+        assert_eq!(first.topic_data[0].topic_id, old_id);
+        assert_eq!(first.topic_data[0].name, "orders");
+
+        // The broker rejects the stale id with a retryable error; metadata is
+        // refreshed, and the retry attempt resolves the new topic id.
+        let retry_ids = attempt_topic_ids("orders", Some(new_id), &dispatch_ids);
+        let retry = build_produce_request(
+            &config,
+            &identity(true),
+            None,
+            &retry_ids,
+            &[payload("orders", 0, "v")],
+        )
+        .expect("retry produce request");
+        assert_eq!(
+            retry.topic_data[0].topic_id, new_id,
+            "the retry must carry the recreated topic's new id"
+        );
+        assert_ne!(retry.topic_data[0].topic_id, old_id);
+        assert_eq!(
+            retry.topic_data[0].partition_data[0].index, 0,
+            "the partition payload is unchanged"
+        );
+
+        // The response keyed by the new id maps back to the local partition, so
+        // the retried batch can be acknowledged in the same send.
+        let response = ProduceResponse {
+            responses: vec![TopicProduceResponse {
+                topic_id: new_id,
+                partition_responses: vec![PartitionProduceResponse {
+                    index: 0,
+                    error_code: 0,
+                    base_offset: 0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let results = parse_partition_results(&response, &retry_ids);
+        let result = results
+            .get(&("orders".to_string(), 0))
+            .expect("the new-id response must map to the local partition");
+        assert_eq!(result.error_code, 0);
+        assert_eq!(result.base_offset, 0);
+    }
+
+    #[test]
+    fn attempt_topic_ids_falls_back_to_dispatch_ids_and_then_nil() {
+        let dispatch_id = Uuid::from_u128(7);
+        let dispatch = HashMap::from([("orders".to_string(), dispatch_id)]);
+        let refreshed_id = Uuid::from_u128(8);
+
+        assert_eq!(
+            attempt_topic_ids("orders", Some(refreshed_id), &dispatch).get("orders"),
+            Some(&refreshed_id),
+            "current metadata wins over the dispatch-time id"
+        );
+        assert_eq!(
+            attempt_topic_ids("orders", None, &dispatch).get("orders"),
+            Some(&dispatch_id),
+            "a metadata miss falls back to the dispatch-time id"
+        );
+        assert_eq!(
+            attempt_topic_ids("missing", None, &dispatch).get("missing"),
+            Some(&Uuid::nil()),
+            "no metadata and no dispatch id keeps the nil-UUID default"
+        );
     }
 
     // ------------------------------------------------------------------

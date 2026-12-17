@@ -77,6 +77,10 @@ struct InFlight {
 pub(crate) enum PartitionErrorAction {
     /// Transient condition: retry after the backoff/unavailable delay.
     Retry,
+    /// Stale topic id (topic deleted and recreated): the broker-side fetch
+    /// session still remembers the old topic id. The response handler discards
+    /// the session and force-refreshes metadata before the next full request.
+    RetryAfterStaleTopic,
     /// The partition cannot be fetched until the position is changed (e.g.
     /// `auto.offset.reset = none`); the error was queued for the next poll.
     Stalled,
@@ -405,73 +409,49 @@ impl Fetcher {
 
     /// Build the wire request for the session decision produced by
     /// [`FetchSessionTracker::prepare`].
-    async fn build_request(&self, session: &SessionRequest) -> FetchRequest {
-        let mut topic_parts: HashMap<String, Vec<FetchPartition>> = HashMap::new();
+    ///
+    /// Topic ids are resolved from the current metadata cache on every request
+    /// (never cached across requests), so a full request sent after a metadata
+    /// refresh carries a recreated topic's new id. Every resolved id is also
+    /// remembered in `topic_names` for the fetcher's lifetime: a response that
+    /// still references an old id (for example a broker fetch session created
+    /// before the topic was deleted and recreated) can then still be mapped
+    /// back to the local topic name and its stale-topic error handled.
+    async fn build_request(&mut self, session: &SessionRequest) -> FetchRequest {
+        let mut topic_ids: HashMap<String, uuid::Uuid> = HashMap::new();
         for p in &session.partitions {
-            topic_parts
-                .entry(p.topic.clone())
-                .or_default()
-                .push(fetch_partition(
-                    p.partition,
-                    p.offset,
-                    self.params.partition_max_bytes,
-                ));
+            self.remember_request_topic_id(&p.topic, &mut topic_ids)
+                .await;
         }
+        for (topic, _) in &session.forgotten {
+            self.remember_request_topic_id(topic, &mut topic_ids).await;
+        }
+        build_fetch_request(&self.params, session, &topic_ids)
+    }
 
-        let mut topics = Vec::with_capacity(topic_parts.len());
-        for (topic_name, partitions) in topic_parts {
-            let topic_id = self
-                .cluster
-                .metadata()
-                .get_topic(&topic_name)
-                .await
-                .map(|t| t.topic_id)
-                .unwrap_or_else(uuid::Uuid::nil);
-            topics.push(FetchTopic {
-                topic: topic_name,
-                topic_id,
-                partitions,
-            });
+    /// Resolve `topic`'s current topic id and cache the `id → name` mapping used
+    /// to interpret responses (which omit the name on Fetch v13+).
+    async fn remember_request_topic_id(
+        &mut self,
+        topic: &str,
+        topic_ids: &mut HashMap<String, uuid::Uuid>,
+    ) {
+        if topic_ids.contains_key(topic) {
+            return;
         }
-
-        let mut forgotten_by_topic: HashMap<String, Vec<i32>> = HashMap::new();
-        for (topic, partition) in &session.forgotten {
-            forgotten_by_topic
-                .entry(topic.clone())
-                .or_default()
-                .push(*partition);
+        let topic_id = self
+            .cluster
+            .metadata()
+            .get_topic(topic)
+            .await
+            .map(|t| t.topic_id)
+            .unwrap_or_else(uuid::Uuid::nil);
+        if !topic_id.is_nil() {
+            // Keep old ids mapped too: they belong to the same topic name and
+            // are needed to resolve stale-session error responses.
+            self.topic_names.insert(topic_id, topic.to_string());
         }
-        let mut forgotten_topics_data = Vec::with_capacity(forgotten_by_topic.len());
-        for (topic, mut partitions) in forgotten_by_topic {
-            partitions.sort_unstable();
-            let topic_id = self
-                .cluster
-                .metadata()
-                .get_topic(&topic)
-                .await
-                .map(|t| t.topic_id)
-                .unwrap_or_else(uuid::Uuid::nil);
-            forgotten_topics_data.push(ForgottenTopic {
-                topic,
-                topic_id,
-                partitions,
-            });
-        }
-
-        FetchRequest {
-            cluster_id: None,
-            replica_id: -1,
-            replica_state: consumer_replica_state(),
-            max_wait_ms: self.params.timeout_ms,
-            min_bytes: self.params.min_bytes,
-            max_bytes: self.params.max_bytes,
-            isolation_level: self.params.isolation_level,
-            session_id: session.session_id,
-            session_epoch: session.epoch,
-            topics,
-            forgotten_topics_data,
-            rack_id: String::new(),
-        }
+        topic_ids.insert(topic.to_string(), topic_id);
     }
 
     // ==================================================================
@@ -561,6 +541,7 @@ impl Fetcher {
             return;
         }
 
+        let prior_session_id = self.sessions.active_session_id(in_flight.broker);
         let action = self.sessions.complete(
             in_flight.broker,
             &in_flight.session,
@@ -580,6 +561,37 @@ impl Fetcher {
                     in_flight.broker, top_code
                 );
                 self.report_error(top_level_fetch_error(top_code));
+            } else if is_stale_topic_error(top_code) {
+                // A top-level stale-topic error: `complete()` already forgot the
+                // local session (any non-NONE top-level code clears it), so the
+                // next request is a full one. Force the metadata refresh (not
+                // debounced), so that full request resolves the recreated
+                // topic's new id, and release the broker-side session that was
+                // in use if there was one.
+                warn!(
+                    "Stale-topic top-level fetch error {top_code} from {}; forcing metadata refresh and resetting the fetch session",
+                    in_flight.broker
+                );
+                if let Err(error) = self.refresh_metadata_forced().await {
+                    warn!(
+                        "Metadata refresh after stale-topic fetch error from {} failed: {error}",
+                        in_flight.broker
+                    );
+                }
+                let mut stale_session_ids = Vec::new();
+                if response.session_id != 0 {
+                    stale_session_ids.push(response.session_id);
+                }
+                if let Some(prior) = prior_session_id
+                    && prior != response.session_id
+                {
+                    stale_session_ids.push(prior);
+                }
+                for session_id in stale_session_ids {
+                    self.close_session_by_id(in_flight.broker, session_id).await;
+                }
+                self.backoff.fail(Instant::now());
+                self.request_retry(UNAVAILABLE_RETRY);
             } else {
                 debug!(
                     "Fetch request to {} failed with top-level error {}; retrying after backoff",
@@ -606,9 +618,25 @@ impl Fetcher {
 
         let mut had_error = false;
         let mut retry_needed = false;
+        let mut stale_topic_recovery = false;
         let mut responses = response.responses;
         for topic_response in responses.drain(..) {
             let Some(topic) = self.resolve_topic_name(&topic_response).await else {
+                // A response entry we cannot map to a topic name. If it carries
+                // partitions, dropping it silently would swallow the partition
+                // error (and the retry/refresh it must trigger) and could keep a
+                // poisoned fetch session alive forever. Treat it as a stale
+                // topic id: discard the session and force a metadata refresh so
+                // the next full request resolves the current ids.
+                if !topic_response.partitions.is_empty() {
+                    warn!(
+                        "Fetch response from {} referenced topic id {} that could not be resolved to a topic name; discarding the fetch session and forcing metadata refresh",
+                        in_flight.broker, topic_response.topic_id
+                    );
+                    had_error = true;
+                    retry_needed = true;
+                    stale_topic_recovery = true;
+                }
                 continue;
             };
             for partition_data in topic_response.partitions {
@@ -650,11 +678,20 @@ impl Fetcher {
                     let action = self
                         .handle_partition_error(&topic, &partition_data, positions)
                         .await;
-                    if action == PartitionErrorAction::Retry {
-                        retry_needed = true;
+                    match action {
+                        PartitionErrorAction::Retry => retry_needed = true,
+                        PartitionErrorAction::RetryAfterStaleTopic => {
+                            retry_needed = true;
+                            stale_topic_recovery = true;
+                        }
+                        PartitionErrorAction::Stalled | PartitionErrorAction::Terminal => {}
                     }
                 }
             }
+        }
+
+        if stale_topic_recovery {
+            self.recover_stale_topic_session(in_flight.broker).await;
         }
 
         if had_error {
@@ -664,6 +701,27 @@ impl Fetcher {
             }
         } else {
             self.backoff.succeed();
+        }
+    }
+
+    /// Recover from a stale topic id: discard the broker's incremental fetch
+    /// session (releasing it with a best-effort final-epoch close), force a
+    /// metadata refresh (not debounced) and leave the pipeline ready to send a
+    /// fresh full request that lists every desired partition again.
+    ///
+    /// The full request is what makes recovery work: the stale session only
+    /// remembered the old topic id, so an incremental request with zero changed
+    /// partitions would not send any topic id and the broker would keep failing
+    /// against the old id. Aborting the session makes the next request full, so
+    /// [`Self::build_request`] re-resolves every topic's current id from the
+    /// refreshed metadata and re-adds the partitions to a new session.
+    async fn recover_stale_topic_session(&mut self, broker: SocketAddr) {
+        let session_id = self.sessions.abort_and_take_session_id(broker);
+        if let Err(error) = self.refresh_metadata_forced().await {
+            warn!("Metadata refresh during stale-topic recovery on {broker} failed: {error}");
+        }
+        if let Some(session_id) = session_id {
+            self.close_session_by_id(broker, session_id).await;
         }
     }
 
@@ -810,6 +868,18 @@ impl Fetcher {
                 self.report_error(fetch_error(topic, partition, code));
                 PartitionErrorAction::Terminal
             }
+            _ if is_stale_topic_error(code) => {
+                // Stale topic id: the broker-side fetch session still remembers
+                // the old topic id. A debounced metadata refresh alone is not
+                // enough (an incremental request with zero changed partitions
+                // never sends the new id); the response handler discards the
+                // session and force-refreshes metadata before retrying with a
+                // full request.
+                warn!(
+                    "Stale-topic fetch error {code} for {topic}/{partition}; discarding the fetch session and forcing metadata refresh"
+                );
+                PartitionErrorAction::RetryAfterStaleTopic
+            }
             _ => {
                 // The code is retryable under the central policy. A metadata
                 // refresh is a context-specific supplement for stale-leader
@@ -855,6 +925,10 @@ impl Fetcher {
                 Some(name)
             }
             None => {
+                // Unresolvable even after a refresh: the caller treats a
+                // response entry with partitions as a stale-topic error (it
+                // resets the session and forces another refresh) instead of
+                // silently dropping the partitions/errors.
                 debug!("Fetch response referenced unknown topic id {topic_id}");
                 None
             }
@@ -869,6 +943,16 @@ impl Fetcher {
             return Ok(());
         }
         self.last_metadata_refresh = Some(now);
+        self.cluster.refresh_metadata().await
+    }
+
+    /// Force a metadata refresh, bypassing the fetch-error debounce interval.
+    ///
+    /// Stale-topic-id recovery uses this: a recent (now useless) refresh must
+    /// not suppress the refresh that makes the next full request resolve the
+    /// recreated topic's new id.
+    async fn refresh_metadata_forced(&mut self) -> Result<()> {
+        self.last_metadata_refresh = Some(Instant::now());
         self.cluster.refresh_metadata().await
     }
 
@@ -998,9 +1082,106 @@ fn fetch_partition(partition: i32, offset: i64, partition_max_bytes: i32) -> Fet
     }
 }
 
+/// Build a [`FetchRequest`] from a session decision and a `topic name → topic id`
+/// map.
+///
+/// Kept free of metadata/network access so request construction can be unit
+/// tested; [`Fetcher::build_request`] resolves the ids from the metadata cache
+/// and passes them in.
+fn build_fetch_request(
+    params: &FetchParams,
+    session: &SessionRequest,
+    topic_ids: &HashMap<String, uuid::Uuid>,
+) -> FetchRequest {
+    let mut topic_parts: HashMap<String, Vec<FetchPartition>> = HashMap::new();
+    for p in &session.partitions {
+        topic_parts
+            .entry(p.topic.clone())
+            .or_default()
+            .push(fetch_partition(
+                p.partition,
+                p.offset,
+                params.partition_max_bytes,
+            ));
+    }
+
+    let mut topics = Vec::with_capacity(topic_parts.len());
+    for (topic_name, partitions) in topic_parts {
+        let topic_id = topic_ids
+            .get(&topic_name)
+            .copied()
+            .unwrap_or_else(uuid::Uuid::nil);
+        topics.push(FetchTopic {
+            topic: topic_name,
+            topic_id,
+            partitions,
+        });
+    }
+
+    let mut forgotten_by_topic: HashMap<String, Vec<i32>> = HashMap::new();
+    for (topic, partition) in &session.forgotten {
+        forgotten_by_topic
+            .entry(topic.clone())
+            .or_default()
+            .push(*partition);
+    }
+    let mut forgotten_topics_data = Vec::with_capacity(forgotten_by_topic.len());
+    for (topic, mut partitions) in forgotten_by_topic {
+        partitions.sort_unstable();
+        let topic_id = topic_ids
+            .get(&topic)
+            .copied()
+            .unwrap_or_else(uuid::Uuid::nil);
+        forgotten_topics_data.push(ForgottenTopic {
+            topic,
+            topic_id,
+            partitions,
+        });
+    }
+
+    FetchRequest {
+        cluster_id: None,
+        replica_id: -1,
+        replica_state: consumer_replica_state(),
+        max_wait_ms: params.timeout_ms,
+        min_bytes: params.min_bytes,
+        max_bytes: params.max_bytes,
+        isolation_level: params.isolation_level,
+        session_id: session.session_id,
+        session_epoch: session.epoch,
+        topics,
+        forgotten_topics_data,
+        rack_id: String::new(),
+    }
+}
+
 // ===========================================================================
 // Fetch error classification
 // ===========================================================================
+
+/// Whether a fetch error code means the request or the broker-side fetch
+/// session carried a stale topic id (the topic was deleted and recreated under
+/// the same name, so its topic id changed).
+///
+/// Such errors invalidate the broker-side incremental fetch session: the
+/// session still remembers the old topic id, so an incremental retry (often
+/// with zero changed partitions) would keep failing with the same error even
+/// after the local metadata was refreshed. The caller discards the session and
+/// retries with a fresh full request that lists every desired partition again.
+///
+/// `UNKNOWN_TOPIC_OR_PARTITION` is included as well: a deleted/recreating topic
+/// can surface as this code (name-based fetches, or a partition whose topic
+/// metadata is temporarily missing), and starting a fresh full fetch after a
+/// metadata refresh is always safe — the full request re-lists the complete
+/// desired partition set.
+fn is_stale_topic_error(code: KafkaErrorCode) -> bool {
+    matches!(
+        code,
+        KafkaErrorCode::UNKNOWN_TOPIC_ID
+            | KafkaErrorCode::INCONSISTENT_TOPIC_ID
+            | KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
+    )
+}
 
 // Fetch error classification lives in the central policy
 // [`KafkaError::broker_code_is_retryable`]: a fetch error code is retryable iff
@@ -1101,7 +1282,163 @@ fn spawn_broker_fetch_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consumer::fetch_session::{INITIAL_EPOCH, NO_SESSION_ID, SessionKind};
     use bytes::Buf;
+
+    fn test_params() -> FetchParams {
+        FetchParams {
+            timeout_ms: 500,
+            min_bytes: 1,
+            max_bytes: 1024,
+            partition_max_bytes: 512,
+            isolation_level: 0,
+        }
+    }
+
+    fn part(topic: &str, partition: i32, offset: i64) -> PartitionFetch {
+        PartitionFetch {
+            topic: topic.to_string(),
+            partition,
+            offset,
+        }
+    }
+
+    #[test]
+    fn stale_topic_fetch_errors_trigger_session_reset_only_for_stale_topic_codes() {
+        for code in [
+            KafkaErrorCode::UNKNOWN_TOPIC_ID,
+            KafkaErrorCode::INCONSISTENT_TOPIC_ID,
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
+        ] {
+            assert!(
+                is_stale_topic_error(code),
+                "{code} must trigger stale-topic session recovery"
+            );
+            assert!(
+                KafkaError::broker_code_is_retryable(code),
+                "{code} stays retryable under the central policy"
+            );
+        }
+        for code in [
+            KafkaErrorCode::NONE,
+            KafkaErrorCode::NOT_LEADER_OR_FOLLOWER,
+            KafkaErrorCode::LEADER_NOT_AVAILABLE,
+            KafkaErrorCode::REQUEST_TIMED_OUT,
+            KafkaErrorCode::OFFSET_OUT_OF_RANGE,
+            KafkaErrorCode::REBALANCE_IN_PROGRESS,
+            KafkaErrorCode::TOPIC_AUTHORIZATION_FAILED,
+            KafkaErrorCode::INVALID_TOPIC_EXCEPTION,
+            KafkaErrorCode::FETCH_SESSION_ID_NOT_FOUND,
+            KafkaErrorCode::INVALID_FETCH_SESSION_EPOCH,
+        ] {
+            assert!(
+                !is_stale_topic_error(code),
+                "{code} must not discard a healthy fetch session"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_topic_recovery_rebuilds_a_full_request_with_the_new_topic_id() {
+        let broker: SocketAddr = "127.0.0.1:9092".parse().unwrap();
+        let old_id = uuid::Uuid::from_u128(0x01);
+        let new_id = uuid::Uuid::from_u128(0x02);
+        let mut tracker = FetchSessionTracker::new(true);
+        let desired = vec![part("orders", 0, 10), part("orders", 1, 4)];
+
+        // 1. The initial full request creates the broker session with the OLD
+        //    topic id (stale metadata).
+        let full = tracker.prepare(broker, &desired);
+        assert_eq!(full.kind, SessionKind::Full);
+        let old_ids = HashMap::from([("orders".to_string(), old_id)]);
+        let old_request = build_fetch_request(&test_params(), &full, &old_ids);
+        assert_eq!(old_request.topics.len(), 1);
+        assert_eq!(old_request.topics[0].topic_id, old_id);
+        assert_eq!(
+            tracker.complete(broker, &full, 77, KafkaErrorCode::NONE),
+            ResponseAction::Applied
+        );
+
+        // 2. With no offset change the next request is the normal KIP-227
+        //    incremental long poll (zero partitions) on session 77; the broker
+        //    answers it with a stale-topic error because the session remembers
+        //    the old topic id. Recovery discards the session and returns the
+        //    broker-side id to release.
+        let incremental = tracker.prepare(broker, &desired);
+        assert_eq!(incremental.kind, SessionKind::Incremental);
+        assert_eq!(incremental.session_id, 77);
+        assert!(incremental.partitions.is_empty());
+        assert_eq!(tracker.abort_and_take_session_id(broker), Some(77));
+        assert_eq!(tracker.active_session_id(broker), None);
+
+        // 3. After the forced metadata refresh the next prepare is a full
+        //    request that lists every desired partition again, so the request
+        //    built from the refreshed topic id carries the NEW id.
+        let retry = tracker.prepare(broker, &desired);
+        assert_eq!(retry.kind, SessionKind::Full);
+        assert_eq!(retry.session_id, NO_SESSION_ID);
+        assert_eq!(retry.epoch, INITIAL_EPOCH);
+        assert_eq!(retry.partitions, desired);
+        assert!(retry.forgotten.is_empty());
+        let new_ids = HashMap::from([("orders".to_string(), new_id)]);
+        let new_request = build_fetch_request(&test_params(), &retry, &new_ids);
+        assert_eq!(new_request.topics.len(), 1);
+        assert_eq!(new_request.topics[0].topic, "orders");
+        assert_eq!(
+            new_request.topics[0].topic_id, new_id,
+            "the full retry must carry the recreated topic's new id"
+        );
+        assert_ne!(new_request.topics[0].topic_id, old_id);
+        assert_eq!(new_request.topics[0].partitions.len(), 2);
+        assert_eq!(new_request.session_id, NO_SESSION_ID);
+        assert_eq!(new_request.session_epoch, INITIAL_EPOCH);
+    }
+
+    #[test]
+    fn normal_incremental_fetches_keep_the_session_and_only_send_changed_partitions() {
+        let broker: SocketAddr = "127.0.0.1:9093".parse().unwrap();
+        let topic_id = uuid::Uuid::from_u128(9);
+        let ids = HashMap::from([("orders".to_string(), topic_id)]);
+        let mut tracker = FetchSessionTracker::new(true);
+        let initial = vec![part("orders", 0, 0), part("orders", 1, 0)];
+        let full = tracker.prepare(broker, &initial);
+        assert_eq!(full.kind, SessionKind::Full);
+        assert_eq!(
+            tracker.complete(broker, &full, 11, KafkaErrorCode::NONE),
+            ResponseAction::Applied
+        );
+
+        // No offset changed: a zero-partition incremental long poll, session kept.
+        let idle = tracker.prepare(broker, &initial);
+        assert_eq!(idle.kind, SessionKind::Incremental);
+        assert_eq!(idle.session_id, 11);
+        assert!(idle.partitions.is_empty());
+        assert!(idle.forgotten.is_empty());
+        assert_eq!(
+            tracker.complete(broker, &idle, 11, KafkaErrorCode::NONE),
+            ResponseAction::Applied
+        );
+        assert_eq!(tracker.active_session_id(broker), Some(11));
+
+        // One partition advanced: the incremental request carries only that
+        // partition and the current topic id; the session is not reset.
+        let advanced = vec![part("orders", 0, 5), part("orders", 1, 0)];
+        let incremental = tracker.prepare(broker, &advanced);
+        assert_eq!(incremental.kind, SessionKind::Incremental);
+        assert_eq!(incremental.session_id, 11);
+        assert_eq!(incremental.epoch, 2);
+        assert_eq!(incremental.partitions, vec![part("orders", 0, 5)]);
+        assert!(incremental.forgotten.is_empty());
+        let request = build_fetch_request(&test_params(), &incremental, &ids);
+        assert_eq!(request.session_id, 11, "session must be reused");
+        assert_eq!(request.session_epoch, 2);
+        assert_eq!(request.topics.len(), 1);
+        assert_eq!(request.topics[0].topic_id, topic_id);
+        assert_eq!(request.topics[0].partitions.len(), 1);
+        assert_eq!(request.topics[0].partitions[0].partition, 0);
+        assert_eq!(request.topics[0].partitions[0].fetch_offset, 5);
+        assert_eq!(tracker.active_session_id(broker), Some(11));
+    }
 
     #[test]
     fn fetch_request_uses_kafka_consumer_defaults_for_tagged_fields() {

@@ -21,31 +21,25 @@
 //! * `producer_recovers_after_topic_delete_and_recreate` — a producer created
 //!   before the delete (client metadata TTL pinned for 5 minutes, so the cached
 //!   topic id is stale) is reused after the same-named topic is recreated. Its
-//!   first `send()` fails with a retryable `UNKNOWN_TOPIC_ID` after the
-//!   in-send retry loop, but that retry loop refreshes the client metadata; the
-//!   next `send()` on the same producer succeeds, and a group consumer on the
-//!   same client then reads exactly the two new records.
+//!   first `send()` must self-heal inside the in-send retry loop (it refreshes
+//!   metadata and re-resolves the recreated topic's new id), and a group
+//!   consumer on the same client then reads exactly the two new records.
+//! * `l1_group_subscribe_recovers_from_stale_topic_id_after_recreate` (F-1) —
+//!   a group consumer's `subscribe()` on a client pinned to the OLD topic id
+//!   must refresh metadata on the `OffsetFetch` stale-topic error, rebuild the
+//!   request with the new topic id and succeed (no `GroupError(UNKNOWN_TOPIC_ID)`).
+//! * `l2_direct_consumer_recovers_from_stale_fetch_session_after_recreate`
+//!   (F-2) — a direct consumer that already holds an incremental fetch session
+//!   keyed by the old topic id must discard that session on the stale-topic
+//!   fetch error, force a metadata refresh, send a full request with the new
+//!   topic id and deliver the recreated log's records within a bounded time.
+//! * `l3_producer_single_send_self_heals_after_topic_recreate` (F-3) — with
+//!   only one retry budget (`retries = 1`), a single `send()` on a producer
+//!   whose client is pinned to the old topic id must succeed after the in-send
+//!   metadata refresh and topic-id re-resolution, and the record must be
+//!   readable from the recreated topic.
 //!
-//! Findings recorded by these tests (Q-07 report):
-//!
-//! * **F-1** — a *group* consumer's `subscribe()` on a client with a stale
-//!   topic id does not refresh metadata on `UNKNOWN_TOPIC_ID`: its `OffsetFetch`
-//!   carries the stale topic id and `subscribe()` returns
-//!   `GroupError(UNKNOWN_TOPIC_ID)` (only `UNSTABLE_OFFSET_COMMIT` is retried
-//!   there).
-//! * **F-2** — a direct-assignment consumer that *does* reach the fetch stage
-//!   with a stale topic id refreshes metadata on the first `UNKNOWN_TOPIC_ID`
-//!   fetch error, but the incremental fetch session is not reset: every
-//!   following incremental request keeps the stale session and repeats
-//!   `UNKNOWN_TOPIC_ID` with growing backoff instead of recovering. (The
-//!   consumer test below therefore pins the metadata by TTL expiry rather than
-//!   by a fetch error; see the report for the log excerpt.)
-//! * **F-3** — the buffered producer's in-send retry loop refreshes metadata on
-//!   a retryable `UNKNOWN_TOPIC_ID`, but the retried `ProduceRequest` still
-//!   carries the dispatch-time (stale) topic id, so `send()` exhausts its
-//!   retries; only the *next* `send()` picks up the refreshed topic id.
-//!
-//! Both tests use unique topic/group names, delete the topic and groups at the
+//! All tests use unique topic/group names, delete the topic and groups at the
 //! end, and poll for metadata propagation instead of assuming fixed sleeps. The
 //! delete/re-create is driven through a *separate* admin client so the
 //! "stale" client's metadata cache is not refreshed by the admin calls.
@@ -69,8 +63,8 @@ use kafka_client::{
 };
 use tokio::time::sleep;
 
-/// Metadata TTL for the "pinned/stale" producer client: long enough that TTL
-/// expiry cannot explain any recovery.
+/// Metadata TTL for the "pinned/stale" clients: long enough that TTL expiry
+/// cannot explain any recovery (only an error-driven refresh can).
 const PINNED_METADATA_TTL: Duration = Duration::from_secs(300);
 /// Metadata TTL for the consumer client: short enough that the metadata is
 /// expired by the time the recreated topic is consumed, so the fetch schedule
@@ -624,52 +618,19 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
         println!("  recreated topic id {new_topic_id} (producer still has {old_topic_id})");
 
         // Reuse the SAME producer. The stale topic id makes the first attempt
-        // fail with a retryable metadata error; the in-send retry loop refreshes
-        // metadata, but the retried request still carries the dispatch-time
-        // topic id (finding F-3), so the first send() fails. The next send() on
-        // the same producer dispatches with the refreshed topic id and succeeds.
-        // If the producer ever self-heals inside the first send(), the Ok branch
-        // handles that too.
-        let mut first_send_failed = false;
+        // fail with a retryable metadata error; the in-send retry refreshes
+        // metadata and re-resolves the topic id, so the *first* `send()` must
+        // self-heal instead of exhausting its retries.
         let mut new_expected = BTreeSet::new();
         for i in 0..2 {
             let record = ProducerRecord::new(topic.clone(), bytes::Bytes::from(format!("new-{i}")));
-            let meta = match producer.send(record).await {
-                Ok(meta) => meta,
-                Err(error) => {
-                    first_send_failed = true;
-                    println!(
-                        "  producer.send(new-{i}) with stale metadata failed after {PRODUCER_RETRIES} in-send attempt(s): \
-                         {error:?}; retrying on the same producer"
-                    );
-                    assert!(
-                        error.is_retryable(),
-                        "stale-metadata produce failure must be retryable, got {error:?}"
-                    );
-                    let cached_after_failure = stale_client
-                        .metadata()
-                        .get_topic(&topic)
-                        .await
-                        .map(|t| t.topic_id);
-                    println!(
-                        "  topic id cached by the producer's client after the failed send: {cached_after_failure:?}"
-                    );
-                    assert_eq!(
-                        cached_after_failure,
-                        Some(new_topic_id),
-                        "the failed send's retry loop must have refreshed metadata to the new topic id"
-                    );
-                    producer
-                        .send(ProducerRecord::new(
-                            topic.clone(),
-                            bytes::Bytes::from(format!("new-{i}")),
-                        ))
-                        .await
-                        .unwrap_or_else(|e| {
-                            panic!("send after the metadata-refreshing failure still failed: {e}")
-                        })
-                }
-            };
+            let meta = producer.send(record).await.unwrap_or_else(|error| {
+                panic!(
+                    "producer.send(new-{i}) with stale topic id {old_topic_id} failed; \
+                     a single send must self-heal by refreshing metadata and re-resolving \
+                     the topic id (new id {new_topic_id}): {error:?}"
+                )
+            });
             assert_eq!(meta.topic, topic);
             assert!(
                 meta.offset >= 0,
@@ -679,9 +640,6 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
             new_expected.insert((meta.partition, meta.offset));
         }
         // NOTE: no `flush()` here — each `send()` already awaited its delivery.
-        // A failed `send` stays in the producer's failure memory, so the next
-        // `flush()` barrier would (by design) report the already-handled error
-        // again.
         assert_eq!(
             new_expected,
             BTreeSet::from([(0, 0), (0, 1)]),
@@ -696,9 +654,7 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
             Some(new_topic_id),
             "the producer's client must hold the new topic id after recovery"
         );
-        println!(
-            "  producer recovered (first_send_failed_with_stale_metadata={first_send_failed}); new records at {new_expected:?}"
-        );
+        println!("  producer self-healed inside the first send; new records at {new_expected:?}");
 
         // A fresh group consumer on the SAME client (its metadata is now fresh
         // after the producer's refresh) must read exactly the two new records
@@ -716,9 +672,495 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
         drop(producer);
         cleanup_topic_and_groups(&admin_client, &topic, &[&group_new]).await;
 
-        println!(
-            "  PASS producer delete/recreate recovery (first_send_failed_with_stale_metadata={first_send_failed})"
+        println!("  PASS producer delete/recreate recovery (single-send self-heal)");
+    })
+    .await;
+}
+
+// ============================================================================
+// L1: group consumer subscribe() with a stale cached topic id
+// ============================================================================
+
+#[tokio::test]
+async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::SINGLE_NODE).await;
+        let admin_client = build_test_client().await;
+
+        let topic = unique("tc-fi-l1-group");
+        let group_old = unique("cg-fi-l1-old");
+        let group_new = unique("cg-fi-l1-new");
+        common::create_topic(&admin_client, &topic, 1).await;
+
+        // Pinned metadata TTL (5 minutes): the stale client's cache can only be
+        // refreshed by an error-driven refresh, never by TTL expiry.
+        let stale_client =
+            build_client_with_metadata_ttl("fi-l1-stale-consumer", PINNED_METADATA_TTL).await;
+
+        // 1. Consume the old records with a group consumer on the pinned client,
+        //    which caches the OLD topic id in that client's metadata.
+        let old_expected = produce_records(&admin_client, &topic, "old", 2).await;
+        let old_records = consume_exactly(
+            &stale_client,
+            &group_old,
+            &topic,
+            &old_expected,
+            "L1 old-topic group consumption",
+        )
+        .await;
+        println!("  L1: old group consumer read {old_records:?}");
+        let old_topic_id = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("stale client must have cached the old topic metadata");
+        println!("  L1: old topic id cached by stale client: {old_topic_id}");
+
+        // 2. Delete + same-name recreate through the separate admin client.
+        delete_topic_and_wait(&admin_client, &topic).await;
+        create_topic_retry(&admin_client, &topic, 1).await;
+        let new_topic_id = admin_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("admin client must see the recreated topic");
+        assert_ne!(new_topic_id, old_topic_id);
+        assert_eq!(
+            stale_client
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id),
+            Some(old_topic_id),
+            "pinned TTL must keep the stale client on the old topic id before subscribe()"
         );
+        let new_expected = produce_records(&admin_client, &topic, "new", 2).await;
+        assert_eq!(new_expected, BTreeSet::from([(0, 0), (0, 1)]));
+        println!("  L1: recreated topic id {new_topic_id}; produced {new_expected:?}");
+
+        // 3. A brand-new group consumer on the SAME client: `subscribe()` hits
+        //    OffsetFetch with the stale topic id, receives UNKNOWN_TOPIC_ID,
+        //    must refresh metadata + retry with the new topic id and succeed.
+        let mut consumer = stale_client
+            .consumer(common::consumer_config(&group_new, AutoOffsetReset::Earliest))
+            .expect("failed to create L1 group consumer");
+        let subscribe_result = tokio::time::timeout(
+            Duration::from_secs(20),
+            consumer.subscribe(vec![topic.clone()]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("L1: subscribe() did not return within 20s"));
+        if let Err(error) = &subscribe_result {
+            panic!(
+                "L1: subscribe() failed on a stale cached topic id {old_topic_id} \
+                 (recreated id is {new_topic_id}): {error}"
+            );
+        }
+        let cached_after_subscribe = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id);
+        println!(
+            "  L1: subscribe() succeeded; stale client topic id after subscribe: {cached_after_subscribe:?}"
+        );
+        assert_eq!(
+            cached_after_subscribe,
+            Some(new_topic_id),
+            "F-1 fix must refresh metadata to the new topic id during subscribe()"
+        );
+
+        // 4. The new group consumer must read exactly the new records.
+        let mut records: Vec<(i32, i64)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match consumer.poll_timeout(Duration::from_millis(500)).await {
+                Ok(batch) => {
+                    for record in batch {
+                        records.push((record.partition, record.offset));
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+            let set: BTreeSet<(i32, i64)> = records.iter().copied().collect();
+            if set == new_expected && set.len() == records.len() && errors.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "L1: consumer did not deliver the new records within 20s\n  \
+                     expected={new_expected:?}\n  records={records:?}\n  errors={errors:?}"
+                );
+            }
+        }
+        let grace_end = Instant::now() + Duration::from_millis(1000);
+        while Instant::now() < grace_end {
+            match consumer.poll_timeout(Duration::from_millis(200)).await {
+                Ok(batch) => {
+                    for record in batch {
+                        records.push((record.partition, record.offset));
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        if let Err(error) = consumer.close().await {
+            eprintln!("  cleanup: L1 consumer.close() failed: {error}");
+        }
+        cleanup_topic_and_groups(&admin_client, &topic, &[&group_old, &group_new]).await;
+
+        assert!(
+            errors.is_empty(),
+            "L1: poll reported errors: {errors:?} (records={records:?})"
+        );
+        let set: BTreeSet<(i32, i64)> = records.iter().copied().collect();
+        assert_eq!(set.len(), records.len(), "L1: duplicate delivery: {records:?}");
+        assert_eq!(set, new_expected, "L1: unexpected records: {records:?}");
+        println!("  PASS L1 group subscribe stale-topic-id recovery: {records:?}");
+    })
+    .await;
+}
+
+// ============================================================================
+// L2: direct consumer with an established fetch session across a recreate
+// ============================================================================
+
+#[tokio::test]
+async fn l2_direct_consumer_recovers_from_stale_fetch_session_after_recreate() {
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::SINGLE_NODE).await;
+        let admin_client = build_test_client().await;
+
+        let topic = unique("tc-fi-l2-direct");
+        common::create_topic(&admin_client, &topic, 1).await;
+        let stale_client =
+            build_client_with_metadata_ttl("fi-l2-stale-consumer", PINNED_METADATA_TTL).await;
+
+        let old_expected_offsets = produce_records(&admin_client, &topic, "old", 3).await;
+        assert_eq!(
+            old_expected_offsets,
+            BTreeSet::from([(0, 0), (0, 1), (0, 2)])
+        );
+        let old_topic_id = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("stale client must have cached the old topic metadata");
+
+        // Direct-assign consumer on the pinned-metadata client. Consuming the old
+        // records establishes a broker fetch session keyed by the OLD topic id
+        // (and leaves the fetch position at offset 3).
+        let mut consumer = stale_client
+            .consumer(
+                ConsumerConfig::new()
+                    .with_earliest()
+                    .with_min_bytes(0)
+                    .with_max_wait(Duration::from_millis(500)),
+            )
+            .expect("failed to create L2 direct consumer");
+        consumer
+            .assign(topic.clone(), vec![0])
+            .await
+            .expect("L2 direct assign failed");
+
+        let mut old_values: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let old_expected_values: BTreeSet<String> = (0..3).map(|i| format!("old-{i}")).collect();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match consumer.poll_timeout(Duration::from_millis(400)).await {
+                Ok(batch) => {
+                    for record in batch {
+                        old_values.push(value_of(&record));
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+            let set: BTreeSet<String> = old_values.iter().cloned().collect();
+            if set == old_expected_values
+                && old_values.len() == old_expected_values.len()
+                && errors.is_empty()
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "L2: did not consume the old records within 20s\n  \
+                     expected={old_expected_values:?}\n  values={old_values:?}\n  errors={errors:?}"
+                );
+            }
+        }
+        println!(
+            "  L2: old direct consumer read {old_values:?}; fetch session is keyed by old topic id {old_topic_id}"
+        );
+
+        // Delete + same-name recreate; produce 2 new records at offsets 0..1
+        // (the consumer position is 3, so the first fetch of the recreated log
+        // hits OFFSET_OUT_OF_RANGE and auto.offset.reset=earliest rewinds to 0).
+        delete_topic_and_wait(&admin_client, &topic).await;
+        create_topic_retry(&admin_client, &topic, 1).await;
+        let new_topic_id = admin_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("admin client must see the recreated topic");
+        assert_ne!(new_topic_id, old_topic_id);
+        let new_expected_offsets = produce_records(&admin_client, &topic, "new", 2).await;
+        assert_eq!(
+            new_expected_offsets,
+            BTreeSet::from([(0, 0), (0, 1)])
+        );
+        // The pinned TTL (five minutes) means the metadata cache can only change
+        // through the consumer's own error-driven refresh path. While the old
+        // fetch session is keyed by `old_topic_id`, the error path may already
+        // have refreshed the client cache (to `None` while the topic was deleted,
+        // or to the new id after recreation); record what it is for diagnostics.
+        let cached_before_recovery = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id);
+        println!(
+            "  L2: stale client topic id before recovery: {cached_before_recovery:?} \
+             (old={old_topic_id}, new={new_topic_id})"
+        );
+        println!(
+            "  L2: recreated topic id {new_topic_id}; produced new records at {new_expected_offsets:?}"
+        );
+
+        // Continue polling the SAME consumer: the stale fetch session must be
+        // discarded, metadata forced fresh, and the next (full) fetch must carry
+        // the new topic id and deliver the new records.
+        let mut new_records: Vec<(i64, String)> = Vec::new();
+        let mut recovery_errors: Vec<String> = Vec::new();
+        let new_expected_values: BTreeSet<String> = (0..2).map(|i| format!("new-{i}")).collect();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            match consumer.poll_timeout(Duration::from_millis(500)).await {
+                Ok(batch) => {
+                    for record in batch {
+                        new_records.push((record.offset, value_of(&record)));
+                    }
+                }
+                Err(error) => recovery_errors.push(error.to_string()),
+            }
+            let values: BTreeSet<String> = new_records.iter().map(|(_, v)| v.clone()).collect();
+            if values == new_expected_values
+                && new_records.len() == new_expected_values.len()
+                && recovery_errors.is_empty()
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let cached = stale_client
+                    .metadata()
+                    .get_topic(&topic)
+                    .await
+                    .map(|t| t.topic_id);
+                panic!(
+                    "L2: consumer did not recover to the new records within 25s\n  \
+                     expected={new_expected_values:?}\n  new_records={new_records:?}\n  \
+                     errors={recovery_errors:?}\n  cached topic id={cached:?} \
+                     (old={old_topic_id}, new={new_topic_id})"
+                );
+            }
+        }
+        let grace_end = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < grace_end {
+            match consumer.poll_timeout(Duration::from_millis(200)).await {
+                Ok(batch) => {
+                    for record in batch {
+                        new_records.push((record.offset, value_of(&record)));
+                    }
+                }
+                Err(error) => recovery_errors.push(error.to_string()),
+            }
+        }
+        let cached_after_recovery = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id);
+        if let Err(error) = consumer.close().await {
+            eprintln!("  cleanup: L2 consumer.close() failed: {error}");
+        }
+        cleanup_topic_and_groups(&admin_client, &topic, &[]).await;
+
+        assert!(
+            recovery_errors.is_empty(),
+            "L2: poll reported errors while recovering: {recovery_errors:?}"
+        );
+        assert_eq!(
+            cached_after_recovery,
+            Some(new_topic_id),
+            "L2: error-driven refresh must update the pinned metadata to the new topic id"
+        );
+        let values: BTreeSet<String> = new_records.iter().map(|(_, v)| v.clone()).collect();
+        assert_eq!(
+            values, new_expected_values,
+            "L2: unexpected recovery records: {new_records:?}"
+        );
+        assert_eq!(
+            new_records.len(),
+            new_expected_values.len(),
+            "L2: duplicate delivery during recovery: {new_records:?}"
+        );
+        assert_eq!(
+            new_records,
+            vec![(0, "new-0".to_string()), (1, "new-1".to_string())],
+            "L2: new records must be delivered at the recreated log's offsets 0 and 1"
+        );
+        println!(
+            "  PASS L2 direct consumer stale-fetch-session recovery: {new_records:?}"
+        );
+    })
+    .await;
+}
+
+fn value_of(record: &kafka_client::ConsumerRecord) -> String {
+    record
+        .value
+        .as_ref()
+        .map(|value| String::from_utf8_lossy(value).into_owned())
+        .unwrap_or_default()
+}
+
+// ============================================================================
+// L3: producer single send self-heals on stale cached topic id
+// ============================================================================
+
+#[tokio::test]
+async fn l3_producer_single_send_self_heals_after_topic_recreate() {
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::SINGLE_NODE).await;
+        let admin_client = build_test_client().await;
+
+        let topic = unique("tc-fi-l3-producer");
+        let group_read = unique("cg-fi-l3-reader");
+        common::create_topic(&admin_client, &topic, 1).await;
+
+        // Pinned metadata TTL (5 minutes): only an error-driven refresh can
+        // update the stale client's cached topic id.
+        let stale_client =
+            build_client_with_metadata_ttl("fi-l3-stale-producer", PINNED_METADATA_TTL).await;
+        // `retries = 1`: the per-partition retry tree gets a single attempt, so
+        // the aggregate first attempt plus one metadata-refreshing retry must
+        // already be enough for one `send()` to self-heal.
+        let producer = stale_client
+            .producer(
+                ProducerConfig::new()
+                    .with_timeout(15_000)
+                    .with_retries(1)
+                    .with_linger(1),
+            )
+            .await
+            .expect("failed to create L3 producer");
+
+        // 1. Produce the old record through the pinned client: its metadata now
+        //    holds the OLD topic id.
+        let old_meta = producer
+            .send(ProducerRecord::new(
+                topic.clone(),
+                bytes::Bytes::from("old-0"),
+            ))
+            .await
+            .expect("failed to produce the old record");
+        assert_eq!(old_meta.partition, 0);
+        assert_eq!(old_meta.offset, 0);
+        let old_topic_id = stale_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("stale client must have cached the old topic metadata");
+        println!(
+            "  L3: old record at (0, {}); cached old topic id {old_topic_id}",
+            old_meta.offset
+        );
+
+        // 2. Delete + same-name recreate through the separate admin client, then
+        //    produce one new record (offset 0 of the new log) through that client
+        //    so the stale producer's cache stays stale until its own send.
+        delete_topic_and_wait(&admin_client, &topic).await;
+        create_topic_retry(&admin_client, &topic, 1).await;
+        let new_topic_id = admin_client
+            .metadata()
+            .get_topic(&topic)
+            .await
+            .map(|t| t.topic_id)
+            .expect("admin client must see the recreated topic");
+        assert_ne!(new_topic_id, old_topic_id);
+        assert_eq!(
+            stale_client
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id),
+            Some(old_topic_id),
+            "pinned TTL must keep the producer client on the old topic id before its send"
+        );
+        let admin_expected = produce_records(&admin_client, &topic, "new", 1).await;
+        assert_eq!(admin_expected, BTreeSet::from([(0, 0)]));
+        println!(
+            "  L3: recreated topic id {new_topic_id}; admin-produced record at {admin_expected:?}"
+        );
+
+        // 3. Exactly ONE `send()` on the stale producer: no caller retry and no
+        //    second send. The first attempt fails with the stale topic id; the
+        //    in-send retry refreshes metadata and re-resolves the topic id.
+        let meta = producer
+            .send(ProducerRecord::new(
+                topic.clone(),
+                bytes::Bytes::from("new-by-stale-producer"),
+            ))
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "L3: a single send() with stale topic id {old_topic_id} failed \
+                     (new id {new_topic_id}): {error:?}"
+                )
+            });
+        assert_eq!(meta.topic, topic);
+        assert_eq!(meta.partition, 0);
+        assert_eq!(
+            meta.offset, 1,
+            "the self-healed send must append after the admin-produced record"
+        );
+        assert_eq!(
+            stale_client
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id),
+            Some(new_topic_id),
+            "the in-send retry must have refreshed metadata to the new topic id"
+        );
+        println!(
+            "  L3: single send self-healed; record acknowledged at (0, {})",
+            meta.offset
+        );
+
+        // 4. A fresh consumer must read both records of the recreated log.
+        let expected_all = BTreeSet::from([(0, 0), (0, 1)]);
+        let consumed = consume_exactly(
+            &admin_client,
+            &group_read,
+            &topic,
+            &expected_all,
+            "L3 recreated-topic consumption",
+        )
+        .await;
+        println!("  L3: consumer read the recreated log offsets {consumed:?}");
+
+        drop(producer);
+        cleanup_topic_and_groups(&admin_client, &topic, &[&group_read]).await;
+
+        println!("  PASS L3 producer single-send stale-topic-id self-heal");
     })
     .await;
 }
