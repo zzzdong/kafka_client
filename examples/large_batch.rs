@@ -96,18 +96,38 @@ async fn main() {
     let records: Vec<ProducerRecord> = (0..msg_count)
         .map(|i| ProducerRecord::new(&topic, Bytes::from(format!("msg-{}", i))))
         .collect();
-    let sent = producer
+    let expected = records.len();
+    // send_batch now returns one delivery handle per record (input order), so
+    // per-record failures are observable instead of only being logged.
+    let deliveries = producer
         .send_batch(records)
         .await
         .expect("Failed to buffer batch");
-    if sent as i32 != msg_count {
+    if deliveries.len() != expected {
         eprintln!(
-            "ERROR: send_batch returned {}, expected {}",
-            sent, msg_count
+            "ERROR: send_batch returned {} delivery handles, expected {}",
+            deliveries.len(),
+            expected
         );
         std::process::exit(1);
     }
     producer.flush().await.expect("Failed to flush producer");
+    for (i, delivery) in deliveries.into_iter().enumerate() {
+        match delivery.await {
+            Ok(meta) => {
+                if i < 3 {
+                    println!(
+                        "  Delivery msg-{}: partition={}, offset={}",
+                        i, meta.partition, meta.offset
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("ERROR: msg-{} was not delivered: {}", i, e);
+                std::process::exit(1);
+            }
+        }
+    }
     println!("  Produced {} messages", msg_count);
 
     // 4. Consume messages

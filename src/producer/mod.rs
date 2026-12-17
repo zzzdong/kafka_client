@@ -9,11 +9,20 @@
 //!     → Linger tick or batch_size threshold → flush_buffer()
 //!       → Group by leader broker → send to each broker in parallel
 //!       → Resolve per-record oneshots with metadata
+//!
+//! Producer::send_batch(records)
+//!   → ProducerCommand::SendBatch { records, reply }
+//!     → buffer_records() — resolves all partitions, then buffers each record
+//!       together with its own delivery sender and returns Vec<RecordDelivery>
+//!     → Same flush path as above; every record's handle resolves with its
+//!       metadata on success, or with the error on any failure/discard path
 //! ```
 //!
 //! All sends go through the buffer. `send()` returns a `Future` that resolves
 //! when the batch is actually flushed, not when the record is enqueued.
-//! This is the same batching model as Java's KafkaProducer.
+//! `send_batch()` returns one [`RecordDelivery`] per record, which resolves
+//! with that record's metadata or the error that prevented delivery. This is
+//! the same batching model as Java's KafkaProducer.
 
 mod router;
 
@@ -21,9 +30,12 @@ pub use router::{PartitionRouter, PartitionRouting};
 
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -53,22 +65,51 @@ use kafka_client_protocol::txn_offset_commit_request::{
 use kafka_client_protocol::txn_offset_commit_response::TxnOffsetCommitResponse;
 
 // ---------------------------------------------------------------------------
-// Buffered entry — a group of records for the same (topic, partition)
+// Per-record delivery plumbing
 // ---------------------------------------------------------------------------
-struct BufferedEntry {
-    records: Vec<ProducerRecord>,
-    /// Per-record oneshots, aligned 1:1 with `records`. `send()` stores
-    /// `Some(tx)`; `SendBatch` stores `None`.
-    pending: Vec<Option<oneshot::Sender<Result<RecordMetadata>>>>,
+
+/// Final delivery outcome of one record.
+type DeliveryResult = Result<RecordMetadata>;
+
+/// The sending half of a per-record delivery channel.
+type DeliverySender = oneshot::Sender<DeliveryResult>;
+
+/// A buffered record together with the channel that reports its delivery.
+///
+/// Record and sender are paired in one struct on purpose: the producer's core
+/// invariant is that **every buffered record has exactly one delivery
+/// sender**. The previous design stored two parallel vectors
+/// (`records` + `pending: Vec<Option<Sender>>`) and used `None` as a
+/// placeholder for `send_batch()` records, so any path that dropped, cloned or
+/// reordered only one of the vectors could silently lose or misattribute a
+/// delivery result. Structural pairing makes that bug class unrepresentable:
+/// every path that takes ownership of a record also owns its sender, and must
+/// either [`succeed`](Self::succeed) or [`fail`](Self::fail) it.
+struct PendingRecord {
+    record: ProducerRecord,
+    delivery: DeliverySender,
 }
 
-impl BufferedEntry {
-    fn new() -> Self {
-        Self {
-            records: Vec::new(),
-            pending: Vec::new(),
-        }
+impl PendingRecord {
+    /// Resolve this record as delivered.
+    fn succeed(self, metadata: RecordMetadata) {
+        // The handle may have been dropped: delivery is still attempted, the
+        // outcome is just unobserved. Dropping the sender is then correct.
+        let _ = self.delivery.send(Ok(metadata));
     }
+
+    /// Resolve this record as failed.
+    fn fail(self, error: &KafkaError) {
+        let _ = self.delivery.send(Err(error.clone()));
+    }
+}
+
+/// All records currently buffered for one `(topic, partition)`.
+type PartitionBuffer = Vec<PendingRecord>;
+
+/// Bytes accounted for a record in the buffer / batch-size heuristic.
+fn record_wire_size(record: &ProducerRecord) -> usize {
+    record.value.len() + record.key.as_ref().map(|k| k.len()).unwrap_or(0) + 64
 }
 
 // ---------------------------------------------------------------------------
@@ -80,10 +121,10 @@ enum ProducerCommand {
         record: ProducerRecord,
         result_tx: oneshot::Sender<Result<RecordMetadata>>,
     },
-    /// Buffer records for batched sending (no per-record tracking)
+    /// Buffer records for batched sending, one delivery handle per record.
     SendBatch {
         records: Vec<ProducerRecord>,
-        result_tx: oneshot::Sender<Result<usize>>,
+        reply: oneshot::Sender<Result<Vec<RecordDelivery>>>,
     },
     /// Send a record directly, bypassing the buffer
     SendDirect {
@@ -353,14 +394,71 @@ impl Default for ProducerConfig {
 // Internal types
 // ===========================================================================
 
-/// A chunk of records for a single partition, ready to send in one
-/// ProduceRequest. `pending` is aligned 1:1 with `records`: `Some(tx)` for
-/// records from `send()`, `None` for records from `send_batch()`.
+/// A group of records for a single partition, ready to send in one
+/// ProduceRequest.
+///
+/// Keeping [`PendingRecord`]s (rather than separate record/sender vectors)
+/// means splitting a chunk after `MESSAGE_TOO_LARGE` cannot misalign a record
+/// with another record's delivery sender.
 struct PartitionChunk {
     topic: String,
     partition: i32,
-    records: Vec<ProducerRecord>,
-    pending: Vec<Option<oneshot::Sender<Result<RecordMetadata>>>>,
+    entries: Vec<PendingRecord>,
+}
+
+impl PartitionChunk {
+    /// Clone just the records for a ProduceRequest.
+    ///
+    /// The chunk keeps ownership of the [`PendingRecord`]s so it can retry
+    /// (split) or fail them once the request completes.
+    fn wire_records(&self) -> Vec<ProducerRecord> {
+        self.entries
+            .iter()
+            .map(|pending| pending.record.clone())
+            .collect()
+    }
+
+    /// Resolve every record in the chunk as delivered, deriving each record's
+    /// offset from the batch's base offset.
+    fn resolve(self, base: &RecordMetadata) {
+        for (index, pending) in self.entries.into_iter().enumerate() {
+            let metadata = RecordMetadata {
+                // acks=0 has no broker-assigned offset; keep the sentinel.
+                offset: if base.offset < 0 {
+                    base.offset
+                } else {
+                    base.offset + index as i64
+                },
+                ..base.clone()
+            };
+            pending.succeed(metadata);
+        }
+    }
+
+    /// Resolve every record in the chunk as failed.
+    fn fail(self, error: &KafkaError) {
+        for pending in self.entries {
+            pending.fail(error);
+        }
+    }
+}
+
+/// Split a failed chunk in half, preserving record ↔ delivery-sender pairing.
+fn split_chunk(mut chunk: PartitionChunk) -> (PartitionChunk, PartitionChunk) {
+    let mid = chunk.entries.len() / 2;
+    let right = chunk.entries.split_off(mid);
+    (
+        PartitionChunk {
+            topic: chunk.topic.clone(),
+            partition: chunk.partition,
+            entries: chunk.entries,
+        },
+        PartitionChunk {
+            topic: chunk.topic,
+            partition: chunk.partition,
+            entries: right,
+        },
+    )
 }
 
 // ===========================================================================
@@ -381,7 +479,7 @@ struct ProducerState {
     router: PartitionRouter,
     config: ProducerConfig,
     /// Buffered records by (topic, partition)
-    buffer: HashMap<(String, i32), BufferedEntry>,
+    buffer: HashMap<(String, i32), PartitionBuffer>,
     /// Total buffered bytes (for batch_size check)
     total_buffered_bytes: usize,
     // Idempotent producer state
@@ -406,56 +504,66 @@ struct ProducerState {
 }
 
 impl ProducerState {
-    async fn buffer_single(
-        &mut self,
-        record: ProducerRecord,
-        result_tx: oneshot::Sender<Result<RecordMetadata>>,
-    ) {
+    async fn buffer_single(&mut self, record: ProducerRecord, delivery: DeliverySender) {
         if self.is_transactional() && self.txn_state != TxnState::InTransaction {
-            let _ = result_tx.send(Err(KafkaError::InvalidTransactionState(
+            let _ = delivery.send(Err(KafkaError::InvalidTransactionState(
                 "transactional producer can only send inside begin_transaction()/commit_transaction()"
                     .into(),
             )));
             return;
         }
-        let partition = self.select_partition(&record).await;
-        match partition {
-            Ok(partition) => {
-                let entry = self
-                    .buffer
-                    .entry((record.topic.clone(), partition))
-                    .or_insert_with(BufferedEntry::new);
-                self.total_buffered_bytes +=
-                    record.value.len() + record.key.as_ref().map(|k| k.len()).unwrap_or(0) + 64;
-                entry.pending.push(Some(result_tx));
-                entry.records.push(record);
-            }
+        match self.select_partition(&record).await {
+            Ok(partition) => self.push_pending(partition, record, delivery),
             Err(e) => {
-                let _ = result_tx.send(Err(e));
+                let _ = delivery.send(Err(e));
             }
         }
     }
 
-    async fn buffer_records(&mut self, records: Vec<ProducerRecord>) -> Result<usize> {
+    /// Buffer a batch of records and return one [`RecordDelivery`] per record.
+    ///
+    /// # Atomicity
+    ///
+    /// Every partition is resolved *before* the buffer is mutated, so an
+    /// `Err` return means nothing was buffered and no handle was issued.
+    /// (Previously a mid-batch partition error left the already-buffered
+    /// records in the buffer while the caller got an error and no way to
+    /// observe their fate.)
+    async fn buffer_records(
+        &mut self,
+        records: Vec<ProducerRecord>,
+    ) -> Result<Vec<RecordDelivery>> {
         if self.is_transactional() && self.txn_state != TxnState::InTransaction {
             return Err(KafkaError::InvalidTransactionState(
                 "transactional producer can only send inside begin_transaction()/commit_transaction()"
                     .into(),
             ));
         }
-        let count = records.len();
+
+        // Phase 1: resolve partitions without mutating any state.
+        let mut resolved = Vec::with_capacity(records.len());
         for record in records {
             let partition = self.select_partition(&record).await?;
-            let entry = self
-                .buffer
-                .entry((record.topic.clone(), partition))
-                .or_insert_with(BufferedEntry::new);
-            self.total_buffered_bytes +=
-                record.value.len() + record.key.as_ref().map(|k| k.len()).unwrap_or(0) + 64;
-            entry.pending.push(None);
-            entry.records.push(record);
+            resolved.push((partition, record));
         }
-        Ok(count)
+
+        // Phase 2: commit to the buffer, pairing each record with its sender.
+        let mut deliveries = Vec::with_capacity(resolved.len());
+        for (partition, record) in resolved {
+            let (delivery, receiver) = oneshot::channel();
+            self.push_pending(partition, record, delivery);
+            deliveries.push(RecordDelivery { receiver });
+        }
+        Ok(deliveries)
+    }
+
+    /// Append one record + delivery sender to its partition buffer.
+    fn push_pending(&mut self, partition: i32, record: ProducerRecord, delivery: DeliverySender) {
+        self.total_buffered_bytes += record_wire_size(&record);
+        self.buffer
+            .entry((record.topic.clone(), partition))
+            .or_default()
+            .push(PendingRecord { record, delivery });
     }
 
     fn is_transactional(&self) -> bool {
@@ -606,13 +714,14 @@ impl ProducerState {
         self.end_transaction(false).await
     }
 
-    /// Drop all buffered records, failing any pending `send()` calls.
+    /// Drop all buffered records, failing every delivery handle (both
+    /// `send()` and `send_batch()` handles are covered now).
     fn discard_buffer(&mut self, reason: KafkaError) {
         let buffer = std::mem::take(&mut self.buffer);
         self.total_buffered_bytes = 0;
-        for (_, entry) in buffer {
-            for tx in entry.pending.into_iter().flatten() {
-                let _ = tx.send(Err(reason.clone()));
+        for (_, records) in buffer {
+            for pending in records {
+                pending.fail(&reason);
             }
         }
     }
@@ -1109,17 +1218,17 @@ impl ProducerState {
             && !self.producer_id_initialized
             && let Err(err) = self.ensure_producer_id().await
         {
-            for (_, entry) in buffer {
-                for tx in entry.pending.into_iter().flatten() {
-                    let _ = tx.send(Err(err.clone()));
+            for (_, records) in buffer {
+                for pending in records {
+                    pending.fail(&err);
                 }
             }
             return Err(err);
         }
 
         // Step 1: Resolve all partition leaders (retry with backoff if missing)
-        let mut resolved: Vec<((String, i32), BufferedEntry, SocketAddr)> = Vec::new();
-        let mut unresolvable: Vec<((String, i32), BufferedEntry)> = Vec::new();
+        let mut resolved: Vec<((String, i32), PartitionBuffer, SocketAddr)> = Vec::new();
+        let mut unresolvable: Vec<((String, i32), PartitionBuffer)> = Vec::new();
 
         for ((topic, partition), entry) in buffer {
             let leader = self
@@ -1161,10 +1270,19 @@ impl ProducerState {
                 tokio::time::sleep(Duration::from_millis(200 * (retry as u64 + 1))).await;
             }
         }
+        // Track the first delivery error so flush()/commit()/close() can
+        // propagate it. This aggregate is important when *all* partitions
+        // failed: `by_broker` is then empty, so the send step below has no
+        // error to report even though every record was failed.
+        let mut first_error: Option<KafkaError> = None;
         for ((topic, partition), entry) in pending {
             warn!("No leader for {}/{} after retries", topic, partition);
-            for tx in entry.pending.into_iter().flatten() {
-                let _ = tx.send(Err(KafkaError::PartitionNotFound(topic.clone(), partition)));
+            let error = KafkaError::PartitionNotFound(topic.clone(), partition);
+            for pending in entry {
+                pending.fail(&error);
+            }
+            if first_error.is_none() {
+                first_error = Some(error);
             }
         }
 
@@ -1176,9 +1294,9 @@ impl ProducerState {
                 .map(|((topic, partition), _, _)| (topic.clone(), *partition))
                 .collect();
             if let Err(e) = self.add_partitions_to_txn(&partitions).await {
-                for (_, entry, _) in resolved {
-                    for tx in entry.pending.into_iter().flatten() {
-                        let _ = tx.send(Err(e.clone()));
+                for (_, records, _) in resolved {
+                    for pending in records {
+                        pending.fail(&e);
                     }
                 }
                 return Err(e);
@@ -1186,7 +1304,7 @@ impl ProducerState {
         }
 
         // Step 2: Group resolved entries by leader broker
-        let mut by_broker: HashMap<SocketAddr, HashMap<(String, i32), BufferedEntry>> =
+        let mut by_broker: HashMap<SocketAddr, HashMap<(String, i32), PartitionBuffer>> =
             HashMap::new();
         for ((topic, partition), entry, leader) in resolved {
             by_broker
@@ -1206,16 +1324,23 @@ impl ProducerState {
         let results: Vec<Result<()>> = join_all(handles).await;
 
         // Collect the first error if any, so flush() can propagate it upward.
-        for r in results {
-            r?;
+        for result in results {
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     async fn send_to_broker_batch(
         &self,
         _broker: SocketAddr,
-        entries: HashMap<(String, i32), BufferedEntry>,
+        entries: HashMap<(String, i32), PartitionBuffer>,
     ) -> Result<()> {
         debug!("send_to_broker_batch: {} partitions", entries.len());
         if entries.is_empty() {
@@ -1223,7 +1348,6 @@ impl ProducerState {
         }
 
         let max_bytes = self.config.max_batch_bytes;
-        let per_record_overhead = 64; // conservative per-record wire-format overhead
         let idempotent = self.config.enable_idempotence;
 
         // Split each partition's records into chunks that fit within
@@ -1234,246 +1358,108 @@ impl ProducerState {
         // because per-partition sequence numbers must be strictly
         // increasing. Splitting would send chunks for the same partition
         // in parallel, potentially causing OUT_OF_ORDER_SEQUENCE_NUMBER.
-        let mut chunks: Vec<PartitionChunk> = Vec::new();
+        let mut pending_chunks: Vec<PartitionChunk> = Vec::new();
+        for ((topic, partition), entries) in entries {
+            let mut chunk_entries: Vec<PendingRecord> = Vec::new();
+            let mut chunk_bytes = 0usize;
 
-        for ((topic, partition), entry) in entries {
-            let mut chunk_records: Vec<ProducerRecord> = Vec::new();
-            let mut chunk_pending: Vec<Option<oneshot::Sender<Result<RecordMetadata>>>> =
-                Vec::new();
-            let mut chunk_bytes: usize = 0;
-            let mut pending_iter = entry.pending.into_iter();
-
-            for record in entry.records {
-                let record_bytes = record.value.len()
-                    + record.key.as_ref().map(|k| k.len()).unwrap_or(0)
-                    + per_record_overhead;
+            for pending in entries {
+                let record_bytes = record_wire_size(&pending.record);
 
                 // Start a new chunk if this record would exceed the limit
-                // (only if chunk already has records — don't create empty chunks)
-                // Skip splitting for idempotent producer.
+                // (only if the chunk already has records — don't create empty
+                // chunks). Skip splitting for idempotent producer.
                 if !idempotent
-                    && !chunk_records.is_empty()
+                    && !chunk_entries.is_empty()
                     && chunk_bytes + record_bytes > max_bytes
                 {
-                    chunks.push(PartitionChunk {
+                    pending_chunks.push(PartitionChunk {
                         topic: topic.clone(),
                         partition,
-                        records: std::mem::take(&mut chunk_records),
-                        pending: std::mem::take(&mut chunk_pending),
+                        entries: std::mem::take(&mut chunk_entries),
                     });
                     chunk_bytes = 0;
                 }
 
                 chunk_bytes += record_bytes;
-                chunk_records.push(record);
-                chunk_pending.push(pending_iter.next().flatten());
+                chunk_entries.push(pending);
             }
 
-            if !chunk_records.is_empty() {
-                chunks.push(PartitionChunk {
+            if !chunk_entries.is_empty() {
+                pending_chunks.push(PartitionChunk {
                     topic,
                     partition,
-                    records: chunk_records,
-                    pending: chunk_pending,
+                    entries: chunk_entries,
                 });
             }
         }
 
-        // Fire all chunk sends in parallel
-        let futs: Vec<_> = chunks
-            .iter()
-            .map(|chunk| {
-                self.send_records_to_partition(&chunk.topic, chunk.partition, chunk.records.clone())
-            })
-            .collect();
-        let results = futures::future::join_all(futs).await;
+        // Send every chunk in parallel, then handle per-chunk outcomes.
+        // Chunks that fail with MESSAGE_TOO_LARGE are binary-split and retried
+        // until every record is sent individually (a single record exceeding
+        // max.message.bytes truly fails). The retry loop is shared with the
+        // first attempt so both paths resolve deliveries identically.
+        let mut first_error: Option<KafkaError> = None;
+        let mut batch = pending_chunks;
 
-        let mut first_error = None;
-        let mut remaining: Vec<PartitionChunk> = Vec::new();
-
-        for (result, chunk) in results.into_iter().zip(chunks) {
-            match result {
-                Ok(metadata) => {
-                    for (idx, tx) in chunk.pending.into_iter().enumerate() {
-                        let per_record_meta = RecordMetadata {
-                            offset: if metadata.offset < 0 {
-                                metadata.offset
-                            } else {
-                                metadata.offset + idx as i64
-                            },
-                            ..metadata.clone()
-                        };
-                        if let Some(tx) = tx {
-                            let _ = tx.send(Ok(per_record_meta));
-                        }
-                    }
-                }
-                Err(KafkaError::ProduceError(code))
-                    if code == KafkaErrorCode::MESSAGE_TOO_LARGE && chunk.records.len() > 1 =>
-                {
-                    // MESSAGE_TOO_LARGE: binary-split and retry each half.
-                    warn!(
-                        "MESSAGE_TOO_LARGE for {}/{} ({} records), splitting and retrying",
-                        chunk.topic,
-                        chunk.partition,
-                        chunk.records.len()
-                    );
-                    let mid = chunk.records.len() / 2;
-                    let (r1, r2) =
-                        chunk
-                            .records
-                            .into_iter()
-                            .enumerate()
-                            .partition::<Vec<(usize, ProducerRecord)>, _>(|(i, _)| *i < mid);
-                    let records1: Vec<ProducerRecord> = r1.into_iter().map(|(_, r)| r).collect();
-                    let records2: Vec<ProducerRecord> = r2.into_iter().map(|(_, r)| r).collect();
-                    let (p1, p2) = chunk.pending.into_iter().enumerate().partition::<Vec<(
-                        usize,
-                        Option<oneshot::Sender<Result<RecordMetadata>>>,
-                    )>, _>(
-                        |(i, _)| *i < mid
-                    );
-                    let pending1: Vec<_> = p1.into_iter().map(|(_, tx)| tx).collect();
-                    let pending2: Vec<_> = p2.into_iter().map(|(_, tx)| tx).collect();
-                    if !records1.is_empty() {
-                        remaining.push(PartitionChunk {
-                            topic: chunk.topic.clone(),
-                            partition: chunk.partition,
-                            records: records1,
-                            pending: pending1,
-                        });
-                    }
-                    if !records2.is_empty() {
-                        remaining.push(PartitionChunk {
-                            topic: chunk.topic,
-                            partition: chunk.partition,
-                            records: records2,
-                            pending: pending2,
-                        });
-                    }
-                }
-                Err(e) => {
-                    warn!("Send to partition failed: {}", e);
-                    let err = e.clone();
-                    for tx in chunk.pending.into_iter().flatten() {
-                        let _ = tx.send(Err(e.clone()));
-                    }
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
-        }
-
-        // Retry remaining (split) chunks. Multi-record chunks that are still
-        // too large are split again, until every record is sent individually
-        // (a single record exceeding max.message.bytes truly fails).
-        while !remaining.is_empty() {
-            let batch = std::mem::take(&mut remaining);
-            let mut next_remaining: Vec<PartitionChunk> = Vec::new();
+        while !batch.is_empty() {
             let futs: Vec<_> = batch
                 .iter()
                 .map(|chunk| {
-                    self.send_records_to_partition(
-                        &chunk.topic,
-                        chunk.partition,
-                        chunk.records.clone(),
-                    )
+                    let records = chunk.wire_records();
+                    let topic = chunk.topic.clone();
+                    let partition = chunk.partition;
+                    async move {
+                        self.send_records_to_partition(&topic, partition, &records)
+                            .await
+                    }
                 })
                 .collect();
             let results = futures::future::join_all(futs).await;
+            let mut remaining: Vec<PartitionChunk> = Vec::new();
+
             for (result, chunk) in results.into_iter().zip(batch) {
                 match result {
-                    Ok(metadata) => {
-                        for (idx, tx) in chunk.pending.into_iter().enumerate() {
-                            let per_record_meta = RecordMetadata {
-                                offset: if metadata.offset < 0 {
-                                    metadata.offset
-                                } else {
-                                    metadata.offset + idx as i64
-                                },
-                                ..metadata.clone()
-                            };
-                            if let Some(tx) = tx {
-                                let _ = tx.send(Ok(per_record_meta));
-                            }
-                        }
-                    }
+                    Ok(metadata) => chunk.resolve(&metadata),
                     Err(KafkaError::ProduceError(code))
-                        if code == KafkaErrorCode::MESSAGE_TOO_LARGE && chunk.records.len() > 1 =>
+                        if code == KafkaErrorCode::MESSAGE_TOO_LARGE && chunk.entries.len() > 1 =>
                     {
-                        // Still too large as a group — binary-split and retry.
                         warn!(
                             "MESSAGE_TOO_LARGE for {}/{} ({} records), splitting and retrying",
                             chunk.topic,
                             chunk.partition,
-                            chunk.records.len()
+                            chunk.entries.len()
                         );
-                        let mid = chunk.records.len() / 2;
-                        let (r1, r2) =
-                            chunk
-                                .records
-                                .into_iter()
-                                .enumerate()
-                                .partition::<Vec<(usize, ProducerRecord)>, _>(|(i, _)| *i < mid);
-                        let records1: Vec<ProducerRecord> =
-                            r1.into_iter().map(|(_, r)| r).collect();
-                        let records2: Vec<ProducerRecord> =
-                            r2.into_iter().map(|(_, r)| r).collect();
-                        let (p1, p2) = chunk.pending.into_iter().enumerate().partition::<Vec<(
-                            usize,
-                            Option<oneshot::Sender<Result<RecordMetadata>>>,
-                        )>, _>(
-                            |(i, _)| *i < mid
-                        );
-                        let pending1: Vec<_> = p1.into_iter().map(|(_, tx)| tx).collect();
-                        let pending2: Vec<_> = p2.into_iter().map(|(_, tx)| tx).collect();
-                        if !records1.is_empty() {
-                            next_remaining.push(PartitionChunk {
-                                topic: chunk.topic.clone(),
-                                partition: chunk.partition,
-                                records: records1,
-                                pending: pending1,
-                            });
-                        }
-                        if !records2.is_empty() {
-                            next_remaining.push(PartitionChunk {
-                                topic: chunk.topic,
-                                partition: chunk.partition,
-                                records: records2,
-                                pending: pending2,
-                            });
-                        }
+                        let (left, right) = split_chunk(chunk);
+                        remaining.push(left);
+                        remaining.push(right);
                     }
                     Err(KafkaError::ProduceError(code))
                         if code == KafkaErrorCode::MESSAGE_TOO_LARGE =>
                     {
-                        // Single record that's still too large — cannot split further.
-                        let err = KafkaError::ProduceError(KafkaErrorCode::MESSAGE_TOO_LARGE);
-                        warn!("Record exceeds broker max.message.bytes: {}", err);
-                        for tx in chunk.pending.into_iter().flatten() {
-                            let _ = tx.send(Err(err.clone()));
-                        }
+                        // Single record that's still too large — cannot split
+                        // further.
+                        let error = KafkaError::ProduceError(KafkaErrorCode::MESSAGE_TOO_LARGE);
+                        warn!("Record exceeds broker max.message.bytes: {}", error);
+                        chunk.fail(&error);
                         if first_error.is_none() {
-                            first_error = Some(err);
+                            first_error = Some(error);
                         }
                     }
-                    Err(e) => {
-                        warn!("Send to partition failed: {}", e);
-                        let err = e.clone();
-                        for tx in chunk.pending.into_iter().flatten() {
-                            let _ = tx.send(Err(e.clone()));
-                        }
+                    Err(error) => {
+                        warn!("Send to partition failed: {}", error);
+                        chunk.fail(&error);
                         if first_error.is_none() {
-                            first_error = Some(err);
+                            first_error = Some(error);
                         }
                     }
                 }
             }
-            remaining = next_remaining;
+            batch = remaining;
         }
+
         match first_error {
-            Some(e) => Err(e),
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -1482,13 +1468,13 @@ impl ProducerState {
         &self,
         topic: &str,
         partition: i32,
-        records: Vec<ProducerRecord>,
+        records: &[ProducerRecord],
     ) -> Result<RecordMetadata> {
         // acks=0: the broker sends no response, so this must not go through
         // the request/response path (which would wait for the full request
         // timeout). Write the frame and return immediately.
         if !self.config.enable_idempotence && self.config.acks == 0 {
-            let request = self.build_request(topic, partition, &records, 0).await?;
+            let request = self.build_request(topic, partition, records, 0).await?;
             self.cluster
                 .send_to_partition_no_response(topic, partition, &request)
                 .await?;
@@ -1530,7 +1516,7 @@ impl ProducerState {
             }
 
             let request = self
-                .build_request(topic, partition, &records, base_sequence)
+                .build_request(topic, partition, records, base_sequence)
                 .await?;
             let response: Result<ProduceResponse> = self
                 .cluster
@@ -1946,6 +1932,70 @@ impl ProducerState {
 }
 
 // ===========================================================================
+// RecordDelivery — per-record delivery handle for batched sends
+// ===========================================================================
+
+/// Handle to the delivery outcome of one record submitted through
+/// [`Producer::send_batch`].
+///
+/// `send_batch` returns one handle per input record, in the same order. A
+/// handle resolves once the batch that contains its record has been flushed
+/// (explicitly via [`Producer::flush`] / [`Producer::close`], when the buffer
+/// reaches `batch_size`, or on the next `linger_ms` tick). It yields the
+/// record's [`RecordMetadata`] on success, or the error that prevented
+/// delivery.
+///
+/// Every handle always resolves: a failed flush, a missing partition leader, a
+/// transaction abort that discards the buffer, or a shut-down producer all
+/// resolve the affected handles with an error instead of only logging a
+/// warning. A handle dropped before it resolves does not cancel delivery; its
+/// outcome is simply not observed.
+///
+/// `RecordDelivery` implements [`Future`], so it can be awaited directly:
+///
+/// ```ignore
+/// let deliveries = producer.send_batch(records).await?;
+/// producer.flush().await?;
+/// for delivery in deliveries {
+///     let metadata = delivery.await?;
+///     println!("{}[{}]@{}", metadata.topic, metadata.partition, metadata.offset);
+/// }
+/// ```
+///
+/// [`await_metadata`](Self::await_metadata) is the explicit equivalent of
+/// `.await`.
+#[must_use = "a RecordDelivery must be awaited to observe the record's delivery result"]
+pub struct RecordDelivery {
+    receiver: oneshot::Receiver<DeliveryResult>,
+}
+
+impl RecordDelivery {
+    /// Wait for this record to be delivered, returning its metadata.
+    ///
+    /// Returns [`KafkaError::ConnectionClosed`] if the producer dropped the
+    /// delivery channel without reporting an outcome (e.g. the background
+    /// task died).
+    pub async fn await_metadata(self) -> Result<RecordMetadata> {
+        self.await
+    }
+}
+
+impl Future for RecordDelivery {
+    type Output = Result<RecordMetadata>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = std::task::ready!(Pin::new(&mut self.receiver).poll(cx));
+        Poll::Ready(result.map_err(|_| KafkaError::ConnectionClosed)?)
+    }
+}
+
+impl std::fmt::Debug for RecordDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordDelivery").finish_non_exhaustive()
+    }
+}
+
+// ===========================================================================
 // Producer — public facade
 // ===========================================================================
 
@@ -1954,6 +2004,11 @@ impl ProducerState {
 /// All messages go through an internal buffer. Automatic flush is triggered
 /// by `batch_size` or `linger_ms`. Use [`flush`](Self::flush) to force-send
 /// all buffered messages, and [`close`](Self::close) to clean up.
+///
+/// Use [`send`](Self::send) for a single record whose metadata you want
+/// directly, or [`send_batch`](Self::send_batch) for a batch of records plus
+/// one [`RecordDelivery`] handle per record so per-record failures stay
+/// observable.
 pub struct Producer {
     command_tx: tokio::sync::mpsc::UnboundedSender<ProducerCommand>,
 }
@@ -2023,13 +2078,16 @@ impl Producer {
                                         warn!("Auto-flush after Send failed: {}", e);
                                     }
                             }
-                            Some(ProducerCommand::SendBatch { records, result_tx }) => {
+                            Some(ProducerCommand::SendBatch { records, reply }) => {
+                                // Buffer only: there is deliberately no auto-flush
+                                // here, matching the documented contract that
+                                // `send_batch` enqueues and the caller (or the
+                                // linger timer / a later send) flushes. Every
+                                // record now has its own delivery handle, so a
+                                // later flush failure is observable per record
+                                // instead of only being logged.
                                 let result = state.buffer_records(records).await;
-                                // NOTE: No auto-flush here. If flush fails, SendBatch's
-                                // caller has no pending oneshot to receive the error
-                                // (buffer_records does not create pending channels).
-                                // Instead, rely on explicit flush() or the linger timer.
-                                let _ = result_tx.send(result);
+                                let _ = reply.send(result);
                             }
                             Some(ProducerCommand::SendDirect { record, result_tx }) => {
                                 if state.config.enable_idempotence {
@@ -2153,30 +2211,60 @@ impl Producer {
         rx.await.map_err(|_| KafkaError::ConnectionClosed)?
     }
 
-    /// Buffer messages for batched sending.
+    /// Buffer a batch of records and return one [`RecordDelivery`] handle per
+    /// record.
     ///
-    /// Unlike [`send`](Self::send), this does not return per-record metadata.
-    /// Returns the number of records successfully buffered.
+    /// Records are buffered by `(topic, partition)` and sent together the next
+    /// time the producer flushes: on an explicit [`flush`](Self::flush) or
+    /// [`close`](Self::close), when the buffer reaches `batch_size`, or on the
+    /// next `linger_ms` tick.
     ///
-    /// Call [`flush`](Self::flush) to force-send all buffered messages.
-    pub async fn send_batch(&self, records: Vec<ProducerRecord>) -> Result<usize> {
+    /// Each handle resolves to that record's [`RecordMetadata`] once the batch
+    /// is delivered, or to an error if it cannot be delivered (no partition
+    /// leader, broker error, transaction abort, producer shutdown, ...).
+    /// Failure of one record never hides the outcome of the others: every
+    /// handle always resolves. See [`RecordDelivery`] for details.
+    ///
+    /// Buffering is atomic — if this method returns `Err`, nothing was
+    /// buffered. Handles are returned in the same order as `records`.
+    ///
+    /// Unlike [`send`](Self::send), this method returns as soon as the records
+    /// are buffered; it does not wait for delivery. Note that awaiting the
+    /// handles before calling [`flush`](Self::flush) may therefore wait up to
+    /// `linger_ms`.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let deliveries = producer
+    ///     .send_batch(vec![
+    ///         ProducerRecord::new("events", b"a".to_vec().into()),
+    ///         ProducerRecord::new("events", b"b".to_vec().into()),
+    ///     ])
+    ///     .await?;
+    /// producer.flush().await?;
+    /// for delivery in deliveries {
+    ///     let metadata = delivery.await?;
+    ///     println!("{}[{}]@{}", metadata.topic, metadata.partition, metadata.offset);
+    /// }
+    /// ```
+    pub async fn send_batch(&self, records: Vec<ProducerRecord>) -> Result<Vec<RecordDelivery>> {
         if records.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
         let (tx, rx) = oneshot::channel();
         self.command_tx
-            .send(ProducerCommand::SendBatch {
-                records,
-                result_tx: tx,
-            })
+            .send(ProducerCommand::SendBatch { records, reply: tx })
             .map_err(|_| KafkaError::ConnectionClosed)?;
         rx.await.map_err(|_| KafkaError::ConnectionClosed)?
     }
 
     /// Force flush the buffer.
     ///
-    /// Waits for all buffered messages to be sent to Kafka.
+    /// Waits for all buffered messages to be sent to Kafka. Returns the first
+    /// delivery error, if any; every affected record's [`RecordDelivery`] (or
+    /// `send()` future) is resolved with its own error as well, so one failing
+    /// partition cannot hide the outcome of the others.
     pub async fn flush(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.command_tx
@@ -2495,5 +2583,89 @@ mod tests {
         assert_eq!(r1.timestamp_delta, 1000);
         assert_eq!(r1.key, None);
         assert_eq!(r1.value.as_deref(), Some(&b"v2"[..]));
+    }
+
+    #[test]
+    fn record_delivery_resolves_metadata() {
+        let (tx, rx) = oneshot::channel::<DeliveryResult>();
+        tx.send(Ok(RecordMetadata {
+            topic: "t".into(),
+            partition: 2,
+            offset: 42,
+            timestamp: 7,
+        }))
+        .unwrap();
+        let delivery = RecordDelivery { receiver: rx };
+        let meta = futures::executor::block_on(delivery.await_metadata()).unwrap();
+        assert_eq!(meta.topic, "t");
+        assert_eq!(meta.partition, 2);
+        assert_eq!(meta.offset, 42);
+        assert_eq!(meta.timestamp, 7);
+    }
+
+    #[test]
+    fn record_delivery_maps_failure_and_dropped_sender_to_errors() {
+        let (tx, rx) = oneshot::channel::<DeliveryResult>();
+        tx.send(Err(KafkaError::PartitionNotFound("t".into(), 0)))
+            .unwrap();
+        let failure = futures::executor::block_on(RecordDelivery { receiver: rx });
+        assert!(matches!(
+            failure,
+            Err(KafkaError::PartitionNotFound(ref t, 0)) if t == "t"
+        ));
+
+        // No explicit outcome (sender dropped, e.g. background task died):
+        // the handle still resolves to an error instead of hanging or panicking.
+        let (tx, rx) = oneshot::channel::<DeliveryResult>();
+        drop(tx);
+        let failed = futures::executor::block_on(RecordDelivery { receiver: rx });
+        assert!(matches!(failed, Err(KafkaError::ConnectionClosed)));
+    }
+
+    #[test]
+    fn split_chunk_preserves_record_delivery_pairing() {
+        let (pending, receivers): (Vec<PendingRecord>, Vec<_>) = (0..5)
+            .map(|i| {
+                let (tx, rx) = oneshot::channel::<DeliveryResult>();
+                (
+                    PendingRecord {
+                        record: ProducerRecord::new("t", Bytes::from(format!("v{i}"))),
+                        delivery: tx,
+                    },
+                    rx,
+                )
+            })
+            .unzip();
+        let chunk = PartitionChunk {
+            topic: "t".into(),
+            partition: 0,
+            entries: pending,
+        };
+        let (left, right) = split_chunk(chunk);
+        assert_eq!(left.entries.len(), 2);
+        assert_eq!(right.entries.len(), 3);
+        assert_eq!(&left.entries[0].record.value[..], b"v0");
+        assert_eq!(&right.entries[2].record.value[..], b"v4");
+
+        let base = RecordMetadata {
+            topic: "t".into(),
+            partition: 0,
+            offset: 100,
+            timestamp: 0,
+        };
+        left.resolve(&base);
+        right.resolve(&base);
+
+        // Receivers are in creation order, so a pairing bug would surface as a
+        // mismatched offset / record order.
+        let offsets: Vec<i64> = receivers
+            .into_iter()
+            .map(|rx| {
+                futures::executor::block_on(RecordDelivery { receiver: rx })
+                    .unwrap()
+                    .offset
+            })
+            .collect();
+        assert_eq!(offsets, vec![100, 101, 100, 101, 102]);
     }
 }

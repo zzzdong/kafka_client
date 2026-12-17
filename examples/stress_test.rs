@@ -127,13 +127,24 @@ async fn main() {
                 .with_key(Bytes::from(format!("key-{}", i)))
         })
         .collect();
-    let _ = producer.send_batch(warmup).await;
+    let warmup_deliveries = producer.send_batch(warmup).await.unwrap_or_else(|e| {
+        eprintln!("  Warmup 入缓冲失败: {}", e);
+        Vec::new()
+    });
     producer.flush().await.unwrap();
+    // send_batch 现在为每条记录返回交付句柄；逐条确认 warmup 不丢消息。
+    for delivery in warmup_deliveries {
+        if let Err(e) = delivery.await {
+            eprintln!("  Warmup 投递失败: {}", e);
+        }
+    }
 
     // 正式生产
     let produce_start = Instant::now();
     let mut total_produced = 0usize;
     let mut batch_num = 0usize;
+    // 所有 batch 的逐条交付句柄；flush 之后统一等待，统计真实投递失败。
+    let mut deliveries = Vec::new();
 
     while total_produced < msg_count {
         let remaining = msg_count - total_produced;
@@ -148,8 +159,11 @@ async fn main() {
             .collect();
 
         match producer.send_batch(batch).await {
-            Ok(n) => total_produced += n,
-            Err(e) => eprintln!("  Batch {} 发送失败: {}", batch_num, e),
+            Ok(handles) => {
+                total_produced += handles.len();
+                deliveries.extend(handles);
+            }
+            Err(e) => eprintln!("  Batch {} 入缓冲失败: {}", batch_num, e),
         }
 
         batch_num += 1;
@@ -164,6 +178,20 @@ async fn main() {
 
     // 确保所有消息 flush 到 broker
     producer.flush().await.expect("Flush 失败");
+
+    // flush 已把每条记录的结果写入交付句柄；这里逐条读取，失败可见。
+    let mut delivery_failures = 0usize;
+    for delivery in deliveries {
+        if let Err(e) = delivery.await {
+            delivery_failures += 1;
+            if delivery_failures <= 3 {
+                eprintln!("  投递失败: {}", e);
+            }
+        }
+    }
+    if delivery_failures > 0 {
+        eprintln!("  WARNING: {} 条消息投递失败", delivery_failures);
+    }
 
     let produce_elapsed = produce_start.elapsed();
     let produce_throughput = if produce_elapsed.as_secs_f64() > 0.0 {
@@ -262,6 +290,11 @@ async fn main() {
 
     let expected_count = msg_count;
     let mut errors = Vec::new();
+
+    // 投递失败的消息不会出现在 broker 上，先作为明确错误报告。
+    if delivery_failures > 0 {
+        errors.push(format!("{} 条消息投递失败", delivery_failures));
+    }
 
     // 检查消息数量
     if consumed_ids.len() != expected_count {

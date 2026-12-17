@@ -180,6 +180,7 @@ async fn main() {
                             }
                         }
                     }
+                    Vec::new()
                 }
                 SendMode::Direct => {
                     for i in 0..n {
@@ -192,6 +193,7 @@ async fn main() {
                             }
                         }
                     }
+                    Vec::new()
                 }
                 SendMode::Batch => {
                     let mut batch = Vec::with_capacity(n);
@@ -201,15 +203,15 @@ async fn main() {
                                 .with_partition((i as i32) % partition_count),
                         );
                     }
+                    // Batch mode gets one delivery handle per record; the
+                    // handles are awaited after the flush to count per-record
+                    // failures (previously batch failures were only logged).
                     match p.send_batch(batch).await {
-                        Ok(c) => {
-                            if c != n {
-                                f.fetch_add((n - c) as u64, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
+                        Ok(deliveries) => deliveries,
                         Err(e) => {
                             f.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                             eprintln!("\n  batch error: {}", e);
+                            Vec::new()
                         }
                     }
                 }
@@ -218,8 +220,11 @@ async fn main() {
     }
 
     barrier.wait().await;
+    // Collect all batch delivery handles before flushing: they resolve when
+    // the flush delivers (or fails) their batch.
+    let mut deliveries = Vec::new();
     for h in handles {
-        h.await.expect("task");
+        deliveries.extend(h.await.expect("task"));
     }
     prog.abort();
 
@@ -233,6 +238,20 @@ async fn main() {
             .expect("flush timeout")
             .expect("flush");
         println!(" done");
+
+        // Flush has resolved every handle by now; awaiting is immediate. Any
+        // record that could not be delivered reports its error here instead of
+        // being silently swallowed by the producer's warning log.
+        let mut delivery_errors = 0u64;
+        for delivery in deliveries {
+            if let Err(e) = delivery.await {
+                delivery_errors += 1;
+                if delivery_errors <= 3 {
+                    eprintln!("\n  delivery error: {}", e);
+                }
+            }
+        }
+        fail.fetch_add(delivery_errors, std::sync::atomic::Ordering::Relaxed);
     }
 
     let elapsed = start.elapsed();
