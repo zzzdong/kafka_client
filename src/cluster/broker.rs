@@ -168,14 +168,14 @@ impl BrokerManager {
         }
     }
 
-    /// 设置 KDC 地址 (供内部 Builder 传递)。
+    /// Set the KDC address (passed through to the internal `Builder`).
     pub(crate) fn with_kdc(mut self, host: Option<String>, port: u16) -> Self {
         self.kdc_host = host;
         self.kdc_port = port;
         self
     }
 
-    /// 设置 broker 主机名 (Kerberos 服务 principal 用)。
+    /// Set the broker hostname (for the Kerberos service principal).
     pub(crate) fn with_broker_hostname(mut self, host: Option<String>) -> Self {
         self.broker_hostname = host;
         self
@@ -205,7 +205,7 @@ impl BrokerManager {
             self.client_version.clone(),
         )
         .with_client_id(self.client_id.clone())
-        .with_kdc(self.kdc_host.clone().unwrap_or_default(), self.kdc_port)
+        .with_kdc_optional(self.kdc_host.clone(), self.kdc_port)
         .with_request_timeout(self.request_timeout);
 
         if self.allow_plaintext_sasl {

@@ -29,34 +29,17 @@ pub(crate) struct ClusterConfig {
     pub sasl: Option<SaslCredentials>,
     /// SASL/GSSAPI (Kerberos) credentials.
     pub kerberos: Option<KerberosCredentials>,
-    /// KDC 地址: host. 为 None 时回退为 realm 域名或 localhost。
+    /// KDC address: host. Falls back to the realm domain or `localhost` when
+    /// `None`.
     pub kdc_host: Option<String>,
-    /// KDC 端口。
+    /// KDC port.
     pub kdc_port: u16,
-    /// Broker 主机名 (Kerberos 服务 principal 用)。
+    /// Broker hostname (for the Kerberos service principal).
     pub broker_hostname: Option<String>,
     /// Per-request timeout (see `ClientConfig::request_timeout`).
     pub request_timeout: Duration,
     /// Whether SASL credentials may be sent over a non-TLS connection.
     pub allow_plaintext_sasl: bool,
-}
-
-impl Default for ClusterConfig {
-    fn default() -> Self {
-        Self {
-            bootstrap_servers: vec![],
-            security_protocol: SecurityProtocol::Plaintext,
-            client_id: "rust-kafka-client".to_string(),
-            metadata_ttl: Duration::from_secs(300),
-            sasl: None,
-            kerberos: None,
-            kdc_host: None,
-            kdc_port: 88,
-            broker_hostname: None,
-            request_timeout: Duration::from_secs(60),
-            allow_plaintext_sasl: false,
-        }
-    }
 }
 
 /// Cluster client — shared core for Producer and Consumer.
@@ -190,7 +173,15 @@ impl ClusterClient {
                     .force_close_connection(broker_addr)
                     .await;
 
-                let _ = self.refresh_metadata().await;
+                // Opportunistic refresh: the retry below still runs even if
+                // the metadata refresh fails, but record the failure instead
+                // of silently discarding it.
+                if let Err(refresh_err) = self.refresh_metadata().await {
+                    warn!(
+                        "Failed to refresh metadata after protocol-corruption error on {}: {}",
+                        broker_addr, refresh_err
+                    );
+                }
 
                 let fresh_handle = self.broker_manager.get_connection(broker_addr).await?;
                 let retry_result = fresh_handle.send_request(request).await;
@@ -258,7 +249,20 @@ impl ClusterClient {
     /// negotiated. Used by admin code that must distinguish response layouts
     /// whose shape depends on the negotiated version (e.g. OffsetFetch v8+).
     pub(crate) async fn api_version(&self, broker_addr: SocketAddr, api_key: i16) -> Option<i16> {
-        let handle = self.broker_manager.get_connection(broker_addr).await.ok()?;
+        let handle = match self.broker_manager.get_connection(broker_addr).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                // `api_version` reports "unknown" as `None`; log the underlying
+                // connection failure so it is not silently lost.
+                debug!(
+                    broker = %broker_addr,
+                    api_key = api_key,
+                    error = %error,
+                    "cannot look up negotiated API version: no broker connection"
+                );
+                return None;
+            }
+        };
         handle.negotiated().get_version(api_key)
     }
 
@@ -413,7 +417,16 @@ impl ClusterClient {
                                 && let Some(ref val) = config.value
                             {
                                 debug!("Broker config {} = {}", key, val);
-                                return val.parse::<usize>().ok();
+                                match val.parse::<usize>() {
+                                    Ok(parsed) => return Some(parsed),
+                                    Err(error) => {
+                                        warn!(
+                                            "Broker config '{}' has a non-numeric value '{}': {}",
+                                            key, val, error
+                                        );
+                                        return None;
+                                    }
+                                }
                             }
                         }
                     }
@@ -433,12 +446,6 @@ impl ClusterClient {
     /// Get metadata cache reference
     pub(crate) fn metadata(&self) -> &Arc<MetadataCache> {
         &self.metadata
-    }
-
-    /// Get any broker address (for admin operations)
-    #[allow(dead_code)]
-    pub(crate) fn any_broker_address(&self) -> Option<SocketAddr> {
-        self.broker_manager.all_broker_addresses().first().copied()
     }
 
     /// Get addresses of all currently known brokers (for admin operations).
@@ -464,29 +471,6 @@ impl ClusterClient {
 
         self.metadata.update(response).await;
         debug!("Metadata refreshed successfully");
-        Ok(())
-    }
-
-    /// Fetch metadata for the given topics.
-    #[allow(dead_code)]
-    pub(crate) async fn fetch_metadata_for_topics(&self, topics: &[String]) -> Result<()> {
-        let request_topics: Vec<protocol::MetadataRequestTopic> = topics
-            .iter()
-            .map(|name| protocol::MetadataRequestTopic {
-                topic_id: uuid::Uuid::nil(),
-                name: Some(name.clone()),
-            })
-            .collect();
-
-        let request = protocol::MetadataRequest {
-            topics: Some(request_topics),
-            allow_auto_topic_creation: false,
-            include_cluster_authorized_operations: false,
-            include_topic_authorized_operations: false,
-        };
-
-        let response: protocol::MetadataResponse = self.send_to_any_broker(&request).await?;
-        self.metadata.update(response).await;
         Ok(())
     }
 }

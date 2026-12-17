@@ -155,8 +155,9 @@ pub enum SaslMechanismType {
     ScramSha256Plus,
     /// SCRAM-SHA-512-PLUS: see [`SaslMechanismType::ScramSha256Plus`].
     ScramSha512Plus,
-    /// SASL/GSSAPI (Kerberos)。凭证模型为 principal + keytab, 而非 username/password。
-    /// 需启用 feature `kerberos` 才可在连接握手阶段被使用。
+    /// SASL/GSSAPI (Kerberos). Credentials are a principal + keytab rather
+    /// than a username/password, and are used during connection establishment
+    /// when Kerberos credentials are configured on the connection builder.
     Gssapi,
 }
 

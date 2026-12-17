@@ -28,6 +28,10 @@ struct CachedMetadata {
     brokers: HashMap<i32, MetadataResponseBroker>,
     topics: HashMap<String, MetadataResponseTopic>,
     topic_ids: HashMap<uuid::Uuid, String>, // topic_id → topic_name
+    /// Resolved broker socket address (canonical `SocketAddr` display form) →
+    /// node id. Keyed by the resolved socket so callers holding a `SocketAddr`
+    /// (for example from `get_broker_address` or `get_partition_leader`) can
+    /// map it back to a broker id even when the broker advertises a hostname.
     broker_addresses: HashMap<String, i32>,
     broker_sockets: HashMap<i32, SocketAddr>,
     /// (topic_name, partition_index) → leader SocketAddr — O(1) lookup
@@ -96,7 +100,7 @@ impl CachedMetadata {
             .collect();
         let new_broker_addresses: HashMap<String, i32> = resolved
             .iter()
-            .map(|r| (format!("{}:{}", r.broker.host, r.broker.port), r.node_id))
+            .filter_map(|r| r.socket.map(|socket| (socket.to_string(), r.node_id)))
             .collect();
 
         self.brokers = new_brokers;
@@ -121,7 +125,22 @@ impl CachedMetadata {
                 new_topics.insert(name.clone(), topic.clone());
             }
             if !topic_id.is_nil() {
-                new_topic_ids.insert(topic_id, topic.name.clone().unwrap_or_default());
+                // A topic ID may legitimately appear without a name (for
+                // example an unknown topic queried by ID). Do not map it to an
+                // empty string: `get_topic_name_by_id` must report "unknown"
+                // (`None`) instead of handing callers an empty topic name.
+                match &topic.name {
+                    Some(name) if !name.is_empty() => {
+                        new_topic_ids.insert(topic_id, name.clone());
+                    }
+                    _ => {
+                        debug!(
+                            "Metadata response carried topic id {} without a name; \
+                             skipping topic-name mapping",
+                            topic_id
+                        );
+                    }
+                }
             }
         }
 
@@ -175,12 +194,6 @@ impl MetadataCache {
             ttl,
             refresh_lock: Mutex::new(()),
         }
-    }
-
-    /// Create default metadata cache
-    #[allow(dead_code)]
-    pub(crate) fn default() -> Self {
-        Self::new(Duration::from_secs(300))
     }
 
     /// Replace the cached metadata atomically.
@@ -254,8 +267,7 @@ impl MetadataCache {
 
     pub async fn get_broker_by_address(&self, addr: &SocketAddr) -> Option<i32> {
         let inner = self.inner.read().await;
-        let addr_str = format!("{}:{}", addr.ip(), addr.port());
-        inner.broker_addresses.get(&addr_str).copied()
+        inner.broker_addresses.get(&addr.to_string()).copied()
     }
 
     pub async fn get_cluster_id(&self) -> Option<String> {
@@ -266,5 +278,88 @@ impl MetadataCache {
     pub async fn get_controller_id(&self) -> Option<i32> {
         let inner = self.inner.read().await;
         inner.controller_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn topic_with_id(topic_id: Uuid, name: Option<&str>) -> MetadataResponseTopic {
+        MetadataResponseTopic {
+            name: name.map(str::to_string),
+            topic_id,
+            ..Default::default()
+        }
+    }
+
+    async fn cache_with_topics(topics: Vec<MetadataResponseTopic>) -> MetadataCache {
+        let cache = MetadataCache::new(Duration::from_secs(300));
+        cache
+            .update(MetadataResponse {
+                topics,
+                ..Default::default()
+            })
+            .await;
+        cache
+    }
+
+    #[tokio::test]
+    async fn topic_id_without_name_is_not_mapped_to_an_empty_string() {
+        let id = Uuid::from_u128(7);
+        let cache = cache_with_topics(vec![topic_with_id(id, None)]).await;
+        assert_eq!(
+            cache.get_topic_name_by_id(id).await,
+            None,
+            "a name-less topic id must report as unknown, not as an empty name"
+        );
+    }
+
+    #[tokio::test]
+    async fn topic_id_with_name_is_mapped() {
+        let id = Uuid::from_u128(8);
+        let cache = cache_with_topics(vec![topic_with_id(id, Some("orders"))]).await;
+        assert_eq!(
+            cache.get_topic_name_by_id(id).await.as_deref(),
+            Some("orders")
+        );
+    }
+
+    #[tokio::test]
+    async fn new_cache_is_expired_until_first_update() {
+        let cache = MetadataCache::new(Duration::from_secs(300));
+        assert!(cache.is_expired().await);
+        cache.update(MetadataResponse::default()).await;
+        assert!(!cache.is_expired().await);
+    }
+
+    /// A broker that advertises a hostname is indexed under its resolved
+    /// socket address, so `get_broker_by_address` can map back a `SocketAddr`
+    /// obtained from the metadata cache.
+    #[tokio::test]
+    async fn broker_is_findable_by_resolved_socket_address() {
+        let cache = MetadataCache::new(Duration::from_secs(300));
+        cache
+            .update(MetadataResponse {
+                brokers: vec![MetadataResponseBroker {
+                    node_id: 1,
+                    host: "localhost".to_string(),
+                    port: 9092,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+
+        let addr = cache
+            .get_broker_address(1)
+            .await
+            .expect("localhost should resolve to a socket address");
+        assert_eq!(
+            cache.get_broker_by_address(&addr).await,
+            Some(1),
+            "resolved broker address must map back to the node id"
+        );
     }
 }

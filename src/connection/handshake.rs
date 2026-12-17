@@ -91,7 +91,8 @@ impl Handshake {
                 Self::authenticate_scram(conn, mechanism, credentials).await
             }
             SaslMechanismType::Gssapi => {
-                // GSSAPI 应走 sasl_authenticate_gssapi 路径, 不应到达此处
+                // GSSAPI must be routed through `sasl_authenticate_gssapi`
+                // and must never reach this point.
                 Err(KafkaError::MechanismNotSupported(
                     "GSSAPI must be routed via the kerberos connection path".into(),
                 ))
@@ -188,14 +189,19 @@ impl Handshake {
         Ok(())
     }
 
-    /// SASL/GSSAPI (Kerberos) 认证: 先经 KDC 获取服务票据, 再与 broker 完成 server-first 多轮握手。
+    /// SASL/GSSAPI (Kerberos) authentication: obtain a service ticket from the
+    /// KDC, then complete the server-first multi-round handshake with the
+    /// broker.
     ///
-    /// 流程:
-    /// 1. 验证 broker 支持 SaslHandshake v1+ (KIP-152), GSSAPI 需要独立 SaslAuthenticate API
-    /// 2. 经 `GssClient` 从 KDC 获取服务票据 → `context_for` 得到 GSS 上下文
-    /// 3. `SaslHandshake(mechanism="GSSAPI")` → 确认机制受支持
-    /// 4. 发送 AP-REQ token 给 broker → 接收 AP-REP token
-    /// 5. 验证 AP-REP → 发送空 auth_bytes 收尾
+    /// Flow:
+    /// 1. Verify the broker supports SaslHandshake v1+ (KIP-152); GSSAPI needs
+    ///    the separate `SaslAuthenticate` API
+    /// 2. Acquire a service ticket from the KDC via `GssClient` → `context_for`
+    ///    yields the GSS context
+    /// 3. `SaslHandshake(mechanism="GSSAPI")` → confirm the mechanism is
+    ///    supported
+    /// 4. Send the AP-REQ token to the broker → receive the AP-REP token
+    /// 5. Verify the AP-REP → send an empty `auth_bytes` to finish
     pub(crate) async fn sasl_authenticate_gssapi(
         conn: &mut SequentialConnection,
         credentials: KerberosCredentials,
@@ -203,22 +209,22 @@ impl Handshake {
         kdc_host: Option<&str>,
         kdc_port: u16,
     ) -> Result<()> {
-        // 1. 验证 broker 支持 SaslHandshake v1+ (KIP-152)
+        // 1. Verify the broker supports SaslHandshake v1+ (KIP-152).
         Self::validate_sasl_handshake_version(conn)?;
 
-        // 2. 构建 GSS 客户端并获取服务票据上下文
+        // 2. Build the GSS client and acquire the service-ticket context.
         let mut ctx =
             Self::build_gss_client_and_context(&credentials, broker_host, kdc_host, kdc_port)
                 .await?;
 
-        // 3. SASL handshake 声明 GSSAPI 机制
+        // 3. Declare the GSSAPI mechanism in the SASL handshake.
         Self::sasl_handshake_gssapi(conn).await?;
 
-        // 4. 执行 3 轮 GSSAPI 握手
+        // 4. Run the 3-round GSSAPI handshake.
         Self::perform_gss_handshake(conn, &mut ctx).await
     }
 
-    /// 验证 broker 支持 SaslHandshake v1+ (KIP-152)
+    /// Verify the broker supports SaslHandshake v1+ (KIP-152).
     fn validate_sasl_handshake_version(conn: &SequentialConnection) -> Result<()> {
         let sasl_hs_api_key: i16 = 17; // SaslHandshake
         match conn.negotiated().get_version(sasl_hs_api_key) {
@@ -233,21 +239,16 @@ impl Handshake {
         }
     }
 
-    /// 构建 GSS 客户端并获取服务票据上下文
+    /// Build the GSS client and acquire the service-ticket context.
     async fn build_gss_client_and_context(
         credentials: &KerberosCredentials,
         broker_host: &str,
         kdc_host: Option<&str>,
         kdc_port: u16,
     ) -> Result<NativeGssContext> {
-        let kdc_host_owned = match kdc_host {
-            Some(h) => h.to_string(),
-            None => credentials
-                .realm()
-                .unwrap_or_else(|| "localhost".to_string()),
-        };
+        let kdc_host_owned = resolve_kdc_host(kdc_host, credentials);
 
-        // 构造服务 principal `service/hostname`
+        // Build the service principal `service/hostname`.
         let service_host = credentials
             .broker_hostname
             .as_deref()
@@ -268,7 +269,7 @@ impl Handshake {
         })
     }
 
-    /// SASL handshake 声明 GSSAPI 机制
+    /// Declare the GSSAPI mechanism in the SASL handshake.
     async fn sasl_handshake_gssapi(conn: &mut SequentialConnection) -> Result<()> {
         let handshake_req = protocol::SaslHandshakeRequest {
             mechanism: "GSSAPI".to_string(),
@@ -284,12 +285,12 @@ impl Handshake {
         Ok(())
     }
 
-    /// 执行 3 轮 GSSAPI 握手 (RFC 4752)
+    /// Run the 3-round GSSAPI handshake (RFC 4752).
     async fn perform_gss_handshake(
         conn: &mut SequentialConnection,
         ctx: &mut NativeGssContext,
     ) -> Result<()> {
-        // ── 第 1 轮: AP-REQ → AP-REP ──
+        // Round 1: AP-REQ -> AP-REP.
         let ap_req_token = ctx.initial_token().map_err(|e| {
             KafkaError::AuthenticationFailed(format!("GSS initial_token failed: {e}"))
         })?;
@@ -307,7 +308,7 @@ impl Handshake {
 
         let server_challenge = resp.auth_bytes.to_vec();
 
-        // ── 第 2 轮: 处理 AP-REP → 返回空 token ──
+        // Round 2: process the AP-REP -> return an empty token.
         let next_token = ctx.handle_challenge(&server_challenge).map_err(|e| {
             KafkaError::AuthenticationFailed(format!("GSS AP-REP challenge failed: {e}"))
         })?;
@@ -326,7 +327,7 @@ impl Handshake {
             )));
         }
 
-        // ── 第 3 轮: WRAP exchange ──
+        // Round 3: WRAP exchange.
         let wrap_challenge = round2_resp.auth_bytes.to_vec();
         if !wrap_challenge.is_empty() {
             let client_wrap = ctx.handle_challenge(&wrap_challenge).map_err(|e| {
@@ -348,5 +349,41 @@ impl Handshake {
         }
 
         Ok(())
+    }
+}
+
+/// Pick the KDC host: an explicit, non-empty host wins; otherwise fall back to
+/// the credentials' realm and finally to `localhost`.
+fn resolve_kdc_host(kdc_host: Option<&str>, credentials: &KerberosCredentials) -> String {
+    match kdc_host {
+        Some(host) if !host.is_empty() => host.to_string(),
+        _ => credentials
+            .realm()
+            .unwrap_or_else(|| "localhost".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kdc_host_prefers_explicit_non_empty_host() {
+        let creds = KerberosCredentials::new("client@EXAMPLE.COM").with_realm("EXAMPLE.COM");
+        assert_eq!(
+            resolve_kdc_host(Some("kdc.example.com"), &creds),
+            "kdc.example.com"
+        );
+    }
+
+    #[test]
+    fn kdc_host_falls_back_to_realm_then_localhost() {
+        let creds = KerberosCredentials::new("client@EXAMPLE.COM");
+        assert_eq!(resolve_kdc_host(None, &creds), "EXAMPLE.COM");
+        assert_eq!(resolve_kdc_host(Some(""), &creds), "EXAMPLE.COM");
+
+        let no_realm = KerberosCredentials::new("client");
+        assert_eq!(resolve_kdc_host(None, &no_realm), "localhost");
+        assert_eq!(resolve_kdc_host(Some(""), &no_realm), "localhost");
     }
 }

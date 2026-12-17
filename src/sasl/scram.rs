@@ -62,6 +62,22 @@ enum ScramState {
     Complete,
 }
 
+/// Hash family used by a SCRAM mechanism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScramHash {
+    Sha256,
+    Sha512,
+}
+
+impl ScramHash {
+    fn digest_len(self) -> usize {
+        match self {
+            ScramHash::Sha256 => 32,
+            ScramHash::Sha512 => 64,
+        }
+    }
+}
+
 /// SCRAM mechanism implementation (synchronous version).
 ///
 /// Used by `handshake.rs` for SASL authentication.
@@ -97,6 +113,10 @@ impl ScramMechanism {
     }
 
     /// Create the mechanism matching a SCRAM mechanism type.
+    ///
+    /// Only the `ScramSha256*`/`ScramSha512*` types are supported; other
+    /// mechanism types are rejected with [`SaslError::MechanismNotSupported`]
+    /// when the exchange starts (see `hash_family`).
     pub fn new_for(mechanism_type: SaslMechanismType) -> Self {
         Self::new(mechanism_type)
     }
@@ -124,38 +144,20 @@ impl ScramMechanism {
         general_purpose::STANDARD.encode(bytes)
     }
 
-    /// Return the SASL mechanism name.
-    #[allow(dead_code)]
-    pub fn name(&self) -> &'static str {
-        match self.mechanism_type {
-            SaslMechanismType::ScramSha256 => "SCRAM-SHA-256",
-            SaslMechanismType::ScramSha512 => "SCRAM-SHA-512",
-            SaslMechanismType::ScramSha256Plus => "SCRAM-SHA-256-PLUS",
-            SaslMechanismType::ScramSha512Plus => "SCRAM-SHA-512-PLUS",
-            _ => unreachable!(),
-        }
-    }
-
-    /// Return `true` if this mechanism sends the first client message.
-    #[allow(dead_code)]
-    pub fn is_client_first(&self) -> bool {
-        true
-    }
-
     /// Return `true` if the authentication exchange has completed.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         matches!(self.state, ScramState::Complete)
     }
 
     /// Return `true` if the authentication exchange completed successfully.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_success(&self) -> bool {
         self.success
     }
 
     /// Reset the mechanism state so it can be reused for a retry.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.state = ScramState::Initial;
         self.client_nonce = Self::generate_nonce();
@@ -177,6 +179,10 @@ impl ScramMechanism {
         credentials: &SaslCredentials,
         channel_binding: Option<&ScramChannelBinding>,
     ) -> Result<Bytes, SaslError> {
+        // Reject non-SCRAM mechanisms up front instead of failing later in
+        // the crypto helpers.
+        self.hash_family()?;
+
         let requires_channel_binding = matches!(
             self.mechanism_type,
             SaslMechanismType::ScramSha256Plus | SaslMechanismType::ScramSha512Plus
@@ -254,59 +260,71 @@ impl ScramMechanism {
         }
     }
 
-    fn hmac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, SaslError> {
+    /// Hash family for this mechanism.
+    ///
+    /// `new_for` accepts any [`SaslMechanismType`]; non-SCRAM mechanisms are
+    /// reported as [`SaslError::MechanismNotSupported`] instead of panicking.
+    fn hash_family(&self) -> Result<ScramHash, SaslError> {
         match self.mechanism_type {
             SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => {
+                Ok(ScramHash::Sha256)
+            }
+            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => {
+                Ok(ScramHash::Sha512)
+            }
+            other => Err(SaslError::MechanismNotSupported(format!(
+                "{} is not a SCRAM mechanism",
+                other.as_str()
+            ))),
+        }
+    }
+
+    fn hmac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>, SaslError> {
+        match self.hash_family()? {
+            ScramHash::Sha256 => {
                 let mut mac = Hmac::<Sha256>::new_from_slice(key)
                     .map_err(|_| SaslError::InvalidKey("HMAC-SHA-256 key invalid".to_string()))?;
                 mac.update(data);
                 Ok(mac.finalize().into_bytes().to_vec())
             }
-            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => {
+            ScramHash::Sha512 => {
                 let mut mac = Hmac::<Sha512>::new_from_slice(key)
                     .map_err(|_| SaslError::InvalidKey("HMAC-SHA-512 key invalid".to_string()))?;
                 mac.update(data);
                 Ok(mac.finalize().into_bytes().to_vec())
             }
-            _ => unreachable!(),
         }
     }
 
-    fn hash(&self, data: &[u8]) -> Vec<u8> {
-        match self.mechanism_type {
-            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => {
+    fn hash(&self, data: &[u8]) -> Result<Vec<u8>, SaslError> {
+        match self.hash_family()? {
+            ScramHash::Sha256 => {
                 let mut hasher = Sha256::new();
                 hasher.update(data);
-                hasher.finalize().to_vec()
+                Ok(hasher.finalize().to_vec())
             }
-            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => {
+            ScramHash::Sha512 => {
                 let mut hasher = Sha512::new();
                 hasher.update(data);
-                hasher.finalize().to_vec()
+                Ok(hasher.finalize().to_vec())
             }
-            _ => unreachable!(),
         }
     }
 
-    fn hi(&self, password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
-        let dk_len = match self.mechanism_type {
-            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => 32,
-            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => 64,
-            _ => unreachable!(),
-        };
-        let mut output = vec![0u8; dk_len];
+    fn hi(&self, password: &str, salt: &[u8], iterations: u32) -> Result<Vec<u8>, SaslError> {
+        let family = self.hash_family()?;
+        let mut output = vec![0u8; family.digest_len()];
 
-        match self.mechanism_type {
-            SaslMechanismType::ScramSha256 | SaslMechanismType::ScramSha256Plus => {
+        match family {
+            ScramHash::Sha256 => {
                 pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut output);
             }
-            SaslMechanismType::ScramSha512 | SaslMechanismType::ScramSha512Plus => {
+            ScramHash::Sha512 => {
                 pbkdf2_hmac::<Sha512>(password.as_bytes(), salt, iterations, &mut output);
             }
-            _ => unreachable!(),
         }
 
-        output
+        Ok(output)
     }
 
     fn parse_server_first(&mut self, challenge: &str) -> Result<(), SaslError> {
@@ -385,13 +403,13 @@ impl ScramMechanism {
         let iterations = self.iterations.ok_or(SaslError::InvalidState)?;
 
         // Calculate SaltedPassword
-        let salted_password = Zeroizing::new(self.hi(self.password.as_str(), salt, iterations));
+        let salted_password = Zeroizing::new(self.hi(self.password.as_str(), salt, iterations)?);
 
         // ClientKey = HMAC(SaltedPassword, "Client Key")
         let client_key = Zeroizing::new(self.hmac(salted_password.as_slice(), b"Client Key")?);
 
         // StoredKey = H(ClientKey)
-        let stored_key = Zeroizing::new(self.hash(client_key.as_slice()));
+        let stored_key = Zeroizing::new(self.hash(client_key.as_slice())?);
 
         // ClientFirstMessageBare = "n=", escaped_username, ",r=", client_nonce
         // Must use escaped username (same as what was sent in client_first)
@@ -535,7 +553,7 @@ mod tests {
     #[test]
     fn test_hash_sha256() {
         let m = ScramMechanism::new_sha256();
-        let h = m.hash(b"hello");
+        let h = m.hash(b"hello").unwrap();
         assert_eq!(
             hex::encode(&h),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
@@ -557,7 +575,7 @@ mod tests {
     #[test]
     fn test_hi_sha256() {
         let m = ScramMechanism::new_sha256();
-        let dk = m.hi("password", b"salt", 1);
+        let dk = m.hi("password", b"salt", 1).unwrap();
         assert_eq!(
             hex::encode(&dk),
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
@@ -567,14 +585,39 @@ mod tests {
     #[test]
     fn test_hash_sha512() {
         let m = ScramMechanism::new_sha512();
-        assert_eq!(m.hash(b"hello").len(), 64); // SHA-512 → 64 bytes
+        assert_eq!(m.hash(b"hello").unwrap().len(), 64); // SHA-512 → 64 bytes
     }
 
     #[test]
     fn test_hi_sha512() {
         let m = ScramMechanism::new_sha512();
-        let dk = m.hi("password", b"salt", 1);
+        let dk = m.hi("password", b"salt", 1).unwrap();
         assert_eq!(dk.len(), 64);
+    }
+
+    /// `new_for` accepts any mechanism type; a non-SCRAM mechanism must be
+    /// reported as an error rather than hitting an `unreachable!()` in the
+    /// crypto helpers.
+    #[test]
+    fn non_scram_mechanism_is_rejected_without_panicking() {
+        let mut m = ScramMechanism::new_for(SaslMechanismType::Plain);
+        let err = m.client_first(&sha256_creds(), None).unwrap_err();
+        assert!(
+            matches!(err, SaslError::MechanismNotSupported(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(matches!(
+            m.hmac(b"key", b"data"),
+            Err(SaslError::MechanismNotSupported(_))
+        ));
+        assert!(matches!(
+            m.hash(b"data"),
+            Err(SaslError::MechanismNotSupported(_))
+        ));
+        assert!(matches!(
+            m.hi("password", b"salt", 4096),
+            Err(SaslError::MechanismNotSupported(_))
+        ));
     }
 
     // ── RFC 7677 partial: Client-First + Server-First parsing ────────
