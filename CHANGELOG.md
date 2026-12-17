@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.1] - 2026-12-17
 
 ### Fixed
 
@@ -31,6 +31,24 @@
   longer panics the producer task.
 - **MSRV/CI/docs**: CI MSRV check and README now target Rust 1.100; README
   version/example snippets updated.
+
+- **Protocol decoding**: all scalar reads and compact/unsigned varints are
+  bounds-checked; short headers, truncated tagged fields and malformed
+  varints return errors instead of panicking. Record batches validate CRC
+  before decompression, cap decompressed size, and no longer allocate from an
+  untrusted record count.
+- **Protocol correctness**: tagged fields use the Kafka raw-length prefix,
+  `default = ...` attributes are parsed for all literal forms, and legacy
+  nullable strings use their INT16 length (no more `Some("")` / byte drift).
+- **Kerberos / GSS**: keys are validated against their enctype before AES use
+  (wrong keytab entries no longer panic), KDC replies must match the request
+  nonce and service principal, the TGS checksum is truncated by MAC length,
+  and GSS_WRAP validates EC against the etype MAC using constant-time
+  comparison.
+- **KDC / SCRAM / TLS**: the built-in KDC transport applies a configurable
+  per-step timeout (default 10s); SCRAM rejects excessive iteration counts,
+  salt and nonce sizes; TLS reports native certificate loading errors and
+  fails fast when no roots are available.
 
 ## [0.8.0] - 2026-08-09
 
