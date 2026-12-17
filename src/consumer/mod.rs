@@ -31,6 +31,7 @@
 //! * [`poll_state`] — `max.poll.interval` state machine
 //! * [`backoff`] — exponential retry backoff
 
+mod assignor;
 mod backoff;
 mod config;
 mod delivery;
@@ -79,6 +80,15 @@ fn validate_timeout_ms(name: &str, value: Duration) -> Result<()> {
             "{name} must be at least 1 ms (got {value:?})"
         )));
     }
+    validate_timeout_upper_bound_ms(name, value)
+}
+
+/// Validate the upper bound of one duration that is transmitted as `i32`
+/// milliseconds. Zero is allowed: `max_wait = 0` disables fetch long-polling
+/// (the broker answers immediately), and `auto_commit_interval = 0` is valid
+/// when auto-commit is inactive (direct mode or `auto_commit = false`).
+fn validate_timeout_upper_bound_ms(name: &str, value: Duration) -> Result<()> {
+    let millis = value.as_millis();
     if millis > MAX_BROKER_TIMEOUT_MS {
         return Err(KafkaError::InvalidConfiguration(format!(
             "{name} must fit in i32 milliseconds (max {MAX_BROKER_TIMEOUT_MS} ms, got {millis} ms)"
@@ -101,12 +111,17 @@ impl ConsumerConfig {
     ///
     /// * `group_id`: when set, must be a non-empty string.
     /// * `max_poll_records` must be greater than zero.
-    /// * `auto_commit_interval` must be between 1 ms and `i32::MAX` ms (it
-    ///   drives a `tokio::time::interval`, which panics on a zero period).
+    /// * `auto_commit_interval` must fit in `i32::MAX` ms; when auto-commit is
+    ///   actually active (group mode with `auto_commit = true`) it must also be
+    ///   at least 1 ms because it drives a `tokio::time::interval`. In direct
+    ///   mode or with `auto_commit = false` the interval is not used and zero
+    ///   is accepted.
     /// * `min_bytes >= 0`, `max_bytes > 0`, `partition_max_bytes > 0`.
-    /// * `max_wait`, `max_poll_interval`, `session_timeout`, `rebalance_timeout`
-    ///   and `heartbeat_interval` must be between 1 ms and `i32::MAX` ms, so
-    ///   the broker-facing `i32` millisecond fields cannot overflow.
+    /// * `max_wait` must fit in `i32::MAX` ms; `0` is valid and disables fetch
+    ///   long-polling (the broker returns immediately).
+    /// * `max_poll_interval`, `session_timeout`, `rebalance_timeout` and
+    ///   `heartbeat_interval` must be between 1 ms and `i32::MAX` ms, so the
+    ///   broker-facing `i32` millisecond fields cannot overflow.
     /// * In group mode, `heartbeat_interval` must be shorter than
     ///   `session_timeout` (Kafka requires it; otherwise the member can be
     ///   evicted before its first heartbeat).
@@ -128,7 +143,15 @@ impl ConsumerConfig {
                 "max_poll_records must be greater than zero".into(),
             ));
         }
-        validate_timeout_ms("auto_commit_interval", self.auto_commit_interval)?;
+        // The auto-commit interval only needs a positive period when the
+        // interval is actually created: group mode with auto-commit enabled.
+        // Direct mode and `auto_commit = false` accept 0; the upper bound is
+        // always enforced so retry/interval scheduling cannot overflow.
+        if self.auto_commit && self.group_id.is_some() {
+            validate_timeout_ms("auto_commit_interval", self.auto_commit_interval)?;
+        } else {
+            validate_timeout_upper_bound_ms("auto_commit_interval", self.auto_commit_interval)?;
+        }
         if self.min_bytes < 0 {
             return Err(KafkaError::InvalidConfiguration(format!(
                 "min_bytes must be non-negative (got {})",
@@ -147,7 +170,9 @@ impl ConsumerConfig {
                 self.partition_max_bytes
             )));
         }
-        validate_timeout_ms("max_wait", self.max_wait)?;
+        // max_wait = 0 is a valid Kafka configuration: no long-polling, the
+        // broker returns immediately. Only the i32 millisecond bound applies.
+        validate_timeout_upper_bound_ms("max_wait", self.max_wait)?;
         validate_timeout_ms("max_poll_interval", self.max_poll_interval)?;
         validate_timeout_ms("session_timeout", self.session_timeout)?;
         validate_timeout_ms("rebalance_timeout", self.rebalance_timeout)?;
@@ -726,10 +751,6 @@ mod tests {
     fn validate_rejects_zero_or_overflowing_durations() {
         let cases: Vec<(ConsumerConfig, &str)> = vec![
             (
-                ConsumerConfig::new().with_max_wait(Duration::ZERO),
-                "max_wait",
-            ),
-            (
                 ConsumerConfig::new().with_max_poll_interval(Duration::ZERO),
                 "max_poll_interval",
             ),
@@ -755,7 +776,11 @@ mod tests {
                 "session_timeout",
             ),
             (
-                ConsumerConfig::new().with_auto_commit_interval(Duration::ZERO),
+                // Auto-commit interval zero is only rejected when the interval
+                // is actually used (group mode + auto_commit = true).
+                ConsumerConfig::new()
+                    .with_group_id("g")
+                    .with_auto_commit_interval(Duration::ZERO),
                 "auto_commit_interval",
             ),
             (
@@ -781,6 +806,56 @@ mod tests {
                 "expected error for {field}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn validate_allows_zero_max_wait_and_inactive_auto_commit_interval() {
+        // max_wait = 0 disables fetch long-polling (valid Kafka config), and an
+        // unused auto_commit_interval may be zero in direct mode...
+        let direct = ConsumerConfig::new()
+            .with_max_wait(Duration::ZERO)
+            .with_auto_commit_interval(Duration::ZERO);
+        assert!(
+            direct.validate().is_ok(),
+            "direct mode accepts max_wait = 0 and auto_commit_interval = 0"
+        );
+        // ...or in group mode with auto-commit disabled.
+        let group_no_auto = ConsumerConfig::new()
+            .with_group_id("g")
+            .with_auto_commit(false)
+            .with_auto_commit_interval(Duration::ZERO)
+            .with_max_wait(Duration::ZERO);
+        assert!(
+            group_no_auto.validate().is_ok(),
+            "group mode with auto_commit = false accepts a zero auto_commit_interval"
+        );
+        // Group mode with auto-commit enabled still requires >= 1 ms.
+        let group_auto = ConsumerConfig::new()
+            .with_group_id("g")
+            .with_auto_commit(true)
+            .with_auto_commit_interval(Duration::ZERO);
+        let err = group_auto.validate().unwrap_err();
+        assert!(err.to_string().contains("auto_commit_interval"), "{err}");
+        assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
+
+        // Upper bounds still apply regardless of mode.
+        let overflow = Duration::from_millis(i32::MAX as u64 + 1);
+        let direct_overflow = ConsumerConfig::new()
+            .with_auto_commit(false)
+            .with_auto_commit_interval(overflow);
+        let err = direct_overflow.validate().unwrap_err();
+        assert!(err.to_string().contains("auto_commit_interval"), "{err}");
+        let wait_overflow = ConsumerConfig::new().with_max_wait(overflow);
+        let err = wait_overflow.validate().unwrap_err();
+        assert!(err.to_string().contains("max_wait"), "{err}");
+
+        // The maximum encodable max_wait is accepted; only overflow is rejected.
+        assert!(
+            ConsumerConfig::new()
+                .with_max_wait(Duration::from_millis(i32::MAX as u64))
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

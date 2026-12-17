@@ -1,10 +1,11 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cluster::{ClusterClient, CoordinatorKind, CoordinatorLookup, find_coordinator};
+use crate::consumer::assignor;
 use crate::consumer::config::PartitionAssignmentStrategy;
 use crate::error::{KafkaError, ProtocolFailureKind, Result};
 use crate::protocol::{
@@ -76,7 +77,7 @@ fn encode_subscription(subscription: &ConsumerProtocolSubscription, version: i16
 /// (`generation_id`) and v3 (`rack_id`), plus future higher versions by
 /// clamping to v3 and tolerating trailing bytes. Negative, truncated or
 /// malformed payloads return a protocol-layer error and never panic.
-fn decode_subscription(metadata: &[u8]) -> Result<ConsumerProtocolSubscription> {
+pub(crate) fn decode_subscription(metadata: &[u8]) -> Result<ConsumerProtocolSubscription> {
     let mut buf = Bytes::copy_from_slice(metadata);
     if buf.remaining() < 2 {
         return Err(KafkaError::protocol_error(
@@ -103,7 +104,8 @@ fn decode_subscription(metadata: &[u8]) -> Result<ConsumerProtocolSubscription> 
 /// The payload is `i16 version` followed by the version-2
 /// [`ConsumerProtocolSubscription`]: the subscribed topics, `user_data = None`,
 /// the member's previous assignment in the standard `owned_partitions` field
-/// and the member's current `generation_id`. Sticky assignment reads
+/// and the member's current `generation_id` (`-1` / `NO_GENERATION` for a new
+/// member or one whose membership was reset, matching Java). Sticky assignment reads
 /// `owned_partitions`; nothing is smuggled through `user_data`. An empty
 /// previous assignment encodes as an empty `owned_partitions` array (not
 /// `-1`), matching the Java client.
@@ -149,6 +151,12 @@ pub(crate) fn build_protocol_metadata(
 /// subscription, which has no owned partitions). The pre-0.11 non-standard
 /// `user_data` encoding is intentionally not read: 0.11 only trusts the
 /// standard `owned_partitions` field for sticky balancing.
+///
+/// Production code decodes full subscriptions through
+/// [`assignor::parse_member_subscription`] (which needs the topics and
+/// generation as well); this projection is kept for the metadata-parsing unit
+/// tests below.
+#[cfg(test)]
 fn parse_previous_assignment(metadata: &[u8]) -> HashMap<String, Vec<i32>> {
     match decode_subscription(metadata) {
         Ok(subscription) => subscription
@@ -205,203 +213,75 @@ pub(crate) fn decode_assignment(assignment: &[u8]) -> Result<ConsumerProtocolAss
         .map_err(|e| KafkaError::protocol_error("decoding ConsumerProtocolAssignment", e))
 }
 
-/// Greedy sticky assignment: keep each member's previous partitions, assign
-/// unowned partitions to the least-loaded members, then move partitions from
-/// overloaded to underloaded members while preserving ownership where
-/// possible (the partition moved is the one the overloaded member acquired
-/// most recently).
-fn sticky_assign(
-    members: &[String],
-    all_partitions: &[(String, i32)],
-    previous: &HashMap<String, Vec<(String, i32)>>,
-) -> HashMap<String, Vec<(String, i32)>> {
-    let mut assignment: HashMap<String, Vec<(String, i32)>> = HashMap::new();
-    for m in members {
-        assignment.insert(m.clone(), Vec::new());
-    }
-
-    // Seed with the previous assignment (only members still in the group).
-    let mut owned_by: HashMap<(String, i32), String> = HashMap::new();
-    // Iterate in the broker-reported member order (not HashMap order) so
-    // conflicting ownership claims resolve deterministically.
-    for member in members {
-        let Some(parts) = previous.get(member) else {
-            continue;
-        };
-        for p in parts {
-            if all_partitions.contains(p) && !owned_by.contains_key(p) {
-                assignment.get_mut(member).unwrap().push(p.clone());
-                owned_by.insert(p.clone(), member.clone());
-            }
-        }
-    }
-
-    // Unowned partitions go to the least-loaded members.
-    let unowned: Vec<(String, i32)> = all_partitions
-        .iter()
-        .filter(|p| !owned_by.contains_key(*p))
-        .cloned()
-        .collect();
-    for p in unowned {
-        let min_member = members
-            .iter()
-            .min_by_key(|m| assignment[*m].len())
-            .cloned()
-            .unwrap();
-        assignment.get_mut(&min_member).unwrap().push(p.clone());
-        owned_by.insert(p, min_member);
-    }
-
-    // Balance until the difference between the most- and least-loaded members
-    // is at most one partition.
-    loop {
-        let (max_m, max_count) = members
-            .iter()
-            .map(|m| (m, assignment[m].len()))
-            .max_by_key(|(_, count)| *count)
-            .unwrap();
-        let (min_m, min_count) = members
-            .iter()
-            .map(|m| (m, assignment[m].len()))
-            .min_by_key(|(_, count)| *count)
-            .unwrap();
-        if max_count <= min_count + 1 {
-            break;
-        }
-        let to_move = assignment[max_m]
-            .last()
-            .cloned()
-            .or_else(|| assignment[max_m].first().cloned());
-        let Some(p) = to_move else {
-            break;
-        };
-        assignment.get_mut(max_m).unwrap().retain(|x| *x != p);
-        assignment.get_mut(min_m).unwrap().push(p);
-    }
-
-    assignment
-}
-
+/// Compute the leader's assignment for every group member.
+///
+/// Decodes every member's standard `ConsumerProtocolSubscription` (topics,
+/// previous assignment, generation), resolves partition counts for the union
+/// of all subscribed topics from cluster metadata, and delegates the pure
+/// assignment to [`assignor::assign`]. Supports heterogeneous subscriptions
+/// (M5) and generation-aware sticky ownership (L1).
 pub(crate) async fn compute_all_assignments(
     topics: &[String],
     join_response: &JoinGroupResponse,
     cluster: &Arc<ClusterClient>,
     strategy: PartitionAssignmentStrategy,
 ) -> Result<HashMap<String, ConsumerProtocolAssignment>> {
-    let all_members: Vec<&str> = join_response
-        .members
-        .iter()
-        .map(|m| m.member_id.as_str())
-        .collect();
-    if all_members.is_empty() {
+    if join_response.members.is_empty() {
         return Ok(HashMap::new());
     }
 
-    // Previous assignment per member, read from the standard
-    // `owned_partitions` field of each member's ConsumerProtocolSubscription
-    // (works for our own v2 metadata and for Java clients' v1/v2/v3 metadata).
-    // It is used by the sticky strategy to minimize partition movement.
-    let mut previous: HashMap<String, Vec<(String, i32)>> = HashMap::new();
-    for m in &join_response.members {
-        let parsed = parse_previous_assignment(&m.metadata);
-        let parts: Vec<(String, i32)> = parsed
-            .into_iter()
-            .flat_map(|(topic, partitions)| {
-                partitions
-                    .into_iter()
-                    .map(move |partition| (topic.clone(), partition))
-            })
-            .collect();
-        previous.insert(m.member_id.clone(), parts);
+    let members = assignor::parse_members(join_response, topics);
+    let mut all_topics: BTreeSet<String> = topics.iter().cloned().collect();
+    for member in &members {
+        all_topics.extend(member.topics.iter().cloned());
     }
-
-    let mut member_assignments: HashMap<String, Vec<TopicPartition>> = HashMap::new();
-    for mid in &all_members {
-        member_assignments.insert(mid.to_string(), Vec::new());
-    }
-
-    for topic in topics {
-        let partitions = cluster
-            .metadata()
-            .get_partitions(topic)
-            .await
-            .unwrap_or_default();
-        match strategy {
-            PartitionAssignmentStrategy::Range => {
-                let n = all_members.len();
-                let per = partitions.len() / n;
-                let rem = partitions.len() % n;
-                let mut idx = 0;
-                for (i, mid) in all_members.iter().enumerate() {
-                    let count = per + if i < rem { 1 } else { 0 };
-                    if count > 0 {
-                        member_assignments
-                            .get_mut(*mid)
-                            .unwrap()
-                            .push(TopicPartition {
-                                topic: topic.to_string(),
-                                partitions: partitions[idx..idx + count].to_vec(),
-                            });
-                        idx += count;
-                    }
-                }
+    let mut partitions_by_topic: HashMap<String, Vec<i32>> = HashMap::new();
+    let mut missing_topics: Vec<String> = Vec::new();
+    for topic in &all_topics {
+        match cluster.metadata().get_partitions(topic).await {
+            Some(partitions) => {
+                partitions_by_topic.insert(topic.clone(), partitions);
             }
-            PartitionAssignmentStrategy::RoundRobin => {
-                for (i, &p) in partitions.iter().enumerate() {
-                    member_assignments
-                        .get_mut(all_members[i % all_members.len()])
-                        .unwrap()
-                        .push(TopicPartition {
-                            topic: topic.to_string(),
-                            partitions: vec![p],
-                        });
-                }
-            }
-            // Sticky assignment is computed across all topics after this loop
-            // (it needs the members' previous owned partitions).
-            PartitionAssignmentStrategy::Sticky => {}
+            None => missing_topics.push(topic.clone()),
         }
     }
-
-    if strategy == PartitionAssignmentStrategy::Sticky {
-        let mut all_partitions: Vec<(String, i32)> = Vec::new();
-        for topic in topics {
+    // A member may subscribe to a topic the leader does not subscribe to and
+    // therefore has not looked up yet (heterogeneous subscriptions, M5).
+    // Refresh metadata once so the leader can assign that topic too instead of
+    // silently leaving its partitions unassigned.
+    if !missing_topics.is_empty() {
+        if let Err(e) = cluster.refresh_metadata().await {
+            tracing::debug!("metadata refresh for heterogeneous assignment failed: {e}");
+        }
+        for topic in missing_topics {
             let partitions = cluster
                 .metadata()
-                .get_partitions(topic)
+                .get_partitions(&topic)
                 .await
                 .unwrap_or_default();
-            for p in partitions {
-                all_partitions.push((topic.clone(), p));
-            }
+            partitions_by_topic.insert(topic, partitions);
         }
-        let members: Vec<String> = all_members.iter().map(|s| s.to_string()).collect();
-        let assigned = sticky_assign(&members, &all_partitions, &previous);
-        member_assignments = assigned
-            .into_iter()
-            .map(|(member, parts)| {
-                let mut by_topic: HashMap<String, Vec<i32>> = HashMap::new();
-                for (topic, partition) in parts {
-                    by_topic.entry(topic).or_default().push(partition);
-                }
-                // Canonical order (topics sorted, partitions sorted) keeps the
-                // encoded assignment deterministic.
-                let mut tps: Vec<TopicPartition> = by_topic
-                    .into_iter()
-                    .map(|(topic, mut partitions)| {
-                        partitions.sort_unstable();
-                        TopicPartition { topic, partitions }
-                    })
-                    .collect();
-                tps.sort_by(|a, b| a.topic.cmp(&b.topic));
-                (member, tps)
-            })
-            .collect();
     }
 
-    Ok(member_assignments
+    let assigned = assignor::assign(topics, &members, &partitions_by_topic, strategy);
+    Ok(assigned
         .into_iter()
-        .map(|(mid, tps)| {
+        .map(|(mid, parts)| {
+            let mut by_topic: HashMap<String, Vec<i32>> = HashMap::new();
+            for (topic, partition) in parts {
+                by_topic.entry(topic).or_default().push(partition);
+            }
+            // Canonical order (topics sorted, partitions sorted) keeps the
+            // encoded assignment deterministic.
+            let mut tps: Vec<TopicPartition> = by_topic
+                .into_iter()
+                .map(|(topic, mut partitions)| {
+                    partitions.sort_unstable();
+                    partitions.dedup();
+                    TopicPartition { topic, partitions }
+                })
+                .collect();
+            tps.sort_by(|a, b| a.topic.cmp(&b.topic));
             (
                 mid,
                 ConsumerProtocolAssignment {
@@ -842,21 +722,6 @@ mod tests {
         Bytes::from(hex::decode(hex).expect("valid golden hex"))
     }
 
-    fn parts(ps: &[(i32, &str)]) -> Vec<(String, i32)> {
-        ps.iter().map(|(p, t)| (t.to_string(), *p)).collect()
-    }
-
-    fn flatten(parsed: HashMap<String, Vec<i32>>) -> Vec<(String, i32)> {
-        parsed
-            .into_iter()
-            .flat_map(|(topic, partitions)| {
-                partitions
-                    .into_iter()
-                    .map(move |partition| (topic.clone(), partition))
-            })
-            .collect()
-    }
-
     fn assignment_tp(topic: &str, partitions: &[i32]) -> TopicPartition {
         TopicPartition {
             topic: topic.to_string(),
@@ -869,95 +734,6 @@ mod tests {
             topic: topic.to_string(),
             partitions: partitions.to_vec(),
         }
-    }
-
-    #[test]
-    fn sticky_assigns_unowned_partitions_evenly() {
-        let members = vec!["a".into(), "b".into()];
-        let all = parts(&[(0, "t"), (1, "t"), (2, "t"), (3, "t"), (4, "t")]);
-        let previous = HashMap::new();
-        let assignment = sticky_assign(&members, &all, &previous);
-
-        let total: usize = assignment.values().map(|v| v.len()).sum();
-        assert_eq!(total, 5);
-        let mut count_vals: Vec<usize> = assignment.values().map(|v| v.len()).collect();
-        count_vals.sort();
-        assert_eq!(count_vals, vec![2, 3], "balanced within one partition");
-    }
-
-    #[test]
-    fn sticky_keeps_previous_assignment_when_balanced() {
-        let members = vec!["a".into(), "b".into()];
-        let all = parts(&[(0, "t"), (1, "t"), (2, "t"), (3, "t"), (4, "t")]);
-        let mut previous = HashMap::new();
-        // Already balanced: a owns 0,1; b owns 2,3,4.
-        previous.insert("a".into(), parts(&[(0, "t"), (1, "t")]));
-        previous.insert("b".into(), parts(&[(2, "t"), (3, "t"), (4, "t")]));
-
-        let assignment = sticky_assign(&members, &all, &previous);
-        assert_eq!(
-            assignment["a"].len(),
-            2,
-            "balanced assignment must not move partitions"
-        );
-        assert_eq!(assignment["b"].len(), 3);
-        for (_, p) in &assignment["a"] {
-            assert!(p == &0 || p == &1, "a should keep its previous partitions");
-        }
-    }
-
-    #[test]
-    fn sticky_moves_only_surplus_partitions() {
-        let members = vec!["a".into(), "b".into()];
-        let all = parts(&[(0, "t"), (1, "t"), (2, "t")]);
-        let mut previous = HashMap::new();
-        // a owns all three; after balancing b must get exactly one and a keeps two.
-        previous.insert("a".into(), parts(&[(0, "t"), (1, "t"), (2, "t")]));
-
-        let assignment = sticky_assign(&members, &all, &previous);
-        assert_eq!(assignment["a"].len(), 2, "a keeps two partitions");
-        assert_eq!(assignment["b"].len(), 1, "b gets one partition");
-    }
-
-    #[test]
-    fn previous_assignment_drops_departed_members_and_missing_partitions() {
-        let members = vec!["a".into()];
-        let all = parts(&[(0, "t"), (1, "t")]);
-        let mut previous = HashMap::new();
-        previous.insert("a".into(), parts(&[(0, "t"), (99, "gone-topic")]));
-        previous.insert("departed".into(), parts(&[(1, "t")]));
-
-        let assignment = sticky_assign(&members, &all, &previous);
-        assert_eq!(
-            assignment["a"].len(),
-            2,
-            "gone-topic partition dropped, unowned t:1 assigned"
-        );
-        assert!(
-            assignment["a"].iter().all(|(t, _)| t == "t"),
-            "only partitions of subscribed topics survive"
-        );
-    }
-
-    #[test]
-    fn sticky_conflicting_ownership_claims_never_duplicate_or_drop_partitions() {
-        let members = vec!["a".into(), "b".into()];
-        let all = parts(&[(0, "t"), (1, "t"), (2, "t"), (3, "t")]);
-        // Both members claim t:0 (e.g. stale ownership after a missed rebalance).
-        let previous = HashMap::from([
-            ("a".to_string(), parts(&[(0, "t"), (1, "t")])),
-            ("b".to_string(), parts(&[(0, "t"), (2, "t")])),
-        ]);
-
-        let assignment = sticky_assign(&members, &all, &previous);
-        let mut a = assignment["a"].clone();
-        a.sort();
-        let mut b = assignment["b"].clone();
-        b.sort();
-        // The broker member order resolves the conflicting claim in favour of
-        // the first claimant; every partition is assigned exactly once.
-        assert_eq!(a, parts(&[(0, "t"), (1, "t")]));
-        assert_eq!(b, parts(&[(2, "t"), (3, "t")]));
     }
 
     #[test]
@@ -1014,6 +790,30 @@ mod tests {
         assert!(decoded.owned_partitions.is_empty());
         assert_eq!(decoded.generation_id, 0);
         assert!(parse_previous_assignment(&metadata).is_empty());
+    }
+
+    #[test]
+    fn new_member_subscription_encodes_no_generation_minus_one() {
+        // L1: a new member (or a member after a reset) sends Java's
+        // NO_GENERATION (-1), not 0, in its first JoinGroup metadata.
+        let metadata = build_protocol_metadata(
+            &["t1".to_string()],
+            &HashMap::new(),
+            crate::consumer::assignor::NO_GENERATION,
+        )
+        .unwrap();
+        // version=2, topics=[t1], user_data=null, owned_partitions=[],
+        // generation_id=-1.
+        assert_eq!(
+            metadata,
+            golden("00020000000100027431ffffffff00000000ffffffff")
+        );
+        let decoded = decode_subscription(&metadata).unwrap();
+        assert_eq!(decoded.generation_id, -1);
+        assert_eq!(
+            decoded.generation_id,
+            crate::consumer::assignor::NO_GENERATION
+        );
     }
 
     #[test]
@@ -1332,65 +1132,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn sticky_uses_standard_owned_partitions_from_rust_and_java_metadata() {
-        let members = vec!["rust".to_string(), "java".to_string()];
-        let all = parts(&[(0, "t1"), (1, "t1"), (2, "t1"), (3, "t1")]);
-        // Our own member metadata (v2): owns t1:[0].
-        let rust_metadata = build_protocol_metadata(
-            &["t1".to_string()],
-            &HashMap::from([("t1".to_string(), vec![0])]),
-            5,
-        )
-        .unwrap();
-        // A Java Kafka 4.4 member (golden sub_v3): owns t1:[1], gen 3, rack "rack-1".
-        let java_metadata = golden(GOLDEN_SUB_V3);
-
-        let previous = HashMap::from([
-            (
-                "rust".to_string(),
-                flatten(parse_previous_assignment(&rust_metadata)),
-            ),
-            (
-                "java".to_string(),
-                flatten(parse_previous_assignment(&java_metadata)),
-            ),
-        ]);
-        let assignment = sticky_assign(&members, &all, &previous);
-        assert_eq!(assignment["rust"].len(), 2);
-        assert_eq!(assignment["java"].len(), 2);
-        assert!(
-            assignment["rust"].contains(&("t1".to_string(), 0)),
-            "our member keeps its owned partition"
-        );
-        assert!(
-            assignment["java"].contains(&("t1".to_string(), 1)),
-            "a Java member's standard owned_partitions are honored"
-        );
-    }
-
-    #[test]
-    fn sticky_preserves_java_v2_owned_partitions_across_two_topics() {
-        // Java member metadata (golden sub_v2): topics [t1, t2], owned t1:[0, 2].
-        let java_metadata = golden(GOLDEN_SUB_V2);
-        let previous = HashMap::from([(
-            "java".to_string(),
-            flatten(parse_previous_assignment(&java_metadata)),
-        )]);
-        let all = parts(&[
-            (0, "t1"),
-            (1, "t1"),
-            (2, "t1"),
-            (3, "t1"),
-            (4, "t2"),
-            (5, "t2"),
-        ]);
-        let assignment = sticky_assign(&["java".to_string()], &all, &previous);
-        assert_eq!(assignment["java"].len(), 6);
-        assert!(assignment["java"].contains(&("t1".to_string(), 0)));
-        assert!(assignment["java"].contains(&("t1".to_string(), 2)));
     }
 
     #[test]

@@ -162,8 +162,17 @@ impl ConsumerOrchestrator {
     // ==================================================================
 
     async fn run(&mut self) {
-        let mut commit_interval = interval(self.config.auto_commit_interval);
-        commit_interval.reset();
+        // The auto-commit interval is only created when it is actually used:
+        // `auto_commit_interval` may legitimately be zero in direct mode or
+        // with `auto_commit = false` (L3), and `tokio::time::interval` panics on
+        // a zero period.
+        let mut commit_interval = if self.mode == ConsumerMode::Group && self.config.auto_commit {
+            let mut commit_interval = interval(self.config.auto_commit_interval);
+            commit_interval.reset();
+            Some(commit_interval)
+        } else {
+            None
+        };
 
         loop {
             if self.shutdown {
@@ -204,7 +213,7 @@ impl ConsumerOrchestrator {
                         }
                     }
                 }
-                _ = commit_interval.tick(), if self.mode == ConsumerMode::Group && self.config.auto_commit => {
+                _ = tick_optional_interval(&mut commit_interval) => {
                     if let Err(e) = self.commit_delivered().await {
                         warn!("Auto commit failed: {e}");
                     }
@@ -543,6 +552,17 @@ impl ConsumerOrchestrator {
                     });
                 }
             }
+            GroupEvent::CoordinatorChanged(coordinator) => {
+                // The coordinator actor re-discovered the coordinator while
+                // keeping the membership stable (after a transient transport
+                // failure). Refresh our cached address for commits and offset
+                // fetches; a rejoin in progress will set it from
+                // AssignmentChanged anyway.
+                debug!("Group coordinator updated by coordinator actor: {coordinator}");
+                if self.group.active {
+                    self.group.coordinator = Some(coordinator);
+                }
+            }
             GroupEvent::FatalError(e) => {
                 warn!("Group fatal error: {e}");
                 let previous_assignment = self.assignment.clone();
@@ -642,11 +662,16 @@ impl ConsumerOrchestrator {
                 let Some(coordinator) = self.group.coordinator else {
                     // A rejoin in progress has no assignment yet; nothing to
                     // initialize. With an assignment but no coordinator the
-                    // state is inconsistent and reported as an error.
+                    // state is inconsistent and reported as a group-level
+                    // coordinator error (the targeted group is known, so a
+                    // generic NoCoordinator would lose that context).
                     if self.assignment.is_empty() {
                         return Ok(());
                     }
-                    return Err(KafkaError::NoCoordinator);
+                    return Err(KafkaError::GroupError {
+                        group_id,
+                        error: KafkaErrorCode::COORDINATOR_NOT_AVAILABLE,
+                    });
                 };
                 init_group_positions(
                     &self.cluster,
@@ -832,9 +857,13 @@ impl ConsumerOrchestrator {
             return Ok(());
         }
         let payload = self.positions.commit_payload(&self.assignment);
+        // If the commit path re-discovers the coordinator (NOT_COORDINATOR /
+        // retryable transport failure), share it with the coordinator actor so
+        // the background heartbeat stops using the stale broker (H1).
+        let coordinator_tx = self.group_coordinator.as_ref().map(|c| &c.cmd_tx);
         let result = self
             .group
-            .commit(&self.cluster, &self.config, &payload)
+            .commit(&self.cluster, &self.config, &payload, coordinator_tx)
             .await;
         if let Err(KafkaError::OffsetCommitError(code)) = &result
             && (*code == KafkaErrorCode::ILLEGAL_GENERATION
@@ -868,10 +897,7 @@ impl ConsumerOrchestrator {
 
     /// Drop assignment, positions, buffered data and fetch sessions.
     async fn clear_assignment(&mut self) {
-        self.group.active = false;
-        self.group.coordinator = None;
-        self.group.member_id.clear();
-        self.group.generation_id = 0;
+        self.group.clear();
         self.assignment.clear();
         self.positions.clear();
         self.fetcher.begin_new_assignment().await;
@@ -940,6 +966,18 @@ impl ConsumerOrchestrator {
 async fn wait_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Await the next auto-commit tick, or never resolve when auto-commit is
+/// disabled / not applicable (direct mode). Keeps `tokio::time::interval` out
+/// of the zero-period case allowed by L3.
+async fn tick_optional_interval(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
         None => std::future::pending::<()>().await,
     }
 }
