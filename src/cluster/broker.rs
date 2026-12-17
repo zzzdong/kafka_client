@@ -621,4 +621,167 @@ mod tests {
         }));
         assert_eq!(*lock_unpoisoned(&mutex), 7);
     }
+
+    /// Unwrap a `get_connection` result that is expected to fail, asserting
+    /// that the failure is a connection-layer error (not a configuration or
+    /// other unrelated error).
+    fn expect_connection_error(result: Result<ConnectionHandle>, context: &str) -> KafkaError {
+        match result {
+            Ok(_) => panic!("{context}: expected a connection error, got a connection"),
+            Err(error) => {
+                assert!(
+                    error.is_connection_error(),
+                    "{context}: expected a connection-layer error, got {error:?}"
+                );
+                error
+            }
+        }
+    }
+
+    /// A TCP listener that accepts every connection and closes it immediately,
+    /// counting how many dials reached the listener. The client's TCP connect
+    /// succeeds and then the ApiVersions handshake hits EOF, which is a fast,
+    /// deterministic connection failure for reconnect testing.
+    ///
+    /// The returned stop sender shuts the accept loop down; awaiting the join
+    /// handle guarantees the listener socket and task are gone.
+    async fn failing_listener() -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind failing listener");
+        let addr = listener.local_addr().expect("listener local addr");
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_task = Arc::clone(&accepts);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _peer)) => {
+                                accepts_task.fetch_add(1, Ordering::SeqCst);
+                                // Closing immediately makes the handshake fail.
+                                drop(stream);
+                            }
+                            Err(error) => {
+                                eprintln!("failing_listener accept error: {error}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (addr, accepts, stop_tx, task)
+    }
+
+    /// Concurrent `get_connection` calls for an unreachable broker must be
+    /// single-flight (one dial for the whole wave), share the failure, honour
+    /// the reconnect backoff window (no dial on an immediate retry), and allow
+    /// exactly one new dial once the backoff expires.
+    #[tokio::test]
+    async fn concurrent_reconnects_are_single_flight_and_backed_off() {
+        const CONCURRENT: usize = 8;
+        let (addr, accepts, stop_tx, listener_task) = failing_listener().await;
+        let manager = Arc::new(manager_for_tests().with_request_timeout(Duration::from_secs(2)));
+
+        // 1. A wave of simultaneous callers: exactly one dial, all observe the
+        //    failure, none hangs.
+        let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENT));
+        let mut tasks = Vec::with_capacity(CONCURRENT);
+        for _ in 0..CONCURRENT {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager.get_connection(addr).await
+            }));
+        }
+        for (index, task) in tasks.into_iter().enumerate() {
+            let result = tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("get_connection must not hang")
+                .expect("get_connection task must not panic");
+            expect_connection_error(result, &format!("concurrent caller {index}"));
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "single-flight: {CONCURRENT} concurrent callers must share one dial, got {}",
+            accepts.load(Ordering::SeqCst)
+        );
+
+        // 2. An immediate retry falls inside the backoff window: it must return
+        //    an error without dialing again.
+        let before = accepts.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let error = expect_connection_error(
+            manager.get_connection(addr).await,
+            "retry inside the backoff window",
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            before,
+            "backoff window must not dial again (retry took {elapsed:?}, error: {error:?})"
+        );
+
+        // 3. Once the window expires, a new dial is allowed. Poll until the
+        //    listener records it instead of assuming a fixed sleep duration.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let error = expect_connection_error(
+                manager.get_connection(addr).await,
+                "retry after the backoff window",
+            );
+            if accepts.load(Ordering::SeqCst) > before {
+                println!("  reconnect after backoff: error = {error:?}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "backoff did not expire within 3s: accepts still {before}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            before + 1,
+            "exactly one new dial after the backoff window expired"
+        );
+
+        // 4. No connection storm: a second retry right after the new failure is
+        //    backed off again (the failure count grew, so the window is now
+        //    longer than the first one).
+        let after = accepts.load(Ordering::SeqCst);
+        let _ = expect_connection_error(
+            manager.get_connection(addr).await,
+            "retry inside the second backoff window",
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            after,
+            "the second consecutive failure must also gate the next dial"
+        );
+
+        // Stop the listener and make sure its task is gone before the test
+        // ends, so no socket or task leaks.
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), listener_task)
+            .await
+            .expect("failing listener task must stop promptly")
+            .expect("failing listener task must not panic");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            after,
+            "no dials may happen after the listener stopped"
+        );
+    }
 }

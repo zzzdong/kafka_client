@@ -195,7 +195,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
     use tokio_util::codec::Framed;
 
     #[test]
@@ -318,6 +318,12 @@ mod tests {
     /// Build a `ConnectionHandle` whose reactor is fed from the client end of a
     /// duplex channel; the test drives the server end directly.
     fn duplex_handle() -> (ConnectionHandle, DuplexStream) {
+        duplex_handle_with_timeout(Duration::from_secs(5))
+    }
+
+    /// Like [`duplex_handle`], with a caller-chosen request timeout so the
+    /// timeout paths can be exercised in milliseconds instead of seconds.
+    fn duplex_handle_with_timeout(request_timeout: Duration) -> (ConnectionHandle, DuplexStream) {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let framed = KafkaFramed::new(Framed::new(
             Box::new(DuplexNetwork { inner: client }),
@@ -327,9 +333,49 @@ mod tests {
             framed,
             Arc::new(NegotiatedVersions::new()),
             None,
-            Duration::from_secs(5),
+            request_timeout,
         );
         (handle, server)
+    }
+
+    /// A traditional (non-flexible) request header with the given correlation
+    /// id, suitable for `send_request_frame`.
+    fn traditional_header(correlation_id: i32) -> kafka_client_protocol::RequestHeader {
+        kafka_client_protocol::RequestHeader::new_v1(
+            3, // api_key = Metadata
+            12,
+            correlation_id,
+            Some("test-client".to_string()),
+        )
+    }
+
+    /// Broker-side helper: read one request frame and return its correlation
+    /// id (bytes `[4..8]` of the request header).
+    async fn read_request_correlation_id(framed: &mut Framed<DuplexStream, KafkaCodec>) -> i32 {
+        let req = framed
+            .next()
+            .await
+            .expect("request frame")
+            .expect("no error");
+        assert!(req.data.len() >= 8, "request too short for correlation id");
+        i32::from_be_bytes([req.data[4], req.data[5], req.data[6], req.data[7]])
+    }
+
+    /// Broker-side helper: write a traditional response frame carrying
+    /// `correlation_id` and `body`.
+    async fn send_response(
+        framed: &mut Framed<DuplexStream, KafkaCodec>,
+        correlation_id: i32,
+        body: Bytes,
+    ) {
+        let mut resp = BytesMut::with_capacity(4 + body.len());
+        resp.put_i32(correlation_id);
+        resp.extend_from_slice(&body);
+        framed
+            .send(KafkaFrame::new(resp.freeze()))
+            .await
+            .expect("send response");
+        framed.flush().await.expect("flush response");
     }
 
     /// Broker-side helper: read one request frame, then write a response built
@@ -500,6 +546,237 @@ mod tests {
             r2_header.correlation_id(),
             101,
             "request 2 must get its own response (corr_id 101)"
+        );
+
+        broker.await.expect("broker task");
+    }
+
+    // --- fault injection: silent broker / timeouts ---
+
+    /// A broker that receives the request but never answers must make the
+    /// caller fail with `RequestTimeout` instead of hanging forever. Both the
+    /// structured (`send_request_frame`) and raw (`send_raw_frame`) entry
+    /// points share the same reactor and timeout policy.
+    #[tokio::test]
+    async fn silent_broker_times_out_request_frame_and_raw_frame() {
+        let timeout = Duration::from_millis(100);
+
+        // --- structured header + body path ---
+        let (handle, server) = duplex_handle_with_timeout(timeout);
+        let mut framed = Framed::new(server, KafkaCodec::new());
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.send_request_frame(traditional_header(70), Bytes::from_static(&[0xAA])),
+        )
+        .await
+        .expect("send_request_frame must not hang against a silent broker")
+        .expect_err("a silent broker must not produce a response");
+        assert!(
+            matches!(err, KafkaError::RequestTimeout),
+            "expected RequestTimeout, got {err:?}"
+        );
+        // The request did reach the broker; it was the response that never came.
+        assert_eq!(
+            read_request_correlation_id(&mut framed).await,
+            70,
+            "the timed-out request must still have been written to the broker"
+        );
+        drop(framed);
+        drop(handle);
+
+        // --- raw frame path ---
+        let (handle, server) = duplex_handle_with_timeout(timeout);
+        let mut framed = Framed::new(server, KafkaCodec::new());
+        // Hand-built request: api_key=3, api_version=12, correlation_id=71.
+        let raw = Bytes::from_static(&[
+            0x00, 0x03, // api_key
+            0x00, 0x0C, // api_version
+            0x00, 0x00, 0x00, 0x47, // correlation_id = 71
+            0xCA, 0xFE, // trailing payload
+        ]);
+        let err = tokio::time::timeout(Duration::from_secs(2), handle.send_raw_frame(raw))
+            .await
+            .expect("send_raw_frame must not hang against a silent broker")
+            .expect_err("a silent broker must not produce a response");
+        assert!(
+            matches!(err, KafkaError::RequestTimeout),
+            "expected RequestTimeout, got {err:?}"
+        );
+        assert_eq!(
+            read_request_correlation_id(&mut framed).await,
+            71,
+            "the timed-out raw request must still have been written to the broker"
+        );
+    }
+
+    // --- fault injection: truncated frame then disconnect ---
+
+    /// A broker that writes a length prefix plus only part of the frame and
+    /// then disconnects must fail the in-flight request with a transport error
+    /// (not panic, not hang), and later requests must fail fast with
+    /// `ConnectionClosed` because the reactor is gone.
+    #[tokio::test]
+    async fn half_frame_then_disconnect_fails_request_and_closes_connection() {
+        let (handle, server) = duplex_handle();
+        let broker = tokio::spawn(async move {
+            let mut framed = Framed::new(server, KafkaCodec::new());
+            let corr_id = read_request_correlation_id(&mut framed).await;
+
+            // Promise a 16-byte frame, write the correlation id and two more
+            // bytes (6 of 16), then close the socket.
+            let mut raw = BytesMut::new();
+            raw.put_i32(16);
+            raw.put_i32(corr_id);
+            raw.put_slice(&[0xDE, 0xAD]);
+            let mut inner = framed.into_inner();
+            inner.write_all(&raw).await.expect("write partial frame");
+            inner.flush().await.expect("flush partial frame");
+            drop(inner);
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.send_request_frame(traditional_header(80), Bytes::new()),
+        )
+        .await
+        .expect("a half frame must not hang the caller")
+        .expect_err("a truncated frame must fail the in-flight request");
+        assert!(
+            matches!(err, KafkaError::Io { .. } | KafkaError::ConnectionClosed),
+            "expected a transport error for a truncated frame, got {err:?}"
+        );
+
+        // The reactor has exited; a later request must fail immediately rather
+        // than wait out the request timeout.
+        let next = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.send_request_frame(traditional_header(81), Bytes::new()),
+        )
+        .await
+        .expect("a request after the reactor exited must not hang")
+        .expect_err("a request on a closed connection must fail");
+        assert!(
+            matches!(next, KafkaError::ConnectionClosed),
+            "expected ConnectionClosed after reactor exit, got {next:?}"
+        );
+
+        broker.await.expect("broker task");
+    }
+
+    // --- fault injection: disconnect with multiple requests in flight ---
+
+    /// When the broker disconnects while several requests are in flight, every
+    /// pending caller must be resolved with an error — none may leak or hang.
+    #[tokio::test]
+    async fn broker_disconnect_fails_all_in_flight_requests() {
+        let (handle, server) = duplex_handle();
+        let broker = tokio::spawn(async move {
+            let mut framed = Framed::new(server, KafkaCodec::new());
+            // Read all three requests, then drop the socket without replying.
+            for _ in 0..3 {
+                let _ = read_request_correlation_id(&mut framed).await;
+            }
+        });
+
+        let f1 = handle.send_request_frame(traditional_header(90), Bytes::new());
+        let f2 = handle.send_request_frame(traditional_header(91), Bytes::new());
+        let f3 = handle.send_request_frame(traditional_header(92), Bytes::new());
+        let (r1, r2, r3) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(f1, f2, f3) })
+                .await
+                .expect("all in-flight requests must resolve when the broker disconnects");
+
+        for (index, result) in [r1, r2, r3].into_iter().enumerate() {
+            let err = result.expect_err("in-flight request must fail on disconnect");
+            assert!(
+                matches!(err, KafkaError::ConnectionClosed | KafkaError::Io { .. }),
+                "request {index}: expected a transport error, got {err:?}"
+            );
+        }
+
+        broker.await.expect("broker task");
+
+        // And the connection stays closed for later callers.
+        let after = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.send_request_frame(traditional_header(93), Bytes::new()),
+        )
+        .await
+        .expect("a request after disconnect must not hang")
+        .expect_err("a request after disconnect must fail");
+        assert!(
+            matches!(after, KafkaError::ConnectionClosed),
+            "expected ConnectionClosed, got {after:?}"
+        );
+    }
+
+    // --- fault injection: wrong correlation ids ---
+
+    /// A response whose correlation id matches no pending request must be
+    /// dropped without disturbing the requests that are waiting; the valid
+    /// responses still reach their own callers even when they arrive out of
+    /// order and after the stray frame.
+    #[tokio::test]
+    async fn mismatched_correlation_id_response_is_dropped_without_affecting_others() {
+        let (handle, server) = duplex_handle();
+        let broker = tokio::spawn(async move {
+            let mut framed = Framed::new(server, KafkaCodec::new());
+            let c1 = read_request_correlation_id(&mut framed).await;
+            let c2 = read_request_correlation_id(&mut framed).await;
+
+            // A frame nobody asked for: must be discarded.
+            send_response(&mut framed, 0x7FFF_0000, Bytes::from_static(&[0xEE])).await;
+            // Then the real responses, deliberately out of order.
+            send_response(&mut framed, c2, Bytes::from_static(&[0xBB])).await;
+            send_response(&mut framed, c1, Bytes::from_static(&[0xAA])).await;
+        });
+
+        let f1 = handle.send_request_frame(traditional_header(200), Bytes::new());
+        let f2 = handle.send_request_frame(traditional_header(201), Bytes::new());
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(f1, f2) })
+            .await
+            .expect("valid responses must not be blocked by a stray correlation id");
+
+        let (h1, b1) = r1.expect("request 200 must still get its response");
+        let (h2, b2) = r2.expect("request 201 must still get its response");
+        assert_eq!(h1.correlation_id(), 200);
+        assert_eq!(h2.correlation_id(), 201);
+        assert_eq!(b1, Bytes::from_static(&[0xAA]));
+        assert_eq!(b2, Bytes::from_static(&[0xBB]));
+
+        broker.await.expect("broker task");
+    }
+
+    /// If the broker answers with the wrong correlation id and nothing else,
+    /// the request must time out — the stray frame must never resolve the
+    /// waiting caller with another request's payload.
+    #[tokio::test]
+    async fn wrong_correlation_id_response_does_not_resolve_the_request() {
+        let (handle, server) = duplex_handle_with_timeout(Duration::from_millis(100));
+        let broker = tokio::spawn(async move {
+            let mut framed = Framed::new(server, KafkaCodec::new());
+            let corr_id = read_request_correlation_id(&mut framed).await;
+            send_response(
+                &mut framed,
+                corr_id.wrapping_add(1),
+                Bytes::from_static(&[0x55]),
+            )
+            .await;
+            // Hold the connection open so the only possible outcome is a
+            // timeout, not a disconnect error.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.send_request_frame(traditional_header(300), Bytes::new()),
+        )
+        .await
+        .expect("a wrong-correlation response must not hang the caller")
+        .expect_err("a wrong-correlation response must not resolve the request");
+        assert!(
+            matches!(err, KafkaError::RequestTimeout),
+            "expected RequestTimeout when only a mismatched response arrives, got {err:?}"
         );
 
         broker.await.expect("broker task");
