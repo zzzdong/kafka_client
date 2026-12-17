@@ -87,9 +87,18 @@ fn generate_message_file(msg: &ParsedMessage, output_dir: &Path) -> Result<()> {
     content.push_str("use bytes::Bytes;\n");
     content.push_str("use uuid::Uuid;\n\n");
 
+    // Kafka fetch responses may pack several record batches into one
+    // partition's `records` payload, so `FetchResponse.PartitionData.records`
+    // maps to `Option<Vec<RecordBatch>>` (all batches are decoded in order and
+    // invalid trailing/truncated bytes are rejected). `ProduceRequest` stays
+    // single-batch (a producer sends exactly one batch) and
+    // `FetchSnapshotResponse`/`ShareFetchResponse` keep `Option<RecordBatch>`
+    // /`RecordBatch`; only `FetchResponse` carries a multi-batch records field.
+    let multi_batch_records = msg.name == "FetchResponse";
+
     // Generate all inline structs first (Message only)
     for s in &msg.inline_structs {
-        generate_inline_struct_def(&mut content, s);
+        generate_inline_struct_def(&mut content, s, multi_batch_records);
         content.push('\n');
     }
 
@@ -127,8 +136,9 @@ fn generate_main_struct_def(content: &mut String, msg: &ParsedMessage) {
     }
     content.push_str(&format!("pub struct {} {{\n", msg.struct_name));
 
+    let multi_batch_records = msg.name == "FetchResponse";
     for field in &msg.fields {
-        generate_field(content, field);
+        generate_field(content, field, multi_batch_records);
     }
     content.push_str("}\n\n");
 
@@ -138,17 +148,31 @@ fn generate_main_struct_def(content: &mut String, msg: &ParsedMessage) {
 }
 
 /// Generate an inline struct definition (Message only)
-fn generate_inline_struct_def(content: &mut String, s: &InlineStructInfo) {
+fn generate_inline_struct_def(
+    content: &mut String,
+    s: &InlineStructInfo,
+    multi_batch_records: bool,
+) {
     content.push_str("#[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]\n");
     content.push_str(&format!("pub struct {} {{\n", s.struct_name));
     for field in &s.fields {
-        generate_field(content, field);
+        generate_field(content, field, multi_batch_records);
     }
     content.push_str("}\n\n");
 }
 
 /// Generate a field definition
-fn generate_field(content: &mut String, field: &ParsedField) {
+fn generate_field(content: &mut String, field: &ParsedField, multi_batch_records: bool) {
+    // `FetchResponse` may pack multiple record batches into the records payload
+    // of one partition (the wire format is a sequence of batches inside the
+    // bytes block). Every other `records` field stays single-batch; see the
+    // comment in `generate_message_file`.
+    let rust_type = if multi_batch_records && field.rust_type == "Option<RecordBatch>" {
+        "Option<Vec<RecordBatch>>".to_string()
+    } else {
+        field.rust_type.clone()
+    };
+
     if let Some(about) = &field.about {
         content.push_str(&format!("    /// {}\n", escape_doc_brackets(about)));
     }
@@ -167,7 +191,7 @@ fn generate_field(content: &mut String, field: &ParsedField) {
     }
 
     if let Some(def) = &field.default {
-        let default_expr = format_default_value(def, &field.rust_type);
+        let default_expr = format_default_value(def, &rust_type);
         attrs.push(format!("default = {}", default_expr));
     }
 
@@ -177,15 +201,12 @@ fn generate_field(content: &mut String, field: &ParsedField) {
 
     // bytes -> struct mapping: the wire format uses a bytes length prefix while
     // the actual type is a struct
-    if field.rust_type.contains("RecordBatch") {
+    if rust_type.contains("RecordBatch") {
         attrs.push("encoded_as_bytes".to_string());
     }
 
     content.push_str(&format!("    #[kafka({})]\n", attrs.join(", ")));
-    content.push_str(&format!(
-        "    pub {}: {},\n",
-        field.rust_name, field.rust_type
-    ));
+    content.push_str(&format!("    pub {}: {},\n", field.rust_name, rust_type));
 }
 
 /// Format a default value according to the Rust type
@@ -303,7 +324,7 @@ fn generate_struct_file(s: &ParsedStruct, output_dir: &Path) -> Result<()> {
     content.push_str(&format!("pub struct {} {{\n", s.struct_name));
 
     for field in &s.fields {
-        generate_field(&mut content, field);
+        generate_field(&mut content, field, false);
     }
 
     content.push_str("}\n");
@@ -420,6 +441,8 @@ fn parse_version_range(s: &str) -> (i16, i16) {
 #[cfg(test)]
 mod tests {
     use super::escape_doc_brackets;
+    use crate::{generate_api_module, parse_directory};
+    use std::fs;
 
     #[test]
     fn word_digit_brackets_become_code_spans() {
@@ -455,5 +478,65 @@ mod tests {
         ] {
             assert_eq!(escape_doc_brackets(text), text, "text: {text}");
         }
+    }
+
+    #[test]
+    fn only_fetch_response_records_maps_to_multi_batch_vec() {
+        let dir = tempfile::tempdir().unwrap();
+        // Minimal definitions capturing the records field of the fetch and
+        // produce paths. FetchResponse.PartitionData.records carries a sequence
+        // of batches; ProduceRequest.PartitionProduceData.records carries one.
+        let fetch = r#"{
+            "apiKey": 1, "type": "response", "name": "FetchResponse",
+            "validVersions": "4-18", "flexibleVersions": "12+",
+            "fields": [
+                { "name": "Responses", "type": "[]FetchableTopicResponse", "versions": "0+", "fields": [
+                    { "name": "Topic", "type": "string", "versions": "0-12" },
+                    { "name": "Partitions", "type": "[]PartitionData", "versions": "0+", "fields": [
+                        { "name": "PartitionIndex", "type": "int32", "versions": "0+" },
+                        { "name": "Records", "type": "records", "versions": "0+", "nullableVersions": "0+" }
+                    ]}
+                ]}
+            ]
+        }"#;
+        let produce = r#"{
+            "apiKey": 0, "type": "request", "name": "ProduceRequest",
+            "validVersions": "3-13", "flexibleVersions": "9+",
+            "fields": [
+                { "name": "TopicData", "type": "[]TopicProduceData", "versions": "0+", "fields": [
+                    { "name": "Name", "type": "string", "versions": "0-12" },
+                    { "name": "PartitionData", "type": "[]PartitionProduceData", "versions": "0+", "fields": [
+                        { "name": "Index", "type": "int32", "versions": "0+" },
+                        { "name": "Records", "type": "records", "versions": "0+", "nullableVersions": "0+" }
+                    ]}
+                ]}
+            ]
+        }"#;
+        fs::write(dir.path().join("FetchResponse.json"), fetch).unwrap();
+        fs::write(dir.path().join("ProduceRequest.json"), produce).unwrap();
+
+        let (messages, structs) = parse_directory(dir.path()).unwrap();
+        assert!(structs.is_empty());
+        let out = dir.path().join("api");
+        generate_api_module(&messages, &structs, &out).unwrap();
+
+        let fetch_generated = fs::read_to_string(out.join("fetch_response.rs")).unwrap();
+        assert!(
+            fetch_generated.contains(
+                "#[kafka(versions = \"0+\", nullable_versions = \"0+\", encoded_as_bytes)]\n    pub records: Option<Vec<RecordBatch>>,"
+            ),
+            "FetchResponse.PartitionData.records must be Option<Vec<RecordBatch>> with \
+             encoded_as_bytes:\n{fetch_generated}"
+        );
+
+        let produce_generated = fs::read_to_string(out.join("produce_request.rs")).unwrap();
+        assert!(
+            produce_generated.contains("pub records: Option<RecordBatch>,"),
+            "ProduceRequest records must stay single-batch:\n{produce_generated}"
+        );
+        assert!(
+            !produce_generated.contains("Option<Vec<RecordBatch>>"),
+            "the multi-batch mapping is specific to FetchResponse"
+        );
     }
 }

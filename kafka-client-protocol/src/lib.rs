@@ -1244,4 +1244,642 @@ mod tests {
         let decoded = PartitionSnapshot::decode(&mut buf.freeze(), 0).unwrap();
         assert_eq!(decoded, snapshot_classic);
     }
+
+    // ========================================================================
+    // H2: multi-batch `records` payloads (FetchResponse + derive support)
+    // ========================================================================
+
+    fn multi_batch_record(base_offset: i64, values: &[&str]) -> RecordBatch {
+        let mut batch = RecordBatch::new(base_offset);
+        for (index, value) in values.iter().enumerate() {
+            batch.add_record(
+                Record::new(index as i32, 0).with_value(Bytes::from(value.to_string())),
+            );
+        }
+        // Roundtrip through the wire format so the derived fields populated by
+        // `RecordBatch::decode` (`batch_length`, `crc`, record `length`) match
+        // what a decoded response contains and whole-struct equality holds.
+        let mut buf = BytesMut::new();
+        batch.encode(&mut buf, 0).unwrap();
+        let mut bytes = buf.freeze();
+        RecordBatch::decode(&mut bytes, 0).unwrap()
+    }
+
+    fn fetch_response_with_records(records: Option<Vec<RecordBatch>>) -> FetchResponse {
+        use crate::fetch_response::{EpochEndOffset, LeaderIdAndEpoch, SnapshotId};
+
+        FetchResponse {
+            throttle_time_ms: 0,
+            error_code: 0,
+            session_id: 0,
+            responses: vec![FetchableTopicResponse {
+                topic: "t".to_string(),
+                topic_id: uuid::Uuid::nil(),
+                partitions: vec![PartitionData {
+                    partition_index: 0,
+                    error_code: 0,
+                    high_watermark: 12,
+                    last_stable_offset: 12,
+                    // Protocol default: v4 responses omit this field and decode
+                    // it back to -1.
+                    log_start_offset: -1,
+                    diverging_epoch: EpochEndOffset {
+                        epoch: -1,
+                        end_offset: -1,
+                    },
+                    current_leader: LeaderIdAndEpoch {
+                        leader_id: -1,
+                        leader_epoch: -1,
+                    },
+                    snapshot_id: SnapshotId {
+                        end_offset: -1,
+                        epoch: -1,
+                    },
+                    aborted_transactions: Some(vec![]),
+                    preferred_read_replica: -1,
+                    records,
+                }],
+            }],
+            node_endpoints: vec![],
+        }
+    }
+
+    #[test]
+    fn fetch_response_decodes_every_record_batch_in_a_partition() {
+        let first = multi_batch_record(0, &["a", "b"]);
+        let second = multi_batch_record(2, &["c"]);
+        let third = multi_batch_record(3, &["d", "e"]);
+        let response =
+            fetch_response_with_records(Some(vec![first.clone(), second.clone(), third.clone()]));
+
+        for version in [4, 10, 11, 12, 17, 18] {
+            // v13+ replaces the topic name with the topic id on the wire; the
+            // skipped name field decodes to its default (`String::new()`).
+            let mut response = response.clone();
+            if version >= 13 {
+                response.responses[0].topic = String::new();
+            }
+            let flexible = FetchResponse::is_flexible_version(version);
+            let mut buf = BytesMut::new();
+            if flexible {
+                response.flexible_encode(&mut buf, version).unwrap();
+                assert_eq!(
+                    response.flexible_size(version),
+                    buf.len(),
+                    "v{version}: flexible size must match encoded length"
+                );
+            } else {
+                response.encode(&mut buf, version).unwrap();
+                assert_eq!(
+                    response.size(version),
+                    buf.len(),
+                    "v{version}: size must match encoded length"
+                );
+            }
+            let mut bytes = buf.freeze();
+            let decoded = if flexible {
+                FetchResponse::flexible_decode(&mut bytes, version).unwrap()
+            } else {
+                FetchResponse::decode(&mut bytes, version).unwrap()
+            };
+            assert!(bytes.is_empty(), "v{version}: trailing frame bytes");
+            assert_eq!(decoded, response, "v{version}: roundtrip");
+
+            let batches = decoded.responses[0].partitions[0]
+                .records
+                .as_ref()
+                .expect("records payload must be present");
+            assert_eq!(
+                batches.len(),
+                3,
+                "v{version}: every batch in the records payload must be decoded"
+            );
+            assert_eq!(
+                batches,
+                &vec![first.clone(), second.clone(), third.clone()],
+                "v{version}: batches must keep wire order and offsets"
+            );
+            let values: Vec<&[u8]> = batches
+                .iter()
+                .flat_map(|batch| batch.records.iter())
+                .map(|record| record.value.as_deref().unwrap_or_default())
+                .collect();
+            assert_eq!(
+                values,
+                vec![
+                    b"a".as_slice(),
+                    b"b".as_slice(),
+                    b"c".as_slice(),
+                    b"d".as_slice(),
+                    b"e".as_slice()
+                ],
+                "v{version}: record order"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_response_rejects_trailing_garbage_and_truncated_record_batches() {
+        let first = multi_batch_record(0, &["a", "b"]);
+        let second = multi_batch_record(2, &["c"]);
+        let payload_len = first.size(0) + second.size(0);
+        let response = fetch_response_with_records(Some(vec![first, second]));
+
+        // Classic FetchResponse v4: the records payload is the tail of the
+        // frame (records is the last field of the last partition), so the
+        // INT32 length prefix sits at `len - payload_len - 4`.
+        let mut encoded = BytesMut::new();
+        response.encode(&mut encoded, 4).unwrap();
+        assert_eq!(response.size(4), encoded.len());
+        let prefix_idx = encoded.len() - payload_len - 4;
+        assert_eq!(
+            i32::from_be_bytes(encoded[prefix_idx..prefix_idx + 4].try_into().unwrap()),
+            payload_len as i32,
+            "classic records payload must be the tail of the v4 frame"
+        );
+
+        // A trailing garbage byte inside the declared records payload is a
+        // ProtocolError, never silently dropped.
+        let mut with_garbage = encoded.clone();
+        with_garbage[prefix_idx..prefix_idx + 4]
+            .copy_from_slice(&((payload_len + 1) as i32).to_be_bytes());
+        with_garbage.extend_from_slice(&[0xAA]);
+        let err = FetchResponse::decode(&mut with_garbage.freeze(), 4)
+            .expect_err("trailing garbage in the records payload must be rejected");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // A truncated final batch (declared length matches the truncated
+        // payload) is also rejected instead of returning only the first batch.
+        let mut truncated = encoded.clone();
+        truncated.truncate(truncated.len() - 1);
+        truncated[prefix_idx..prefix_idx + 4]
+            .copy_from_slice(&((payload_len - 1) as i32).to_be_bytes());
+        let err = FetchResponse::decode(&mut truncated.freeze(), 4)
+            .expect_err("truncated trailing batch must be rejected");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // The intact frame still yields both batches.
+        let mut bytes = encoded.freeze();
+        let decoded = FetchResponse::decode(&mut bytes, 4).unwrap();
+        assert!(bytes.is_empty());
+        let batches = decoded.responses[0].partitions[0].records.as_ref().unwrap();
+        assert_eq!(batches.len(), 2);
+
+        // Flexible FetchResponse v12: the compact records payload is followed
+        // by three empty tagged-field sections — PartitionData,
+        // FetchableTopicResponse and FetchResponse each append their own
+        // (one zero byte each).
+        let mut flex = BytesMut::new();
+        response.flexible_encode(&mut flex, 12).unwrap();
+        assert_eq!(response.flexible_size(12), flex.len());
+        let prefix_len = kafka_client_protocol_core::varint_len(payload_len as u32 + 1);
+        let trailing_len = 3;
+        let payload_start = flex.len() - trailing_len - payload_len;
+        let tags = flex[payload_start + payload_len..].to_vec();
+        assert_eq!(tags, vec![0, 0, 0], "empty tagged-field sections");
+
+        // The intact compact frame decodes both batches.
+        let mut flex_bytes = flex.clone().freeze();
+        let decoded = FetchResponse::flexible_decode(&mut flex_bytes, 12).unwrap();
+        assert!(flex_bytes.is_empty());
+        assert_eq!(
+            decoded.responses[0].partitions[0]
+                .records
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let payload = flex[payload_start..payload_start + payload_len].to_vec();
+        let prefix_and_body = flex[..payload_start - prefix_len].to_vec();
+
+        // Compact trailing garbage inside the declared payload.
+        let mut flex_garbage = BytesMut::new();
+        flex_garbage.extend_from_slice(&prefix_and_body);
+        kafka_client_protocol_core::encode_unsigned_varint(
+            &mut flex_garbage,
+            payload_len as u32 + 2,
+        );
+        flex_garbage.extend_from_slice(&payload);
+        flex_garbage.extend_from_slice(&[0xAA]);
+        flex_garbage.extend_from_slice(&tags);
+        let err = FetchResponse::flexible_decode(&mut flex_garbage.freeze(), 12)
+            .expect_err("trailing garbage in a compact records payload must be rejected");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Compact truncated trailing batch (prefix = data_len + 1 = payload_len).
+        let mut flex_truncated = BytesMut::new();
+        flex_truncated.extend_from_slice(&prefix_and_body);
+        kafka_client_protocol_core::encode_unsigned_varint(&mut flex_truncated, payload_len as u32);
+        flex_truncated.extend_from_slice(&payload[..payload_len - 1]);
+        flex_truncated.extend_from_slice(&tags);
+        let err = FetchResponse::flexible_decode(&mut flex_truncated.freeze(), 12)
+            .expect_err("truncated trailing batch in a compact records payload must be rejected");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// `encoded_as_bytes` on `Option<Vec<RecordBatch>>` with an imported
+    /// element type.
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(valid_versions = "0-1", flexible_versions = "1+")]
+    struct MultiRecordsProbe {
+        #[kafka(versions = "0+", nullable_versions = "0+", encoded_as_bytes)]
+        records: Option<Vec<RecordBatch>>,
+    }
+
+    /// The same field with a path-qualified element type.
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(valid_versions = "0-1", flexible_versions = "1+")]
+    struct QualifiedMultiRecordsProbe {
+        #[kafka(versions = "0+", nullable_versions = "0+", encoded_as_bytes)]
+        records: Option<Vec<::kafka_client_protocol_core::RecordBatch>>,
+    }
+
+    #[test]
+    fn encoded_as_bytes_option_vec_roundtrips_and_matches_size() {
+        let first = multi_batch_record(0, &["a", "b"]);
+        let second = multi_batch_record(2, &["c"]);
+        let batches = vec![first.clone(), second.clone()];
+
+        for value in [
+            MultiRecordsProbe { records: None },
+            MultiRecordsProbe {
+                records: Some(batches.clone()),
+            },
+        ] {
+            for version in [0, 1] {
+                assert_size_matches_encoding(&value, version);
+            }
+        }
+
+        for value in [
+            QualifiedMultiRecordsProbe { records: None },
+            QualifiedMultiRecordsProbe {
+                records: Some(batches.clone()),
+            },
+        ] {
+            for version in [0, 1] {
+                assert_size_matches_encoding(&value, version);
+            }
+        }
+
+        // Wire format: the payload is the batches encoded back-to-back with no
+        // per-batch length prefix; only the outer bytes block is length-prefixed.
+        let value = MultiRecordsProbe {
+            records: Some(batches),
+        };
+        let payload_len = first.size(0) + second.size(0);
+        let mut expected_payload = BytesMut::new();
+        first.encode(&mut expected_payload, 0).unwrap();
+        second.encode(&mut expected_payload, 0).unwrap();
+        assert_eq!(expected_payload.len(), payload_len);
+
+        let mut classic = BytesMut::new();
+        value.encode(&mut classic, 0).unwrap();
+        assert_eq!(&classic[..4], &(payload_len as i32).to_be_bytes());
+        assert_eq!(
+            &classic[4..],
+            &expected_payload[..],
+            "classic: batches back-to-back behind a single INT32 length"
+        );
+
+        let mut flexible = BytesMut::new();
+        value.flexible_encode(&mut flexible, 1).unwrap();
+        let mut expected_flexible = BytesMut::new();
+        kafka_client_protocol_core::encode_unsigned_varint(
+            &mut expected_flexible,
+            payload_len as u32 + 1,
+        );
+        expected_flexible.extend_from_slice(&expected_payload);
+        expected_flexible.extend_from_slice(&[0x00]); // empty tagged-field section
+        assert_eq!(
+            &flexible[..],
+            &expected_flexible[..],
+            "flexible: batches back-to-back behind a single uvint(len+1)"
+        );
+    }
+
+    #[test]
+    fn encoded_as_bytes_option_vec_rejects_garbage_and_keeps_empty_semantics() {
+        let first = multi_batch_record(0, &["a"]);
+        let second = multi_batch_record(1, &["b"]);
+        let mut payload = BytesMut::new();
+        first.encode(&mut payload, 0).unwrap();
+        second.encode(&mut payload, 0).unwrap();
+        let payload = payload.freeze();
+
+        // Classic: trailing garbage inside the declared length.
+        let mut garbage = BytesMut::new();
+        garbage.extend_from_slice(&((payload.len() + 1) as i32).to_be_bytes());
+        garbage.extend_from_slice(&payload);
+        garbage.extend_from_slice(&[0xAA]);
+        let err = MultiRecordsProbe::decode(&mut garbage.freeze(), 0)
+            .expect_err("trailing garbage must be rejected");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Classic: truncated final batch with a matching declared length.
+        let mut truncated = BytesMut::new();
+        truncated.extend_from_slice(&((payload.len() - 1) as i32).to_be_bytes());
+        truncated.extend_from_slice(&payload[..payload.len() - 1]);
+        let err = MultiRecordsProbe::decode(&mut truncated.freeze(), 0)
+            .expect_err("truncated trailing batch must be rejected");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Flexible: trailing garbage inside the declared length.
+        let mut garbage_payload = payload.to_vec();
+        garbage_payload.push(0xAA);
+        let mut flex_garbage = BytesMut::new();
+        kafka_client_protocol_core::encode_unsigned_varint(
+            &mut flex_garbage,
+            garbage_payload.len() as u32 + 1,
+        );
+        flex_garbage.extend_from_slice(&garbage_payload);
+        flex_garbage.extend_from_slice(&[0x00]);
+        let err = MultiRecordsProbe::flexible_decode(&mut flex_garbage.freeze(), 1)
+            .expect_err("trailing garbage must be rejected in flexible format too");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Empty/null semantics are unchanged: the null marker (INT32 -1 /
+        // uvint 0) and a zero-length payload both decode to `None`.
+        let none = MultiRecordsProbe { records: None };
+        for mut bytes in [
+            Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            Bytes::from_static(&[0, 0, 0, 0]),
+        ] {
+            assert_eq!(MultiRecordsProbe::decode(&mut bytes, 0).unwrap(), none);
+        }
+        for mut bytes in [
+            Bytes::from_static(&[0x00, 0x00]),
+            Bytes::from_static(&[0x01, 0x00]),
+        ] {
+            assert_eq!(
+                MultiRecordsProbe::flexible_decode(&mut bytes, 1).unwrap(),
+                none
+            );
+        }
+
+        // `Some(vec![])` encodes as an empty payload (not null) and therefore
+        // decodes back as `None`, matching the historical single-batch
+        // len <= 0 -> None rule.
+        let empty = MultiRecordsProbe {
+            records: Some(vec![]),
+        };
+        let mut classic_empty = BytesMut::new();
+        empty.encode(&mut classic_empty, 0).unwrap();
+        assert_eq!(&classic_empty[..], &[0, 0, 0, 0]);
+        assert_eq!(
+            MultiRecordsProbe::decode(&mut classic_empty.freeze(), 0).unwrap(),
+            none
+        );
+        let mut flex_empty = BytesMut::new();
+        empty.flexible_encode(&mut flex_empty, 1).unwrap();
+        assert_eq!(&flex_empty[..], &[0x01, 0x00]);
+        assert_eq!(
+            MultiRecordsProbe::flexible_decode(&mut flex_empty.freeze(), 1).unwrap(),
+            none
+        );
+    }
+
+    /// A plain (non-`RecordBatch`) element type for the generic
+    /// `encoded_as_bytes + Option<Vec<T>>` derive path, with no
+    /// `nullable_versions` attribute (an `Option` field is nullable by default).
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(valid_versions = "0+", flexible_versions = "0+")]
+    struct MultiBytesElement {
+        #[kafka(versions = "0+")]
+        value: i32,
+    }
+
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(valid_versions = "0+", flexible_versions = "0+")]
+    struct GenericMultiBytesProbe {
+        #[kafka(versions = "0+", encoded_as_bytes)]
+        items: Option<Vec<MultiBytesElement>>,
+    }
+
+    #[test]
+    fn encoded_as_bytes_option_vec_works_for_generic_element_types() {
+        let items = vec![
+            MultiBytesElement { value: 1 },
+            MultiBytesElement { value: -2 },
+            MultiBytesElement { value: 3 },
+        ];
+        for value in [
+            GenericMultiBytesProbe { items: None },
+            GenericMultiBytesProbe {
+                items: Some(items.clone()),
+            },
+        ] {
+            assert_size_matches_encoding(&value, 0);
+        }
+
+        // Classic payload: 3 * 4 bytes back-to-back behind INT32 length 12.
+        let value = GenericMultiBytesProbe {
+            items: Some(items.clone()),
+        };
+        let mut classic = BytesMut::new();
+        value.encode(&mut classic, 0).unwrap();
+        assert_eq!(
+            &classic[..],
+            &[
+                0, 0, 0, 12, // bytes length
+                0, 0, 0, 1, // element 1
+                0xFF, 0xFF, 0xFF, 0xFE, // element -2
+                0, 0, 0, 3, // element 3
+            ]
+        );
+        let mut bytes = classic.freeze();
+        assert_eq!(
+            GenericMultiBytesProbe::decode(&mut bytes, 0).unwrap(),
+            value
+        );
+        assert!(bytes.is_empty());
+
+        // Flexible payload: each element uses its flexible encoding (4-byte
+        // value + its own empty tagged-field section = 5 bytes), so the payload
+        // is 15 bytes behind uvint(15 + 1), followed by the outer tagged
+        // section.
+        let mut flexible = BytesMut::new();
+        value.flexible_encode(&mut flexible, 0).unwrap();
+        assert_eq!(
+            &flexible[..],
+            &[
+                16, // uvint(15 + 1)
+                0, 0, 0, 1, 0x00, // element 1 + its empty tags
+                0xFF, 0xFF, 0xFF, 0xFE, 0x00, // element -2 + its empty tags
+                0, 0, 0, 3, 0x00, // element 3 + its empty tags
+                0x00, // outer empty tagged section
+            ]
+        );
+        let mut bytes = flexible.freeze();
+        assert_eq!(
+            GenericMultiBytesProbe::flexible_decode(&mut bytes, 0).unwrap(),
+            value
+        );
+        assert!(bytes.is_empty());
+
+        // A trailing garbage byte inside the bytes payload is rejected: the
+        // generic loop must not silently drop bytes that do not form an element.
+        let mut garbage = BytesMut::new();
+        garbage.extend_from_slice(&[0, 0, 0, 13]);
+        garbage.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0xAA]);
+        let err = GenericMultiBytesProbe::decode(&mut garbage.freeze(), 0)
+            .expect_err("trailing garbage must fail element decoding");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::InsufficientData { .. } | ProtocolError::InvalidData(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn share_fetch_records_stays_single_batch_and_empty_roundtrips() {
+        use crate::share_fetch_response::{
+            LeaderIdAndEpoch, PartitionData as SharePartitionData, ShareFetchResponse,
+            ShareFetchableTopicResponse,
+        };
+
+        let make_response = |records: Option<RecordBatch>| ShareFetchResponse {
+            throttle_time_ms: 0,
+            error_code: 0,
+            error_message: None,
+            acquisition_lock_timeout_ms: 1000,
+            responses: vec![ShareFetchableTopicResponse {
+                topic_id: uuid::Uuid::nil(),
+                partitions: vec![SharePartitionData {
+                    partition_index: 0,
+                    error_code: 0,
+                    error_message: None,
+                    acknowledge_error_code: 0,
+                    acknowledge_error_message: None,
+                    current_leader: LeaderIdAndEpoch {
+                        leader_id: -1,
+                        leader_epoch: -1,
+                    },
+                    records,
+                    acquired_records: vec![],
+                }],
+            }],
+            node_endpoints: vec![],
+        };
+
+        // `records` is a single-batch `Option<RecordBatch>` in ShareFetch v1-2
+        // (non-nullable there): a present batch works and the empty/default
+        // encoding still decodes to `None` as before.
+        for records in [None, Some(multi_batch_record(0, &["a"]))] {
+            let response = make_response(records);
+            for version in [1, 2] {
+                let mut buf = BytesMut::new();
+                response.flexible_encode(&mut buf, version).unwrap();
+                assert_eq!(response.flexible_size(version), buf.len());
+                let decoded = ShareFetchResponse::flexible_decode(&mut buf.freeze(), version)
+                    .expect("ShareFetchResponse must decode");
+                assert_eq!(decoded, response, "ShareFetch v{version}");
+            }
+        }
+    }
+
+    // ========================================================================
+    // M2: strict derive default parsing (all supported forms compile + apply)
+    // ========================================================================
+
+    /// Exercises every default-expression form supported by the derive. If any
+    /// of these were rejected (or silently mis-parsed) this would not compile
+    /// or `protocol_default()` would disagree.
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(valid_versions = "0-1", flexible_versions = "1+")]
+    struct DefaultFormsProbe {
+        #[kafka(versions = "0+", default = -1)]
+        negative: i32,
+        #[kafka(versions = "0+", default = 0x7fffffff)]
+        hex: i32,
+        #[kafka(versions = "0+", default = 9223372036854775807)]
+        big: i64,
+        #[kafka(versions = "0+", default = i64::MAX)]
+        max_const: i64,
+        #[kafka(versions = "0+", default = -2147483648)]
+        min_i32: i32,
+        #[kafka(versions = "0+", default = i32::MIN)]
+        min_const: i32,
+        #[kafka(versions = "0+", default = 1.5)]
+        float: f64,
+        #[kafka(versions = "0+", default = f64::MAX)]
+        float_max: f64,
+        #[kafka(versions = "0+", default = true)]
+        flag: bool,
+        #[kafka(versions = "0+", default = "")]
+        text: String,
+        #[kafka(versions = "0+", default = String::new())]
+        text_new: String,
+        #[kafka(versions = "0+", default = "abc")]
+        text_abc: String,
+        #[kafka(versions = "0+", default = -2)]
+        negative64: i64,
+        #[kafka(versions = "0+", default = None, nullable_versions = "0+")]
+        maybe: Option<String>,
+    }
+
+    #[test]
+    fn derive_defaults_cover_all_supported_forms() {
+        let defaults = DefaultFormsProbe::protocol_default();
+        assert_eq!(defaults.negative, -1);
+        assert_eq!(defaults.hex, i32::MAX);
+        assert_eq!(defaults.big, i64::MAX);
+        assert_eq!(defaults.max_const, i64::MAX);
+        assert_eq!(defaults.min_i32, i32::MIN);
+        assert_eq!(defaults.min_const, i32::MIN);
+        assert_eq!(defaults.float, 1.5);
+        assert_eq!(defaults.float_max, f64::MAX);
+        assert!(defaults.flag);
+        assert_eq!(defaults.text, "");
+        assert_eq!(defaults.text_new, "");
+        assert_eq!(defaults.text_abc, "abc");
+        assert_eq!(defaults.negative64, -2);
+        assert_eq!(defaults.maybe, None);
+    }
 }

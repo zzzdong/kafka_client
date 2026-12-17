@@ -42,10 +42,11 @@ use crate::consumer::read_committed::BatchDisposition;
 use crate::consumer::types::{FetchOutcome, FetchParams, FetchRequestTask};
 use crate::error::{KafkaError, Result};
 use crate::protocol::api::fetch_request::{ForgottenTopic, ReplicaState};
+use crate::protocol::api::fetch_response::AbortedTransaction;
 use crate::protocol::{
     FetchPartition, FetchRequest, FetchResponse, FetchTopic, FetchableTopicResponse, PartitionData,
 };
-use kafka_client_protocol::KafkaErrorCode;
+use kafka_client_protocol::{KafkaErrorCode, RecordBatch};
 
 /// Base delay for fetch error backoff (doubles per consecutive failure).
 const FETCH_RETRY_BASE: Duration = Duration::from_millis(100);
@@ -726,91 +727,28 @@ impl Fetcher {
     }
 
     /// Apply a successful partition payload: aborted-transaction metadata,
-    /// control/aborted/empty batch handling and bounded cursor buffering.
+    /// control/aborted/empty batch handling and bounded cursor buffering for
+    /// every record batch in wire order.
     fn handle_partition_data(
         &mut self,
         topic: &str,
         partition_data: PartitionData,
         positions: &mut Positions,
     ) {
-        let partition = partition_data.partition_index;
-        self.state.filter_mut().observe_aborted(
+        let PartitionData {
+            partition_index,
+            aborted_transactions,
+            records,
+            ..
+        } = partition_data;
+        apply_partition_records(
+            &mut self.state,
             topic,
-            partition,
-            partition_data.aborted_transactions.as_deref(),
+            partition_index,
+            aborted_transactions.as_deref(),
+            records,
+            positions,
         );
-
-        let Some(batch) = partition_data.records else {
-            // Empty fetch (long poll returned after max_wait).
-            return;
-        };
-
-        let Some(fetch_offset) = positions.next_offset(topic, partition) else {
-            debug!("Ignoring fetch batch for {topic}/{partition}: no fetch position");
-            return;
-        };
-
-        // Control/aborted/empty batches, invalid headers and a full buffer are
-        // decided by the pure `plan_batch` helper (unit tested in fetch_state).
-        let disposition = self.state.filter_mut().classify(topic, partition, &batch);
-        let queue_full = self.state.batch_queue_full(topic, partition);
-        match plan_batch(&batch, fetch_offset, disposition, queue_full) {
-            BatchPlan::InvalidHeader { next_offset } => {
-                warn!(
-                    "Ignoring fetch batch for {topic}/{partition} with invalid header (base_offset={}, last_offset_delta={}); advancing to {next_offset}",
-                    batch.base_offset, batch.last_offset_delta
-                );
-                positions.set_next(topic, partition, next_offset);
-            }
-            BatchPlan::Advance { next_offset } => {
-                match disposition {
-                    BatchDisposition::Control => debug!(
-                        "Skipping transaction control batch for {topic}/{partition} at offset {}",
-                        batch.base_offset
-                    ),
-                    BatchDisposition::Aborted => debug!(
-                        "Filtering aborted transaction batch for {topic}/{partition} at offset {}..{}",
-                        batch.base_offset, next_offset
-                    ),
-                    BatchDisposition::Deliver => debug!(
-                        "Skipping empty record batch for {topic}/{partition} at offset {}..{}",
-                        batch.base_offset, next_offset
-                    ),
-                }
-                positions.set_next(topic, partition, next_offset);
-            }
-            BatchPlan::Buffer {
-                min_offset,
-                next_offset,
-            } => {
-                if !self.state.push_batch(topic, partition, batch, min_offset) {
-                    // `plan_batch` checked `batch_queue_full`, so this should
-                    // only be reachable on a logic error; keep the position so
-                    // the batch is re-fetched rather than lost.
-                    warn!(
-                        "Buffered batch queue unexpectedly full for {topic}/{partition}; keeping fetch offset {fetch_offset}"
-                    );
-                    return;
-                }
-                self.state.clear_stalled_partition(topic, partition);
-                positions.set_next(topic, partition, next_offset);
-            }
-            BatchPlan::Defer => {
-                // The per-partition buffer already holds two batches. Do not
-                // advance the fetch position: it stays at the batch's start
-                // (which is also what the broker session knows), so the broker
-                // re-sends the batch after the application drains a slot.
-                debug!(
-                    "Buffered batch queue full for {topic}/{partition}; keeping fetch offset {fetch_offset} so the batch is refetched"
-                );
-            }
-            BatchPlan::Ignore => {
-                debug!(
-                    "Ignoring fetch batch for {topic}/{partition} at offset {} (outside fetch offset {fetch_offset})",
-                    batch.base_offset
-                );
-            }
-        }
     }
 
     /// Apply Kafka's per-partition fetch error semantics.
@@ -1040,6 +978,130 @@ impl Fetcher {
                 Ok(Ok(())) => debug!("Fetch manager stopped"),
                 Ok(Err(e)) => warn!("Fetch manager task failed: {e}"),
                 Err(_) => warn!("Fetch manager did not stop within the shutdown timeout"),
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Request-building helpers (wire defaults)
+// ===========================================================================
+
+/// Apply a successful partition payload: aborted-transaction metadata, then
+/// every record batch in wire order.
+///
+/// A Kafka fetch response may pack several record batches into one partition's
+/// `records` payload; all of them must be processed so none is silently
+/// dropped. Batches are handled in order and each advances the fetch position
+/// as it is consumed:
+///
+/// * control/aborted/empty batches, invalid headers and stale batches follow
+///   the same [`plan_batch`] rules as a single-batch response (the transaction
+///   filter is classified in fetch order, so abort/commit markers across
+///   batches take effect in the right order);
+/// * a batch that is [`BatchPlan::Buffer`]ed advances the fetch position to its
+///   end and is buffered for delivery;
+/// * if the per-partition buffer is full ([`BatchPlan::Defer`]), processing
+///   stops immediately: the fetch position is left at that batch's start (the
+///   broker session sees the same offset) so the next fetch re-sends that
+///   batch *and every batch after it*. Later batches in the same response are
+///   not consumed, so nothing is dropped and their control/aborted markers are
+///   applied when they are re-fetched.
+///
+/// The partition's aborted-transaction list from the response is observed
+/// before any batch is classified (unchanged from the single-batch path).
+fn apply_partition_records(
+    state: &mut FetchState,
+    topic: &str,
+    partition: i32,
+    aborted_transactions: Option<&[AbortedTransaction]>,
+    records: Option<Vec<RecordBatch>>,
+    positions: &mut Positions,
+) {
+    state
+        .filter_mut()
+        .observe_aborted(topic, partition, aborted_transactions);
+
+    let Some(batches) = records else {
+        // Empty fetch (long poll returned after max_wait).
+        return;
+    };
+    if batches.is_empty() {
+        return;
+    }
+
+    if positions.next_offset(topic, partition).is_none() {
+        debug!("Ignoring fetch batches for {topic}/{partition}: no fetch position");
+        return;
+    }
+
+    for batch in batches {
+        // Re-read the position: earlier batches in this response advance it.
+        let Some(fetch_offset) = positions.next_offset(topic, partition) else {
+            debug!("Ignoring remaining fetch batches for {topic}/{partition}: no fetch position");
+            return;
+        };
+
+        // Control/aborted/empty batches, invalid headers and a full buffer are
+        // decided by the pure `plan_batch` helper (unit tested in fetch_state).
+        let disposition = state.filter_mut().classify(topic, partition, &batch);
+        let queue_full = state.batch_queue_full(topic, partition);
+        match plan_batch(&batch, fetch_offset, disposition, queue_full) {
+            BatchPlan::InvalidHeader { next_offset } => {
+                warn!(
+                    "Ignoring fetch batch for {topic}/{partition} with invalid header (base_offset={}, last_offset_delta={}); advancing to {next_offset}",
+                    batch.base_offset, batch.last_offset_delta
+                );
+                positions.set_next(topic, partition, next_offset);
+            }
+            BatchPlan::Advance { next_offset } => {
+                match disposition {
+                    BatchDisposition::Control => debug!(
+                        "Skipping transaction control batch for {topic}/{partition} at offset {}",
+                        batch.base_offset
+                    ),
+                    BatchDisposition::Aborted => debug!(
+                        "Filtering aborted transaction batch for {topic}/{partition} at offset {}..{}",
+                        batch.base_offset, next_offset
+                    ),
+                    BatchDisposition::Deliver => debug!(
+                        "Skipping empty record batch for {topic}/{partition} at offset {}..{}",
+                        batch.base_offset, next_offset
+                    ),
+                }
+                positions.set_next(topic, partition, next_offset);
+            }
+            BatchPlan::Buffer {
+                min_offset,
+                next_offset,
+            } => {
+                if !state.push_batch(topic, partition, batch, min_offset) {
+                    // `plan_batch` checked `batch_queue_full`, so this should
+                    // only be reachable on a logic error; keep the position so
+                    // the batch is re-fetched rather than lost.
+                    warn!(
+                        "Buffered batch queue unexpectedly full for {topic}/{partition}; keeping fetch offset {fetch_offset}"
+                    );
+                    return;
+                }
+                state.clear_stalled_partition(topic, partition);
+                positions.set_next(topic, partition, next_offset);
+            }
+            BatchPlan::Defer => {
+                // The per-partition buffer already holds two batches. Do not
+                // advance the fetch position: it stays at this batch's start
+                // (which is also what the broker session knows), so the next
+                // fetch re-sends this batch and every batch after it.
+                debug!(
+                    "Buffered batch queue full for {topic}/{partition}; keeping fetch offset {fetch_offset} so the batch and all following batches are refetched"
+                );
+                return;
+            }
+            BatchPlan::Ignore => {
+                debug!(
+                    "Ignoring fetch batch for {topic}/{partition} at offset {} (outside fetch offset {fetch_offset})",
+                    batch.base_offset
+                );
             }
         }
     }
@@ -1282,8 +1344,12 @@ fn spawn_broker_fetch_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consumer::config::IsolationLevel;
     use crate::consumer::fetch_session::{INITIAL_EPOCH, NO_SESSION_ID, SessionKind};
+    use crate::protocol_core::record_batch::attributes::{CONTROL_BATCH, TRANSACTIONAL};
     use bytes::Buf;
+    use bytes::Bytes;
+    use kafka_client_protocol::Record;
 
     fn test_params() -> FetchParams {
         FetchParams {
@@ -1594,5 +1660,244 @@ mod tests {
         let error = top_level_fetch_error(KafkaErrorCode::UNSUPPORTED_VERSION);
         assert!(error.to_string().contains("UNSUPPORTED_VERSION"));
         assert!(error.to_string().contains("'fetch'"));
+    }
+
+    // ==================================================================
+    // H2: multi-batch partition payloads in `handle_partition_data`
+    // ==================================================================
+
+    fn record_batch(base_offset: i64, values: &[&str]) -> RecordBatch {
+        let mut batch = RecordBatch::new(base_offset);
+        for (index, value) in values.iter().enumerate() {
+            batch.add_record(
+                Record::new(index as i32, 0).with_value(Bytes::from(value.to_string())),
+            );
+        }
+        batch
+    }
+
+    fn txn_batch(base_offset: i64, producer_id: i64, values: &[&str]) -> RecordBatch {
+        let mut batch = record_batch(base_offset, values);
+        batch.producer_id = producer_id;
+        batch.producer_epoch = 0;
+        batch.attributes |= TRANSACTIONAL;
+        batch
+    }
+
+    fn control_batch(base_offset: i64, producer_id: i64, record_type: i16) -> RecordBatch {
+        let mut key = Vec::with_capacity(4);
+        key.extend_from_slice(&0i16.to_be_bytes()); // control record version
+        key.extend_from_slice(&record_type.to_be_bytes());
+        let mut batch = RecordBatch::new(base_offset);
+        batch.producer_id = producer_id;
+        batch.producer_epoch = 0;
+        batch.attributes |= TRANSACTIONAL | CONTROL_BATCH;
+        batch.add_record(
+            Record::new(0, 0)
+                .with_key(Bytes::from(key))
+                .with_value(Bytes::from(vec![0u8; 6])),
+        );
+        batch
+    }
+
+    /// Drain the buffered records as `(offset, value)` pairs.
+    fn delivered(state: &mut FetchState, max_records: usize) -> Vec<(i64, String)> {
+        state
+            .take(max_records)
+            .into_iter()
+            .map(|record| {
+                (
+                    record.offset,
+                    record
+                        .value
+                        .map(|value| String::from_utf8_lossy(&value).into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multi_batch_partition_payload_delivers_every_batch_in_order() {
+        let mut state = FetchState::new(IsolationLevel::ReadUncommitted);
+        let mut positions = Positions::new();
+        positions.set_position("t", 0, 0);
+
+        // A missing records payload and an empty batch list are no-ops.
+        apply_partition_records(&mut state, "t", 0, None, None, &mut positions);
+        apply_partition_records(&mut state, "t", 0, None, Some(vec![]), &mut positions);
+        assert_eq!(positions.next_offset("t", 0), Some(0));
+        assert!(!state.has_buffered());
+
+        // One response carrying two contiguous batches for one partition (the
+        // per-partition buffer holds at most two batches; see the queue-full
+        // test for larger responses).
+        let batches = vec![record_batch(0, &["a", "b"]), record_batch(2, &["c"])];
+        apply_partition_records(&mut state, "t", 0, None, Some(batches), &mut positions);
+
+        assert_eq!(
+            positions.next_offset("t", 0),
+            Some(3),
+            "the fetch position must advance past the last batch, not just the first"
+        );
+        assert_eq!(
+            delivered(&mut state, 10),
+            vec![
+                (0, "a".to_string()),
+                (1, "b".to_string()),
+                (2, "c".to_string()),
+            ],
+            "every batch must be delivered in wire/offset order"
+        );
+        assert!(!state.has_buffered());
+
+        // The next response continues seamlessly with two more batches.
+        let batches = vec![record_batch(3, &["d", "e"]), record_batch(5, &["f"])];
+        apply_partition_records(&mut state, "t", 0, None, Some(batches), &mut positions);
+        assert_eq!(positions.next_offset("t", 0), Some(6));
+        assert_eq!(
+            delivered(&mut state, 10),
+            vec![
+                (3, "d".to_string()),
+                (4, "e".to_string()),
+                (5, "f".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_batch_control_aborted_and_empty_batches_advance_in_order() {
+        let mut state = FetchState::new(IsolationLevel::ReadCommitted);
+        let mut positions = Positions::new();
+        positions.set_position("t", 0, 0);
+
+        let aborted = [AbortedTransaction {
+            producer_id: 7,
+            first_offset: 2,
+        }];
+        // Empty batch occupying offsets 6..=7.
+        let mut empty = RecordBatch::new(6);
+        empty.last_offset_delta = 1;
+        let batches = vec![
+            record_batch(0, &["a", "b"]), // 0..=1 deliver
+            txn_batch(2, 7, &["x", "y"]), // 2..=3 aborted by the reported range
+            control_batch(4, 7, 0),       // abort marker at 4 ends the range
+            txn_batch(5, 7, &["d"]),      // 5 deliver (new transaction after marker)
+            empty,                        // 6..=7 empty batch: advance only
+        ];
+        apply_partition_records(
+            &mut state,
+            "t",
+            0,
+            Some(&aborted),
+            Some(batches),
+            &mut positions,
+        );
+
+        assert_eq!(
+            positions.next_offset("t", 0),
+            Some(8),
+            "control/aborted/empty batches across the response must all advance the position"
+        );
+        assert_eq!(
+            delivered(&mut state, 10),
+            vec![
+                (0, "a".to_string()),
+                (1, "b".to_string()),
+                (5, "d".to_string()),
+            ],
+            "only visible batches are delivered; control/aborted/empty ones are skipped"
+        );
+    }
+
+    #[test]
+    fn queue_full_defers_remaining_batches_without_dropping_or_advancing() {
+        let mut state = FetchState::new(IsolationLevel::ReadUncommitted);
+        let mut positions = Positions::new();
+        positions.set_position("t", 0, 0);
+
+        // Four batches in one response; only the first two fit in the
+        // per-partition buffer (MAX_BUFFERED_BATCHES_PER_PARTITION == 2).
+        let first_response = Some(vec![
+            record_batch(0, &["a", "b"]),
+            record_batch(2, &["c", "d"]),
+            record_batch(4, &["e", "f"]),
+            record_batch(6, &["g"]),
+        ]);
+        apply_partition_records(&mut state, "t", 0, None, first_response, &mut positions);
+
+        assert_eq!(
+            positions.next_offset("t", 0),
+            Some(4),
+            "when the third batch is deferred the fetch offset must stay at its start \
+             so it and every later batch are re-fetched"
+        );
+        assert!(state.batch_queue_full("t", 0));
+        assert_eq!(
+            delivered(&mut state, 10),
+            vec![
+                (0, "a".to_string()),
+                (1, "b".to_string()),
+                (2, "c".to_string()),
+                (3, "d".to_string()),
+            ],
+            "only the batches that fit are buffered"
+        );
+        assert_eq!(
+            positions.next_offset("t", 0),
+            Some(4),
+            "draining the buffer must not move the fetch position"
+        );
+        assert!(!state.has_buffered());
+
+        // The next fetch from offset 4 re-sends the deferred batch and the one
+        // after it; both are delivered, so nothing was dropped.
+        let second_response = Some(vec![record_batch(4, &["e", "f"]), record_batch(6, &["g"])]);
+        apply_partition_records(&mut state, "t", 0, None, second_response, &mut positions);
+        assert_eq!(positions.next_offset("t", 0), Some(7));
+        assert_eq!(
+            delivered(&mut state, 10),
+            vec![
+                (4, "e".to_string()),
+                (5, "f".to_string()),
+                (6, "g".to_string()),
+            ],
+            "the deferred and following batches must be delivered after the refetch"
+        );
+    }
+
+    #[test]
+    fn multi_batch_respects_fetch_offset_and_invalid_headers() {
+        let mut state = FetchState::new(IsolationLevel::ReadUncommitted);
+        let mut positions = Positions::new();
+
+        // Fetch position in the middle of the first batch: records below the
+        // position are skipped while the rest of that batch and the later
+        // batches are delivered in order.
+        positions.set_position("t", 0, 1);
+        let batches = vec![
+            record_batch(0, &["a", "b"]), // offsets 0,1 -> only 1 is delivered
+            record_batch(2, &["c"]),
+        ];
+        apply_partition_records(&mut state, "t", 0, None, Some(batches), &mut positions);
+        assert_eq!(positions.next_offset("t", 0), Some(3));
+        assert_eq!(
+            delivered(&mut state, 10),
+            vec![(1, "b".to_string()), (2, "c".to_string()),]
+        );
+
+        // A stale batch entirely before the position is ignored; an invalid
+        // header advances by one and later batches still get through.
+        positions.set_position("t", 0, 10);
+        let mut invalid = record_batch(10, &["bad"]);
+        invalid.last_offset_delta = -1;
+        let batches = vec![
+            record_batch(0, &["stale"]), // stale: ignored
+            invalid,                     // invalid header: 10 -> 11
+            record_batch(11, &["ok"]),   // delivered at 11
+        ];
+        apply_partition_records(&mut state, "t", 0, None, Some(batches), &mut positions);
+        assert_eq!(positions.next_offset("t", 0), Some(12));
+        assert_eq!(delivered(&mut state, 10), vec![(11, "ok".to_string())]);
     }
 }

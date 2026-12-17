@@ -1,4 +1,5 @@
 // src/version_range.rs
+use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::fmt;
@@ -17,35 +18,53 @@ pub enum VersionRange {
 }
 
 impl VersionRange {
-    /// Parse a version range from a string
-    pub fn parse(s: &str) -> Self {
+    /// Parse a version range from a Kafka-style version string.
+    ///
+    /// Accepted forms (surrounding whitespace ignored):
+    /// - `""`, `"none"`, `"all"` or `"0+"` — all versions;
+    /// - `"N"` — exactly version `N`;
+    /// - `"N-M"` — the inclusive range `N..=M` (requires `N <= M`);
+    /// - `"N+"` — every version from `N` onward.
+    ///
+    /// Malformed input is an error instead of silently falling back to "all
+    /// versions": non-numeric digits, empty segments (`"-1"`, `"1-"`),
+    /// multiple separators (`"1-2-3"`, `"1--2"`), a start greater than the
+    /// end (`"9-2"`), negative numbers and values outside `i16`.
+    pub fn try_parse(s: &str) -> syn::Result<Self> {
         let s = s.trim();
 
-        // Empty string or "0+" means all versions
+        // Empty string, "none", "all" and "0+" all mean every version.
         if s.is_empty() || s == "0+" || s == "none" || s == "all" {
-            return VersionRange::All;
+            return Ok(VersionRange::All);
         }
 
-        // Version range "0-12"
-        if let Some(idx) = s.find('-')
-            && let (Ok(start), Ok(end)) = (s[..idx].parse::<i16>(), s[idx + 1..].parse::<i16>())
-        {
-            return VersionRange::Range(start, end);
+        // Closed range "0-12". A '-' can only appear as the single separator:
+        // negative versions and repeated separators are rejected.
+        if s.contains('-') {
+            let parts: Vec<&str> = s.split('-').collect();
+            if parts.len() != 2 {
+                return Err(version_error(format!(
+                    "invalid version range {s:?}: expected a single `start-end` separator"
+                )));
+            }
+            let start = parse_version_component(parts[0], s)?;
+            let end = parse_version_component(parts[1], s)?;
+            if start > end {
+                return Err(version_error(format!(
+                    "invalid version range {s:?}: start {start} is greater than end {end}"
+                )));
+            }
+            return Ok(VersionRange::Range(start, end));
         }
 
-        // Open-ended version "3+"
-        if let Some(stripped) = s.strip_suffix('+')
-            && let Ok(start) = stripped.parse::<i16>()
-        {
-            return VersionRange::From(start);
+        // Open-ended version "3+".
+        if let Some(stripped) = s.strip_suffix('+') {
+            let start = parse_version_component(stripped, s)?;
+            return Ok(VersionRange::From(start));
         }
 
-        // Single version
-        if let Ok(v) = s.parse::<i16>() {
-            return VersionRange::Exact(v);
-        }
-
-        VersionRange::All
+        // Single version.
+        Ok(VersionRange::Exact(parse_version_component(s, s)?))
     }
 
     /// Check whether a version is within the range
@@ -90,6 +109,29 @@ impl VersionRange {
     }
 }
 
+fn version_error(message: impl Into<String>) -> syn::Error {
+    syn::Error::new(Span::call_site(), message.into())
+}
+
+/// Parse one non-negative version number (`0..=i16::MAX`) inside `whole`.
+fn parse_version_component(part: &str, whole: &str) -> syn::Result<i16> {
+    if part.is_empty() {
+        return Err(version_error(format!(
+            "invalid version range {whole:?}: empty version segment"
+        )));
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(version_error(format!(
+            "invalid version range {whole:?}: version {part:?} is not a non-negative integer"
+        )));
+    }
+    part.parse::<i16>().map_err(|_| {
+        version_error(format!(
+            "invalid version range {whole:?}: version {part:?} is out of range (0..=32767)"
+        ))
+    })
+}
+
 impl fmt::Display for VersionRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -105,15 +147,59 @@ impl fmt::Display for VersionRange {
 mod tests {
     use super::*;
 
+    fn parse(s: &str) -> VersionRange {
+        VersionRange::try_parse(s).unwrap_or_else(|e| panic!("{s:?} must parse: {e}"))
+    }
+
     #[test]
     fn test_parse_version_range() {
-        assert_eq!(VersionRange::parse("0"), VersionRange::Exact(0));
-        assert_eq!(VersionRange::parse("5"), VersionRange::Exact(5));
-        assert_eq!(VersionRange::parse("0-12"), VersionRange::Range(0, 12));
-        assert_eq!(VersionRange::parse("4+"), VersionRange::From(4));
-        assert_eq!(VersionRange::parse("0+"), VersionRange::All);
-        assert_eq!(VersionRange::parse(""), VersionRange::All);
-        assert_eq!(VersionRange::parse("none"), VersionRange::All);
+        assert_eq!(parse("0"), VersionRange::Exact(0));
+        assert_eq!(parse("5"), VersionRange::Exact(5));
+        assert_eq!(parse(" 5 "), VersionRange::Exact(5));
+        assert_eq!(parse("0-12"), VersionRange::Range(0, 12));
+        assert_eq!(parse("0-0"), VersionRange::Range(0, 0));
+        assert_eq!(parse("4+"), VersionRange::From(4));
+        assert_eq!(parse("0+"), VersionRange::All);
+        assert_eq!(parse(""), VersionRange::All);
+        assert_eq!(parse("  "), VersionRange::All);
+        assert_eq!(parse("none"), VersionRange::All);
+        assert_eq!(parse("all"), VersionRange::All);
+        assert_eq!(parse("32767"), VersionRange::Exact(i16::MAX));
+        assert_eq!(parse("32767+"), VersionRange::From(i16::MAX));
+    }
+
+    #[test]
+    fn malformed_version_ranges_are_rejected() {
+        // Never silently fall back to "all versions": every one of these would
+        // otherwise make a field apply to versions it does not support.
+        for bad in [
+            "2-9x",    // trailing junk
+            "x2-9",    // leading junk
+            "abc",     // not a number
+            "1-2-3",   // multiple '-'
+            "1--2",    // negative end
+            "-1",      // negative exact / empty start
+            "1-",      // empty end
+            "0-",      // empty end
+            "-0",      // empty start
+            "+",       // empty open range
+            "0++",     // repeated '+'
+            "1+-2",    // '-' inside an open range
+            "9-2",     // start > end
+            "5-4",     // start > end
+            "32768",   // out of i16 range
+            "0-32768", // out of i16 range
+            "1e2",     // not a plain integer
+            "1.0",     // not an integer
+            "1 2",     // embedded whitespace
+            "1 - 2",   // spaces inside a range
+            "ALL",     // only lowercase keywords are accepted
+        ] {
+            assert!(
+                VersionRange::try_parse(bad).is_err(),
+                "{bad:?} must be rejected instead of falling back to all versions"
+            );
+        }
     }
 
     #[test]

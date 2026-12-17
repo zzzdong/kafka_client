@@ -216,21 +216,24 @@ fn generate_option_some_nullable_size(
         (OptionInner::Bytes, false) => {
             quote! { total += nullable_bytes_size(&self.#field_name); }
         }
-        (OptionInner::EncodedAsBytes(_), true) => quote! {
-            {
-                let payload = ::kafka_client_protocol_core::Message::flexible_size(
-                    self.#field_name.as_ref().unwrap(),
-                    version,
-                );
-                total += varint_len_usize(payload.saturating_add(1)) + payload;
+        (OptionInner::EncodedAsBytes(inner), true) => {
+            let payload = generate_encoded_as_bytes_payload_size(field_name, inner, true);
+            quote! {
+                {
+                    #payload
+                    total += varint_len_usize(payload.saturating_add(1)) + payload;
+                }
             }
-        },
-        (OptionInner::EncodedAsBytes(_), false) => quote! {
-            total += 4 + ::kafka_client_protocol_core::Message::size(
-                self.#field_name.as_ref().unwrap(),
-                version,
-            );
-        },
+        }
+        (OptionInner::EncodedAsBytes(inner), false) => {
+            let payload = generate_encoded_as_bytes_payload_size(field_name, inner, false);
+            quote! {
+                {
+                    #payload
+                    total += 4 + payload;
+                }
+            }
+        }
         (OptionInner::Struct(inner_ty), true) => quote! {
             total += 1 + <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_size(
                 self.#field_name.as_ref().unwrap(),
@@ -290,21 +293,24 @@ fn generate_option_some_raw_size(
         (OptionInner::Bytes, false) => {
             quote! { total += bytes_size(self.#field_name.as_ref().unwrap()); }
         }
-        (OptionInner::EncodedAsBytes(inner_ty), true) => quote! {
-            {
-                let payload = <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_size(
-                    self.#field_name.as_ref().unwrap(),
-                    version,
-                );
-                total += varint_len_usize(payload.saturating_add(1)) + payload;
+        (OptionInner::EncodedAsBytes(inner_ty), true) => {
+            let payload = generate_encoded_as_bytes_payload_size(field_name, inner_ty, true);
+            quote! {
+                {
+                    #payload
+                    total += varint_len_usize(payload.saturating_add(1)) + payload;
+                }
             }
-        },
-        (OptionInner::EncodedAsBytes(inner_ty), false) => quote! {
-            total += 4 + <#inner_ty as ::kafka_client_protocol_core::Message>::size(
-                self.#field_name.as_ref().unwrap(),
-                version,
-            );
-        },
+        }
+        (OptionInner::EncodedAsBytes(inner_ty), false) => {
+            let payload = generate_encoded_as_bytes_payload_size(field_name, inner_ty, false);
+            quote! {
+                {
+                    #payload
+                    total += 4 + payload;
+                }
+            }
+        }
         (OptionInner::Struct(inner_ty) | OptionInner::Scalar(inner_ty), true) => quote! {
             total += <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_size(
                 self.#field_name.as_ref().unwrap(),
@@ -366,15 +372,15 @@ fn generate_tagged_field_size(field: &FieldInfo) -> TokenStream {
             },
             OptionInner::String => quote! { compact_nullable_string_size(&self.#name) },
             OptionInner::Bytes => quote! { compact_nullable_bytes_size(&self.#name) },
-            OptionInner::EncodedAsBytes(inner_ty) => quote! {
-                {
-                    let payload = <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_size(
-                        self.#name.as_ref().unwrap(),
-                        version,
-                    );
-                    varint_len_usize(payload.saturating_add(1)) + payload
+            OptionInner::EncodedAsBytes(inner_ty) => {
+                let payload = generate_encoded_as_bytes_payload_size(name, &inner_ty, true);
+                quote! {
+                    {
+                        #payload
+                        varint_len_usize(payload.saturating_add(1)) + payload
+                    }
                 }
-            },
+            }
             OptionInner::Struct(inner_ty) => quote! {
                 1 + <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_size(
                     self.#name.as_ref().unwrap(),
@@ -404,4 +410,53 @@ fn generate_tagged_field_size(field: &FieldInfo) -> TokenStream {
     }
 
     quote! { self.#name.flexible_size(version) }
+}
+
+/// Size of the payload bytes of an `Option<encoded_as_bytes>` `Some` variant,
+/// matching `encode::generate_encoded_as_bytes_payload` one-to-one.
+///
+/// For `Option<Vec<T>>` this is the sum of all element sizes (the payload is
+/// the elements encoded back-to-back); for `Option<T>` it is the single
+/// element's size.
+fn generate_encoded_as_bytes_payload_size(
+    field_name: &syn::Ident,
+    inner: &syn::Type,
+    flexible: bool,
+) -> TokenStream {
+    if let Some(elem) = FieldInfo::extract_vec_inner(inner) {
+        let item_size = if flexible {
+            quote! {
+                <#elem as ::kafka_client_protocol_core::Message>::flexible_size(
+                    __kafka_item,
+                    version,
+                )
+            }
+        } else {
+            quote! {
+                <#elem as ::kafka_client_protocol_core::Message>::size(__kafka_item, version)
+            }
+        };
+        quote! {
+            let payload: usize = self.#field_name
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|__kafka_item| #item_size)
+                .sum();
+        }
+    } else if flexible {
+        quote! {
+            let payload = ::kafka_client_protocol_core::Message::flexible_size(
+                self.#field_name.as_ref().unwrap(),
+                version,
+            );
+        }
+    } else {
+        quote! {
+            let payload = ::kafka_client_protocol_core::Message::size(
+                self.#field_name.as_ref().unwrap(),
+                version,
+            );
+        }
+    }
 }

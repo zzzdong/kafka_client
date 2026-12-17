@@ -318,20 +318,12 @@ fn generate_option_some_nullable_encode(
             quote! { encode_compact_nullable_bytes(buf, &self.#field_name); }
         }
         (OptionInner::Bytes, false) => quote! { encode_nullable_bytes(buf, &self.#field_name); },
-        (OptionInner::EncodedAsBytes(_), true) => quote! {
-            let batch = self.#field_name.as_ref().unwrap();
-            let mut batch_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
-            ::kafka_client_protocol_core::Message::flexible_encode(batch, &mut batch_buf, version)?;
-            encode_unsigned_varint(buf, batch_buf.len() as u32 + 1);
-            buf.extend_from_slice(&batch_buf);
-        },
-        (OptionInner::EncodedAsBytes(_), false) => quote! {
-            let batch = self.#field_name.as_ref().unwrap();
-            let mut batch_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
-            ::kafka_client_protocol_core::Message::encode(batch, &mut batch_buf, version)?;
-            buf.put_i32(batch_buf.len() as i32);
-            buf.extend_from_slice(&batch_buf);
-        },
+        (OptionInner::EncodedAsBytes(inner), true) => {
+            generate_encoded_as_bytes_some_encode(field_name, inner, true, &quote! { buf })
+        }
+        (OptionInner::EncodedAsBytes(inner), false) => {
+            generate_encoded_as_bytes_some_encode(field_name, inner, false, &quote! { buf })
+        }
         (OptionInner::Struct(_), true) => quote! {
             // Kafka compact nullable struct: marker byte 1 (non-negative =
             // present) followed by the struct fields.
@@ -383,20 +375,12 @@ fn generate_option_some_raw_encode(
         (OptionInner::Bytes, false) => {
             quote! { encode_bytes(buf, self.#field_name.as_ref().unwrap()); }
         }
-        (OptionInner::EncodedAsBytes(_), true) => quote! {
-            let batch = self.#field_name.as_ref().unwrap();
-            let mut batch_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
-            ::kafka_client_protocol_core::Message::flexible_encode(batch, &mut batch_buf, version)?;
-            encode_unsigned_varint(buf, batch_buf.len() as u32 + 1);
-            buf.extend_from_slice(&batch_buf);
-        },
-        (OptionInner::EncodedAsBytes(_), false) => quote! {
-            let batch = self.#field_name.as_ref().unwrap();
-            let mut batch_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
-            ::kafka_client_protocol_core::Message::encode(batch, &mut batch_buf, version)?;
-            buf.put_i32(batch_buf.len() as i32);
-            buf.extend_from_slice(&batch_buf);
-        },
+        (OptionInner::EncodedAsBytes(inner), true) => {
+            generate_encoded_as_bytes_some_encode(field_name, inner, true, &quote! { buf })
+        }
+        (OptionInner::EncodedAsBytes(inner), false) => {
+            generate_encoded_as_bytes_some_encode(field_name, inner, false, &quote! { buf })
+        }
         (OptionInner::Struct(_) | OptionInner::Scalar(_), true) => quote! {
             ::kafka_client_protocol_core::Message::flexible_encode(self.#field_name.as_ref().unwrap(), buf, version)?;
         },
@@ -462,13 +446,9 @@ fn generate_tagged_field_encode_body(field: &FieldInfo) -> TokenStream {
             OptionInner::Bytes => {
                 quote! { encode_compact_nullable_bytes(&mut field_buf, &self.#name); }
             }
-            OptionInner::EncodedAsBytes(_) => quote! {
-                let batch = self.#name.as_ref().unwrap();
-                let mut batch_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
-                ::kafka_client_protocol_core::Message::flexible_encode(batch, &mut batch_buf, version)?;
-                encode_unsigned_varint(&mut field_buf, batch_buf.len() as u32 + 1);
-                field_buf.extend_from_slice(&batch_buf);
-            },
+            OptionInner::EncodedAsBytes(inner) => {
+                generate_encoded_as_bytes_some_encode(name, &inner, true, &quote! { field_buf })
+            }
             OptionInner::Struct(inner_ty) => quote! {
                 field_buf.put_i8(1);
                 <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_encode(self.#name.as_ref().unwrap(), &mut field_buf, version)?;
@@ -490,4 +470,96 @@ fn generate_tagged_field_encode_body(field: &FieldInfo) -> TokenStream {
     }
 
     quote! { self.#name.flexible_encode(&mut field_buf, version)?; }
+}
+
+/// Build the payload bytes for an `Option<encoded_as_bytes>` value whose
+/// `Some` variant is being encoded.
+///
+/// `Option<T>` produces one item; `Option<Vec<T>>` encodes every element
+/// back-to-back into the payload (Kafka's `records` field is a sequence of
+/// record batches with no per-batch length prefix — the outer bytes length
+/// covers the whole sequence).
+fn generate_encoded_as_bytes_payload(
+    field_name: &syn::Ident,
+    inner: &syn::Type,
+    flexible: bool,
+) -> TokenStream {
+    if FieldInfo::extract_vec_inner(inner).is_some() {
+        let encode_item = if flexible {
+            quote! {
+                ::kafka_client_protocol_core::Message::flexible_encode(
+                    __kafka_item,
+                    &mut batch_buf,
+                    version,
+                )?;
+            }
+        } else {
+            quote! {
+                ::kafka_client_protocol_core::Message::encode(
+                    __kafka_item,
+                    &mut batch_buf,
+                    version,
+                )?;
+            }
+        };
+        quote! {
+            let mut batch_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
+            for __kafka_item in self.#field_name.as_ref().unwrap().iter() {
+                #encode_item
+            }
+        }
+    } else {
+        let encode_item = if flexible {
+            quote! {
+                ::kafka_client_protocol_core::Message::flexible_encode(
+                    self.#field_name.as_ref().unwrap(),
+                    &mut batch_buf,
+                    version,
+                )?;
+            }
+        } else {
+            quote! {
+                ::kafka_client_protocol_core::Message::encode(
+                    self.#field_name.as_ref().unwrap(),
+                    &mut batch_buf,
+                    version,
+                )?;
+            }
+        };
+        quote! {
+            let mut batch_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
+            #encode_item
+        }
+    }
+}
+
+/// Encode the `Some` variant of an `Option<encoded_as_bytes>` field: the
+/// payload bytes of [`generate_encoded_as_bytes_payload`] prefixed with the
+/// bytes length (classic: `INT32 len`; flexible: `uvint(len + 1)`) and
+/// appended to `target` (`buf` for inline fields, `field_buf` for a tagged
+/// payload).
+fn generate_encoded_as_bytes_some_encode(
+    field_name: &syn::Ident,
+    inner: &syn::Type,
+    flexible: bool,
+    target: &TokenStream,
+) -> TokenStream {
+    let payload = generate_encoded_as_bytes_payload(field_name, inner, flexible);
+    let write = if flexible {
+        quote! {
+            encode_unsigned_varint(#target, batch_buf.len() as u32 + 1);
+            #target.extend_from_slice(&batch_buf);
+        }
+    } else {
+        quote! {
+            #target.put_i32(batch_buf.len() as i32);
+            #target.extend_from_slice(&batch_buf);
+        }
+    };
+    quote! {
+        {
+            #payload
+            #write
+        }
+    }
 }

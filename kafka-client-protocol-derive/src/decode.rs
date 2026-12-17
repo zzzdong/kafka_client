@@ -186,77 +186,15 @@ fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
         let null_condition = nullable_versions.as_check_expr();
         let inner_ty = FieldInfo::extract_option_inner(&field.ty)
             .expect("encoded_as_bytes field must be Option<T>: derive invariant for nullable encoded_as_bytes fields");
-        let decode_method = if flexible {
-            "flexible_decode"
-        } else {
-            "decode"
+        let nullable_decode = generate_option_encoded_as_bytes_decode(&inner_ty, flexible, true);
+        let raw_decode = generate_option_encoded_as_bytes_decode(&inner_ty, flexible, false);
+        return quote! {
+            if #null_condition {
+                #nullable_decode
+            } else {
+                #raw_decode
+            }
         };
-        let decode_ident = syn::Ident::new(decode_method, proc_macro2::Span::call_site());
-        let batch_decode = quote! { <#inner_ty as ::kafka_client_protocol_core::Message>::#decode_ident(&mut batch_buf, version)? };
-        if flexible {
-            // Fetch v12+: COMPACT_NULLABLE_RECORDS → uvint N+1
-            return quote! {
-                if #null_condition {
-                    let len = decode_unsigned_varint_checked(buf)?;
-                    if len <= 1 {
-                        None
-                    } else {
-                        let data_len = (len - 1) as usize;
-                        if buf.remaining() < data_len {
-                            return Err(::kafka_client_protocol_core::ProtocolError::invalid_data("encoded_as_bytes data exceeds remaining buffer"));
-                        }
-                        let mut batch_buf = buf.split_to(data_len);
-                        Some(#batch_decode)
-                    }
-                } else {
-                    let len = decode_unsigned_varint_checked(buf)?;
-                    if len <= 1 {
-                        None
-                    } else {
-                        let data_len = (len - 1) as usize;
-                        if buf.remaining() < data_len {
-                            return Err(::kafka_client_protocol_core::ProtocolError::invalid_data("encoded_as_bytes data exceeds remaining buffer"));
-                        }
-                        let mut batch_buf = buf.split_to(data_len);
-                        Some(#batch_decode)
-                    }
-                }
-            };
-        } else {
-            // Fetch v0-11: NULLABLE_RECORDS → INT32 len
-            return quote! {
-                if #null_condition {
-                    if buf.remaining() < 4 {
-                        return Err(::kafka_client_protocol_core::ProtocolError::insufficient_data(4, buf.remaining()));
-                    }
-                    let len = buf.get_i32();
-                    if len <= 0 {
-                        None
-                    } else {
-                        let data_len = len as usize;
-                        if buf.remaining() < data_len {
-                            return Err(::kafka_client_protocol_core::ProtocolError::invalid_data("encoded_as_bytes data exceeds remaining buffer"));
-                        }
-                        let mut batch_buf = buf.split_to(data_len);
-                        Some(#batch_decode)
-                    }
-                } else {
-                    if buf.remaining() < 4 {
-                        return Err(::kafka_client_protocol_core::ProtocolError::insufficient_data(4, buf.remaining()));
-                    }
-                    let len = buf.get_i32();
-                    if len < 0 {
-                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data("unexpected negative length for non-nullable records"));
-                    }
-                    let data_len = len as usize;
-                    if buf.remaining() < data_len {
-                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data("encoded_as_bytes data exceeds remaining buffer"));
-                    }
-                    let mut batch_buf = buf.split_to(data_len);
-                    Some(#batch_decode)
-                }
-            };
-        }
     }
 
     if field.encoded_as_bytes && !field.is_option() {
@@ -321,6 +259,187 @@ fn generate_non_option_encoded_as_bytes_decode(field: &FieldInfo, flexible: bool
     }
 }
 
+/// Decode an `Option<encoded_as_bytes>` field: read the bytes length prefix,
+/// split the payload off `buf` and decode its value.
+///
+/// Null/empty semantics (unchanged from the single-batch implementation):
+/// * nullable versions: classic `len <= 0` and compact `len <= 1` map to
+///   `None` (both the null marker and a zero-length payload); the returned
+///   expression has type `Option<Inner>`;
+/// * non-nullable versions: a negative classic length / compact null marker is
+///   a protocol error, and an empty payload decodes to `Some(vec![])` for
+///   `Vec<T>` (or fails for a single-`T` element); the returned expression also
+///   has type `Option<Inner>`.
+fn generate_option_encoded_as_bytes_decode(
+    inner_ty: &syn::Type,
+    flexible: bool,
+    nullable: bool,
+) -> TokenStream {
+    let value = generate_encoded_as_bytes_decode_value(inner_ty, flexible);
+    let is_vec = FieldInfo::extract_vec_inner(inner_ty).is_some();
+    if flexible {
+        if nullable {
+            // Fetch v12+: COMPACT_NULLABLE_RECORDS -> uvint N+1
+            quote! {
+                {
+                    let len = decode_unsigned_varint_checked(buf)?;
+                    if len <= 1 {
+                        None
+                    } else {
+                        let data_len = (len - 1) as usize;
+                        if buf.remaining() < data_len {
+                            return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                                "encoded_as_bytes data exceeds remaining buffer",
+                            ));
+                        }
+                        let mut batch_buf = buf.split_to(data_len);
+                        Some(#value)
+                    }
+                }
+            }
+        } else {
+            if is_vec {
+                quote! {
+                    {
+                        let len = decode_unsigned_varint_checked(buf)? as usize;
+                        if len == 0 {
+                            return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                                "null compact records for non-nullable field",
+                            ));
+                        }
+                        let data_len = len - 1;
+                        if buf.remaining() < data_len {
+                            return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                                "encoded_as_bytes data exceeds remaining buffer",
+                            ));
+                        }
+                        let mut batch_buf = buf.split_to(data_len);
+                        Some(#value)
+                    }
+                }
+            } else {
+                // Single element: keep the historical lenient rule for
+                // non-nullable versions — the compact null marker (0) and an
+                // empty payload (1) both map to `None` (e.g. an empty
+                // `ShareFetchResponse` records field is written as length 0).
+                quote! {
+                    {
+                        let len = decode_unsigned_varint_checked(buf)? as usize;
+                        if len <= 1 {
+                            None
+                        } else {
+                            let data_len = len - 1;
+                            if buf.remaining() < data_len {
+                                return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                                    "encoded_as_bytes data exceeds remaining buffer",
+                                ));
+                            }
+                            let mut batch_buf = buf.split_to(data_len);
+                            Some(#value)
+                        }
+                    }
+                }
+            }
+        }
+    } else if nullable {
+        // Fetch v0-11: NULLABLE_RECORDS -> INT32 len
+        quote! {
+            {
+                if buf.remaining() < 4 {
+                    return Err(::kafka_client_protocol_core::ProtocolError::insufficient_data(
+                        4,
+                        buf.remaining(),
+                    ));
+                }
+                let len = buf.get_i32();
+                if len <= 0 {
+                    None
+                } else {
+                    let data_len = len as usize;
+                    if buf.remaining() < data_len {
+                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                            "encoded_as_bytes data exceeds remaining buffer",
+                        ));
+                    }
+                    let mut batch_buf = buf.split_to(data_len);
+                    Some(#value)
+                }
+            }
+        }
+    } else {
+        quote! {
+            {
+                if buf.remaining() < 4 {
+                    return Err(::kafka_client_protocol_core::ProtocolError::insufficient_data(
+                        4,
+                        buf.remaining(),
+                    ));
+                }
+                let len = buf.get_i32();
+                if len < 0 {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "unexpected negative length for non-nullable records",
+                    ));
+                }
+                let data_len = len as usize;
+                if buf.remaining() < data_len {
+                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                        "encoded_as_bytes data exceeds remaining buffer",
+                    ));
+                }
+                let mut batch_buf = buf.split_to(data_len);
+                Some(#value)
+            }
+        }
+    }
+}
+
+/// Decode the value carried by an `encoded_as_bytes` payload from `batch_buf`.
+///
+/// * `Vec<T>`: decode `T` values back-to-back until the payload is exhausted.
+///   Every byte must belong to a complete element — trailing garbage or a
+///   truncated final element surfaces as a [`ProtocolError`] instead of being
+///   silently dropped (the old single-`RecordBatch` decode ignored trailing
+///   bytes and lost every batch after the first). A decode that consumes no
+///   bytes is rejected so the loop always terminates.
+/// * `T`: decode exactly one element.
+fn generate_encoded_as_bytes_decode_value(inner_ty: &syn::Type, flexible: bool) -> TokenStream {
+    let decode_method = if flexible {
+        syn::Ident::new("flexible_decode", proc_macro2::Span::call_site())
+    } else {
+        syn::Ident::new("decode", proc_macro2::Span::call_site())
+    };
+    if let Some(elem) = FieldInfo::extract_vec_inner(inner_ty) {
+        quote! {
+            {
+                let mut __kafka_items = Vec::new();
+                while batch_buf.has_remaining() {
+                    let __kafka_before = batch_buf.remaining();
+                    let __kafka_item =
+                        <#elem as ::kafka_client_protocol_core::Message>::#decode_method(
+                            &mut batch_buf,
+                            version,
+                        )?;
+                    if batch_buf.remaining() == __kafka_before {
+                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
+                            "encoded_as_bytes element decoded without consuming bytes",
+                        ));
+                    }
+                    __kafka_items.push(__kafka_item);
+                }
+                __kafka_items
+            }
+        }
+    } else {
+        quote! {
+            <#inner_ty as ::kafka_client_protocol_core::Message>::#decode_method(
+                &mut batch_buf,
+                version,
+            )?
+        }
+    }
+}
+
 /// Generate the decoding body for an `Option<T>` field (returns
 /// `Option<Inner>`).
 ///
@@ -338,12 +457,20 @@ fn generate_option_decode(field: &FieldInfo, inner: &OptionInner, flexible: bool
 
     let nullable_decode = generate_option_nullable_decode(inner, flexible);
     let raw_decode = generate_option_raw_decode(inner, flexible);
+    // `encoded_as_bytes` decoding already returns `Option<Inner>` for both
+    // nullable and non-nullable versions, so it must not be wrapped in `Some`
+    // a second time.
+    let raw_expr = if matches!(inner, OptionInner::EncodedAsBytes(_)) {
+        raw_decode
+    } else {
+        quote! { Some(#raw_decode) }
+    };
 
     quote! {
         if #may_be_null {
             #nullable_decode
         } else {
-            Some(#raw_decode)
+            #raw_expr
         }
     }
 }
@@ -361,44 +488,9 @@ fn generate_option_nullable_decode(inner: &OptionInner, flexible: bool) -> Token
         (OptionInner::String, false) => quote! { decode_nullable_string(buf)? },
         (OptionInner::Bytes, true) => quote! { decode_compact_nullable_bytes(buf)? },
         (OptionInner::Bytes, false) => quote! { decode_nullable_bytes(buf)? },
-        (OptionInner::EncodedAsBytes(inner_ty), true) => quote! {
-            {
-                let len = decode_unsigned_varint_checked(buf)? as usize;
-                // Keep the historical lenient behavior shared with the
-                // fetch-response path: null (0) and empty (1) both map to None.
-                if len <= 1 {
-                    None
-                } else {
-                    let data_len = len - 1;
-                    if buf.remaining() < data_len {
-                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
-                            "encoded_as_bytes data exceeds remaining buffer",
-                        ));
-                    }
-                    let mut batch_buf = buf.split_to(data_len);
-                    Some(<#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(&mut batch_buf, version)?)
-                }
-            }
-        },
-        (OptionInner::EncodedAsBytes(inner_ty), false) => quote! {
-            {
-                let len = read_i32(buf)?;
-                // Empty (0) or null (<0) records payloads both map to None;
-                // a non-null empty payload cannot contain a RecordBatch.
-                if len <= 0 {
-                    None
-                } else {
-                    let data_len = len as usize;
-                    if buf.remaining() < data_len {
-                        return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
-                            "encoded_as_bytes data exceeds remaining buffer",
-                        ));
-                    }
-                    let mut batch_buf = buf.split_to(data_len);
-                    Some(<#inner_ty as ::kafka_client_protocol_core::Message>::decode(&mut batch_buf, version)?)
-                }
-            }
-        },
+        (OptionInner::EncodedAsBytes(inner_ty), is_flexible) => {
+            generate_option_encoded_as_bytes_decode(inner_ty, is_flexible, true)
+        }
         (OptionInner::Struct(inner_ty), true) => quote! {
             {
                 // Kafka compact nullable struct: one signed marker byte,
@@ -436,42 +528,10 @@ fn generate_option_raw_decode(inner: &OptionInner, flexible: bool) -> TokenStrea
         (OptionInner::String, false) => quote! { decode_string(buf)? },
         (OptionInner::Bytes, true) => quote! { decode_compact_bytes(buf)? },
         (OptionInner::Bytes, false) => quote! { decode_bytes(buf)? },
-        (OptionInner::EncodedAsBytes(inner_ty), true) => quote! {
-            {
-                let len = decode_unsigned_varint_checked(buf)? as usize;
-                if len == 0 {
-                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
-                        "null compact records for non-nullable field",
-                    ));
-                }
-                let data_len = len - 1;
-                if buf.remaining() < data_len {
-                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
-                        "encoded_as_bytes data exceeds remaining buffer",
-                    ));
-                }
-                let mut batch_buf = buf.split_to(data_len);
-                <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(&mut batch_buf, version)?
-            }
-        },
-        (OptionInner::EncodedAsBytes(inner_ty), false) => quote! {
-            {
-                let len = read_i32(buf)?;
-                if len < 0 {
-                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
-                        "unexpected negative length for non-nullable records",
-                    ));
-                }
-                let data_len = len as usize;
-                if buf.remaining() < data_len {
-                    return Err(::kafka_client_protocol_core::ProtocolError::invalid_data(
-                        "encoded_as_bytes data exceeds remaining buffer",
-                    ));
-                }
-                let mut batch_buf = buf.split_to(data_len);
-                <#inner_ty as ::kafka_client_protocol_core::Message>::decode(&mut batch_buf, version)?
-            }
-        },
+        (OptionInner::EncodedAsBytes(inner_ty), is_flexible) => {
+            // Returns `Option<Inner>` directly (not a bare inner value).
+            generate_option_encoded_as_bytes_decode(inner_ty, is_flexible, false)
+        }
         (OptionInner::Struct(inner_ty) | OptionInner::Scalar(inner_ty), true) => quote! {
             <#inner_ty as ::kafka_client_protocol_core::Message>::flexible_decode(buf, version)?
         },

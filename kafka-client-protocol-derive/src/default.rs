@@ -66,8 +66,14 @@ pub fn generate_default_value(field: &FieldInfo) -> TokenStream {
     }
 }
 
-/// Turn a normalised default string into a token expression for `kind`
-/// (`i32`, `String`, `Bytes`, `Vec<...>`, ...).
+/// Turn a validated, canonical default string into a token expression for
+/// `kind` (`i32`, `String`, `Bytes`, `Vec<...>`, ...).
+///
+/// [`crate::field::FieldInfo::from_field`] type-checks and canonicalises every
+/// `#[kafka(default = ...)]` expression before code generation, so an
+/// unparseable or type-mismatched value never reaches this function. The
+/// fallback arms emit a `compile_error!` instead of silently falling back to
+/// `Default::default()` (which would turn a bad default into `0` / `false`).
 fn default_token(default: &str, kind: &str) -> TokenStream {
     if default.is_empty() {
         return match kind {
@@ -75,7 +81,9 @@ fn default_token(default: &str, kind: &str) -> TokenStream {
             "Bytes" => quote! { ::kafka_client_protocol_core::bytes::Bytes::new() },
             "Option" => quote! { None },
             k if k == "Vec" || k.starts_with("Vec<") => quote! { Vec::new() },
-            _ => quote! { Default::default() },
+            other => default_compile_error(&format!(
+                "empty default is not valid for field type `{other}`"
+            )),
         };
     }
     if default == "true" || default == "false" {
@@ -92,9 +100,16 @@ fn default_token(default: &str, kind: &str) -> TokenStream {
     }
     match kind {
         "String" => quote! { #default.to_string() },
-        "Bytes" => quote! { ::kafka_client_protocol_core::bytes::Bytes::new() },
-        _ => quote! { Default::default() },
+        other => default_compile_error(&format!(
+            "default {default:?} cannot be represented for field type `{other}`"
+        )),
     }
+}
+
+/// Emit a compile error from inside generated code. Only reachable if a
+/// default bypassed the type-checking in `FieldInfo::from_field`.
+fn default_compile_error(message: &str) -> TokenStream {
+    quote! { compile_error!(#message) }
 }
 
 /// Whether a tagged field must be written in flexible encoding: the tag is

@@ -80,7 +80,7 @@ pub struct PartitionData {
     pub preferred_read_replica: i32,
     /// The record data.
     #[kafka(versions = "0+", nullable_versions = "0+", encoded_as_bytes)]
-    pub records: Option<RecordBatch>,
+    pub records: Option<Vec<RecordBatch>>,
 }
 
 #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]

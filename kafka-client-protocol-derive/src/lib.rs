@@ -29,6 +29,12 @@ use version_range::VersionRange;
 /// - **`encoded_as_bytes` fields**: on the wire these are records byte blocks
 ///   (`Option<T>` as nullable bytes, non-`Option` as non-null bytes: classic
 ///   `INT32 len`, flexible `varint(len+1)` followed by the payload).
+///   `Option<Vec<T>>` is also supported: the payload is every `T` encoded
+///   back-to-back (no per-element length prefix) and decoding loops over the
+///   payload until it is exhausted, so multi-batch Kafka `records` payloads
+///   are decoded completely. Trailing bytes that do not form a complete
+///   element (and truncated elements) are a `ProtocolError`; an empty payload
+///   or null marker still decodes to `None`.
 /// - **tagged fields**: only written in flexible versions, in ascending tag
 ///   order; the payload is the field's own compact wire format (**not** the
 ///   `Option<T>` envelope); the tag is omitted when the value equals the
@@ -37,6 +43,16 @@ use version_range::VersionRange;
 ///   the tagged section and restores known tags to their fields (verifying the
 ///   payload has no trailing bytes), skips unknown tags, and uses the protocol
 ///   default for known tags that are absent.
+/// - **strict attribute validation**: malformed version ranges (for example
+///   `"2-9x"`, `"9-2"`, `"1-2-3"`, negative or empty segments) are compile
+///   errors instead of silently applying to all versions, and
+///   `#[kafka(default = ...)]` accepts only values that match the field type:
+///   integer/hex/float/bool/string literals, negatives, `None`/`"null"` (for
+///   `Option` fields), `String::new()`, empty `Bytes`/`Vec` defaults, and
+///   primitive `i8`..`u64`/`f32`/`f64` `MIN`/`MAX` associated constants.
+///   Unsupported expressions (for example `Some(...)`), out-of-range numbers,
+///   malformed numeric strings and type mismatches are compile errors rather
+///   than silent fallbacks to the type's zero value.
 ///
 /// # Example
 /// ```ignore
@@ -233,12 +249,16 @@ fn parse_struct_attr(
             *msg_type = Some(value.value());
         } else if meta.path.is_ident("valid_versions") {
             let value: syn::LitStr = meta.value()?.parse()?;
-            *valid_versions = VersionRange::parse(&value.value());
+            *valid_versions = VersionRange::try_parse(&value.value()).map_err(|err| {
+                syn::Error::new_spanned(&value, format!("invalid version range: {err}"))
+            })?;
         } else if meta.path.is_ident("flexible_versions") {
             let value: syn::LitStr = meta.value()?.parse()?;
             let raw = value.value();
             *flexible_versions_raw = raw.clone();
-            *flexible_versions = Some(VersionRange::parse(&raw));
+            *flexible_versions = Some(VersionRange::try_parse(&raw).map_err(|err| {
+                syn::Error::new_spanned(&value, format!("invalid version range: {err}"))
+            })?);
         } else {
             return Err(meta.error("unknown kafka struct attribute"));
         }
@@ -335,5 +355,66 @@ mod tests {
             err.to_string().contains("unknown kafka struct attribute"),
             "unexpected error: {err}"
         );
+    }
+
+    fn parse_struct_attr_source(
+        source: &str,
+    ) -> syn::Result<(VersionRange, Option<VersionRange>, String)> {
+        let item: syn::ItemStruct =
+            syn::parse_str(source).expect("test struct must parse as a struct");
+        let mut api_key = None;
+        let mut msg_type = None;
+        let mut valid_versions = VersionRange::All;
+        let mut flexible_versions = None;
+        let mut flexible_versions_raw = String::new();
+        parse_struct_attr(
+            &struct_attr(item),
+            &mut api_key,
+            &mut msg_type,
+            &mut valid_versions,
+            &mut flexible_versions,
+            &mut flexible_versions_raw,
+        )?;
+        Ok((valid_versions, flexible_versions, flexible_versions_raw))
+    }
+
+    #[test]
+    fn malformed_version_ranges_are_rejected_in_struct_attributes() {
+        for source in [
+            r#"#[kafka(valid_versions = "2-9x")] struct Probe;"#,
+            r#"#[kafka(valid_versions = "9-2")] struct Probe;"#,
+            r#"#[kafka(valid_versions = "1-2-3")] struct Probe;"#,
+            r#"#[kafka(valid_versions = "-1")] struct Probe;"#,
+            r#"#[kafka(valid_versions = "abc")] struct Probe;"#,
+            r#"#[kafka(flexible_versions = "2-9x")] struct Probe;"#,
+            r#"#[kafka(flexible_versions = "9-2")] struct Probe;"#,
+            r#"#[kafka(flexible_versions = "1-2-3")] struct Probe;"#,
+        ] {
+            assert!(
+                parse_struct_attr_source(source).is_err(),
+                "{source} must be rejected instead of silently falling back to all versions"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_version_ranges_are_accepted_in_struct_attributes() {
+        let (valid, flexible, raw) = parse_struct_attr_source(
+            r#"#[kafka(valid_versions = "0-12", flexible_versions = "9+")] struct Probe;"#,
+        )
+        .expect("valid struct attributes");
+        assert_eq!(valid, VersionRange::Range(0, 12));
+        assert_eq!(flexible, Some(VersionRange::From(9)));
+        assert_eq!(raw, "9+");
+
+        // `flexible_versions = "none"` means "no flexible versions"; it stays
+        // accepted even though "none" parses to `All`.
+        let (valid, flexible, raw) = parse_struct_attr_source(
+            r#"#[kafka(valid_versions = "none", flexible_versions = "none")] struct Probe;"#,
+        )
+        .expect("valid struct attributes");
+        assert_eq!(valid, VersionRange::All);
+        assert_eq!(flexible, Some(VersionRange::All));
+        assert_eq!(raw, "none");
     }
 }
