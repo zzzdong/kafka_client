@@ -56,7 +56,7 @@ async fn test_kerberos_connect_and_metadata() {
     let broker_hostname = "localhost";
 
     // Kafka 安全集群 (Kerberos) 启动较慢, 重试直到连接成功
-    let client = 'retry: loop {
+    let client = 'retry: {
         for attempt in 1..=20 {
             eprintln!("  [attempt {attempt}/20] Connecting to {bootstrap}...");
             match kafka_client::Client::builder(vec![bootstrap.clone()])

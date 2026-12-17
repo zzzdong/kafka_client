@@ -39,7 +39,9 @@ async fn test_direct_assign_and_seek() {
         common::wait_for_topic_ready(&client, &topic, 2).await;
         common::produce_messages(&client, &topic, 6).await;
 
-        let mut consumer = client.consumer(ConsumerConfig::new().with_earliest());
+        let mut consumer = client
+            .consumer(ConsumerConfig::new().with_earliest())
+            .expect("Failed to create consumer");
         consumer
             .assign(topic.clone(), vec![0, 1])
             .await
@@ -100,11 +102,13 @@ async fn test_max_poll_records() {
         common::wait_for_topic_ready(&client, &topic, 1).await;
         common::produce_messages(&client, &topic, 5).await;
 
-        let mut consumer = client.consumer(
-            ConsumerConfig::new()
-                .with_earliest()
-                .with_max_poll_records(2),
-        );
+        let mut consumer = client
+            .consumer(
+                ConsumerConfig::new()
+                    .with_earliest()
+                    .with_max_poll_records(2),
+            )
+            .expect("Failed to create consumer");
         consumer
             .assign(topic.clone(), vec![0])
             .await
@@ -137,7 +141,9 @@ async fn test_try_poll_and_poll_timeout() {
         common::wait_for_topic_ready(&client, &topic, 1).await;
         common::produce_messages(&client, &topic, 3).await;
 
-        let mut consumer = client.consumer(ConsumerConfig::new().with_earliest());
+        let mut consumer = client
+            .consumer(ConsumerConfig::new().with_earliest())
+            .expect("Failed to create consumer");
         consumer
             .assign(topic.clone(), vec![0])
             .await

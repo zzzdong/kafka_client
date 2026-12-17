@@ -36,7 +36,7 @@ async fn test_producer_acks_zero() {
             .with_acks(0)
             .with_retries(5)
             .with_idempotence(false);
-        let producer = client.producer(config).await;
+        let producer = client.producer(config).await?;
 
         client.refresh_metadata().await.unwrap();
 
@@ -80,7 +80,10 @@ async fn test_producer_acks_one() {
         .with_timeout(10000)
         .with_retries(10)
         .with_idempotence(false);
-    let producer = client.producer(config).await;
+    let producer = client
+        .producer(config)
+        .await
+        .expect("Failed to create producer");
 
     client.refresh_metadata().await.unwrap();
 
@@ -121,7 +124,10 @@ async fn test_producer_acks_all() {
         .with_acks(-1)
         .with_timeout(15000)
         .with_retries(10);
-    let producer = client.producer(config).await;
+    let producer = client
+        .producer(config)
+        .await
+        .expect("Failed to create producer");
 
     client.refresh_metadata().await.unwrap();
 
@@ -166,7 +172,10 @@ async fn test_producer_batch_with_acks_all() {
         .with_acks(-1)
         .with_timeout(15000)
         .with_retries(10);
-    let producer = client.producer(config).await;
+    let producer = client
+        .producer(config)
+        .await
+        .expect("Failed to create producer");
 
     client.refresh_metadata().await.unwrap();
 

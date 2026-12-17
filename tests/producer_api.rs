@@ -35,7 +35,12 @@ fn unique(name: &str) -> String {
 fn values_of(records: &[kafka_client::ConsumerRecord]) -> HashSet<String> {
     records
         .iter()
-        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+        .map(|r| {
+            r.value
+                .as_deref()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .unwrap_or_else(|| "<tombstone>".to_string())
+        })
         .collect()
 }
 
@@ -48,7 +53,10 @@ async fn test_send_batch_delivery_handles() {
         common::create_topic(&client, &topic, 2).await;
         common::wait_for_topic_ready(&client, &topic, 2).await;
 
-        let producer = client.producer(ProducerConfig::new().with_linger(1)).await;
+        let producer = client
+            .producer(ProducerConfig::new().with_linger(1))
+            .await
+            .expect("Failed to create producer");
         let records: Vec<ProducerRecord> = (0..10)
             .map(|i| ProducerRecord::new(topic.clone(), format!("batch-{i}").into()))
             .collect();
@@ -120,7 +128,8 @@ async fn test_send_batch_failures_are_observable() {
                     .with_linger(60_000)
                     .with_batch_size(64 * 1024 * 1024),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
         let err = producer
             .send_batch(vec![ProducerRecord::new(missing.clone(), "nowhere".into())])
             .await
@@ -180,7 +189,10 @@ async fn test_send_and_send_batch_share_partition_without_misalignment() {
         common::create_topic(&client, &topic, 1).await;
         common::wait_for_topic_ready(&client, &topic, 1).await;
 
-        let producer = client.producer(ProducerConfig::new().with_linger(1)).await;
+        let producer = client
+            .producer(ProducerConfig::new().with_linger(1))
+            .await
+            .expect("Failed to create producer");
 
         // Regression for C-11: send() and send_batch() used to keep parallel
         // records/pending vectors aligned with `None` placeholders, so mixing
@@ -260,7 +272,8 @@ async fn test_abort_transaction_fails_batch_deliveries() {
                     .with_transactional_id(unique("pa-txn"))
                     .with_linger(60_000),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
         producer
             .init_transactions()
             .await
@@ -333,8 +346,8 @@ async fn test_abort_transaction_fails_batch_deliveries() {
             "aborted records must never reach the broker"
         );
         assert_eq!(
-            String::from_utf8_lossy(&records[0].value),
-            "after-abort",
+            records[0].value.as_deref(),
+            Some(&b"after-abort"[..]),
             "only the committed record may be consumed"
         );
 
@@ -357,7 +370,8 @@ async fn test_send_direct() {
         // non-idempotent config so send_direct exercises the direct path.
         let producer = client
             .producer(ProducerConfig::new().with_idempotence(false))
-            .await;
+            .await
+            .expect("Failed to create producer");
         for i in 0..5 {
             let meta = producer
                 .send_direct(ProducerRecord::new(
@@ -399,7 +413,8 @@ async fn test_flush_and_close() {
                     .with_linger(100)
                     .with_batch_size(10 * 1024 * 1024), // don't auto-flush
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
         for i in 0..3 {
             producer
                 .send(ProducerRecord::new(

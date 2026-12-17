@@ -39,18 +39,24 @@ async fn test_consumer_seek_to_earliest() {
 
     let group_id = "cg-seek-test";
     let seek_client = build_test_client().await;
-    let mut consumer = seek_client.consumer(
-        ConsumerConfig::new()
-            .with_group_id(group_id)
-            .with_auto_commit(false)
-            .with_auto_offset_reset(AutoOffsetReset::Latest),
-    );
+    let mut consumer = seek_client
+        .consumer(
+            ConsumerConfig::new()
+                .with_group_id(group_id)
+                .with_auto_commit(false)
+                .with_auto_offset_reset(AutoOffsetReset::Latest),
+        )
+        .expect("Failed to create consumer");
 
     consumer.subscribe(vec![topic.clone()]).await.unwrap();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let a = consumer.group().assignment().await;
+        let a = consumer
+            .group()
+            .assignment()
+            .await
+            .expect("group assignment");
         let total: usize = a.values().map(|v| v.len()).sum();
         if total > 0 {
             println!("  Consumer joined group (group={})", group_id);
@@ -76,7 +82,11 @@ async fn test_consumer_seek_to_earliest() {
     // Latest consumer should ideally get 0 messages — if it got some
     // it means offset resolution is slow; fast-forward past them.
     if !records.is_empty() {
-        let assignment = consumer.group().assignment().await;
+        let assignment = consumer
+            .group()
+            .assignment()
+            .await
+            .expect("group assignment");
         for (topic, partitions) in &assignment {
             for &p in partitions {
                 let max_offset = records
@@ -86,7 +96,11 @@ async fn test_consumer_seek_to_earliest() {
                     .max()
                     .unwrap_or(0)
                     + 1;
-                consumer.offsets().set(topic, p, max_offset).await;
+                consumer
+                    .offsets()
+                    .set(topic, p, max_offset)
+                    .await
+                    .expect("set offset");
                 println!("  Fast-forwarded {}/{} to offset {}", topic, p, max_offset);
             }
         }
@@ -99,10 +113,14 @@ async fn test_consumer_seek_to_earliest() {
     }
 
     // Seek every assigned partition to offset 0.
-    let assignment = consumer.group().assignment().await;
+    let assignment = consumer
+        .group()
+        .assignment()
+        .await
+        .expect("group assignment");
     for (t, partitions) in &assignment {
         for &p in partitions {
-            consumer.offsets().set(t, p, 0).await;
+            consumer.offsets().set(t, p, 0).await.expect("set offset");
             println!("  Seeked {}/{} to offset 0", t, p);
         }
     }
@@ -130,7 +148,12 @@ async fn test_consumer_seek_to_earliest() {
     // the earliest offset.
     let values: HashSet<_> = all
         .iter()
-        .map(|r| String::from_utf8_lossy(&r.value).to_string())
+        .map(|r| {
+            r.value
+                .as_deref()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .unwrap_or_else(|| "<tombstone>".to_string())
+        })
         .collect();
     println!("  Unique messages after seek: {:?}", values);
     assert!(

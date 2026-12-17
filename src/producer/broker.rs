@@ -156,7 +156,14 @@ pub(crate) fn build_record_batch(
         let timestamp_delta = timestamp
             .checked_sub(batch.first_timestamp)
             .unwrap_or_else(|| timestamp.saturating_sub(batch.first_timestamp));
-        let mut rec = Record::new(idx as i32, timestamp_delta).with_value(record.value.clone());
+        // `Record::new` leaves `value = None`, which the protocol encoder writes
+        // as length `-1` (a null value / tombstone). Only call `with_value` when
+        // the producer record actually carries a value, so a tombstone stays
+        // null on the wire instead of turning into a zero-length value.
+        let mut rec = Record::new(idx as i32, timestamp_delta);
+        if let Some(value) = &record.value {
+            rec = rec.with_value(value.clone());
+        }
         if let Some(ref key) = record.key {
             rec = rec.with_key(key.clone());
         }
@@ -2590,7 +2597,7 @@ mod tests {
             topic: "t".into(),
             partition: None,
             key: Some(Bytes::from_static(b"k1")),
-            value: Bytes::from_static(b"v1"),
+            value: Some(Bytes::from_static(b"v1")),
             timestamp: Some(1000),
             headers: vec![Header {
                 key: "h1".into(),
@@ -2603,5 +2610,60 @@ mod tests {
         assert_eq!(r0.value.as_deref(), Some(&b"v1"[..]));
         assert_eq!(r0.headers[0].key, "h1");
         assert_eq!(r0.headers[0].value.as_deref(), Some(&b"hv1"[..]));
+    }
+
+    #[test]
+    fn batch_encodes_tombstone_as_null_value_on_the_wire() {
+        use kafka_client_protocol_core::Message;
+
+        let config = ProducerConfig::new();
+        let records = vec![
+            // key + null value (tombstone)
+            ProducerRecord::tombstone("t").with_key(Bytes::from_static(b"k")),
+            // key + explicit zero-length value
+            ProducerRecord::new("t", Bytes::new()).with_key(Bytes::from_static(b"k")),
+            // normal value
+            ProducerRecord::new("t", Bytes::from_static(b"v")),
+        ];
+        let batch = build_record_batch(&records, &config, 0, &identity(false)).unwrap();
+
+        // Producer-side records keep the null/empty distinction.
+        assert_eq!(
+            batch.records[0].value, None,
+            "tombstone record has no value"
+        );
+        assert_eq!(
+            batch.records[1].value,
+            Some(Bytes::new()),
+            "empty value stays Some(empty)"
+        );
+        assert_eq!(batch.records[2].value.as_deref(), Some(&b"v"[..]));
+
+        // Encode -> decode through the Kafka record-batch wire format. A null
+        // value is encoded as length -1 and must decode back to None; if the
+        // producer had substituted an empty value (length 0) this would come
+        // back as Some(empty).
+        let mut buf = bytes::BytesMut::new();
+        batch.encode(&mut buf, 0).expect("encode batch");
+        let mut wire = buf.freeze();
+        let decoded = RecordBatch::decode(&mut wire, 0).expect("decode batch");
+        assert!(wire.is_empty(), "the whole batch must be consumed");
+        assert_eq!(decoded.records.len(), 3);
+        assert_eq!(decoded.records[0].key.as_deref(), Some(&b"k"[..]));
+        assert_eq!(
+            decoded.records[0].value, None,
+            "tombstone must round-trip as null, not as an empty value"
+        );
+        assert_eq!(
+            decoded.records[1].key.as_deref(),
+            Some(&b"k"[..]),
+            "empty-value record keeps its key"
+        );
+        assert_eq!(
+            decoded.records[1].value,
+            Some(Bytes::new()),
+            "zero-length value must round-trip as Some(empty)"
+        );
+        assert_eq!(decoded.records[2].value.as_deref(), Some(&b"v"[..]));
     }
 }

@@ -52,7 +52,7 @@ async fn test_acl_lifecycle() {
         AclPermissionType::Allow,
     );
     let results = admin
-        .create_acls(&[binding.clone()])
+        .create_acls(std::slice::from_ref(&binding))
         .await
         .expect("create_acls");
     // Fallback for clusters without an authorizer (e.g. the default one).
@@ -98,7 +98,7 @@ async fn test_acl_lifecycle() {
     );
 
     let deleted = admin
-        .delete_acls(&[filter.clone()])
+        .delete_acls(std::slice::from_ref(&filter))
         .await
         .expect("delete_acls");
     assert!(deleted.iter().all(|d| d.error_code.is_ok()));

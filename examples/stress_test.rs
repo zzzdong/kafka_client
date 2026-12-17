@@ -118,7 +118,10 @@ async fn main() {
         .with_batch_size(65536)
         .with_linger(10);
 
-    let producer = client.producer(producer_config).await;
+    let producer = client
+        .producer(producer_config)
+        .await
+        .expect("Failed to create producer");
 
     // Warm-up: 先发送少量消息让连接建立
     let warmup: Vec<ProducerRecord> = (0..100)
@@ -218,7 +221,9 @@ async fn main() {
         .with_max_wait(Duration::from_secs(3))
         .with_session_timeout(Duration::from_secs(15));
 
-    let mut consumer = client.consumer(consumer_config);
+    let mut consumer = client
+        .consumer(consumer_config)
+        .expect("Failed to create consumer");
     consumer.subscribe(vec![topic.clone()]).await.unwrap();
 
     // 使用 ConsumerStream 消费
@@ -239,7 +244,11 @@ async fn main() {
                 empty_polls = 0;
                 total_consumed += 1;
 
-                let value_str = String::from_utf8_lossy(&r.value);
+                let value_str = r
+                    .value
+                    .as_deref()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .unwrap_or_default();
                 if let Some(seq_str) = value_str.strip_prefix("msg-")
                     && let Ok(seq) = seq_str.parse::<usize>()
                 {

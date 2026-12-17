@@ -21,8 +21,9 @@ async fn test_offset_commit() {
     common::produce_messages(&client, "tc-offset", 5).await;
 
     let c1_client = build_test_client().await;
-    let mut consumer =
-        c1_client.consumer(consumer_config("cg-offset-test", AutoOffsetReset::Earliest));
+    let mut consumer = c1_client
+        .consumer(consumer_config("cg-offset-test", AutoOffsetReset::Earliest))
+        .expect("Failed to create consumer");
     consumer
         .subscribe(vec!["tc-offset".to_string()])
         .await
@@ -30,7 +31,11 @@ async fn test_offset_commit() {
 
     let assignment_deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let a = consumer.group().assignment().await;
+        let a = consumer
+            .group()
+            .assignment()
+            .await
+            .expect("group assignment");
         let total: usize = a.values().map(|v| v.len()).sum();
         if total > 0 {
             println!("  Consumer joined group (partitions={})", total);

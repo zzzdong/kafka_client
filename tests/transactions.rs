@@ -41,7 +41,8 @@ async fn test_transactional_produce_commit() {
 
         let producer = client
             .producer(ProducerConfig::new().with_transactional_id(unique("txn-producer")))
-            .await;
+            .await
+            .expect("Failed to create producer");
         producer
             .init_transactions()
             .await
@@ -94,7 +95,8 @@ async fn test_transactional_abort_recovers() {
 
         let producer = client
             .producer(ProducerConfig::new().with_transactional_id(unique("txn-abort-producer")))
-            .await;
+            .await
+            .expect("Failed to create producer");
         producer.init_transactions().await.unwrap();
 
         // First transaction is aborted.
@@ -141,11 +143,15 @@ async fn test_transactional_abort_recovers() {
         assert!(
             records
                 .iter()
-                .any(|r| r.value.as_ref() == b"committed-after-abort"),
+                .any(|r| r.value.as_deref() == Some(&b"committed-after-abort"[..])),
             "committed message must be delivered after abort + new transaction: {}",
             records
                 .iter()
-                .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                .map(|r| r
+                    .value
+                    .as_deref()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .unwrap_or_else(|| "<tombstone>".to_string()))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -167,16 +173,19 @@ async fn test_transactional_offset_commit() {
 
         let producer = client
             .producer(ProducerConfig::new().with_transactional_id(unique("txn-offset-producer")))
-            .await;
+            .await
+            .expect("Failed to create producer");
         producer.init_transactions().await.unwrap();
 
         // Join the group with a real consumer to obtain a valid generation
         // and member id (the consume-process-produce EOS pattern).
-        let mut consumer = client.consumer(
-            ConsumerConfig::new()
-                .with_group_id(group.clone())
-                .with_earliest(),
-        );
+        let mut consumer = client
+            .consumer(
+                ConsumerConfig::new()
+                    .with_group_id(group.clone())
+                    .with_earliest(),
+            )
+            .expect("Failed to create consumer");
         consumer
             .subscribe(vec![topic.clone()])
             .await
@@ -185,8 +194,12 @@ async fn test_transactional_offset_commit() {
             .poll_timeout(Duration::from_secs(10))
             .await
             .expect("poll");
-        let generation = consumer.group().generation().await;
-        let member_id = consumer.group().member_id().await;
+        let generation = consumer
+            .group()
+            .generation()
+            .await
+            .expect("group generation");
+        let member_id = consumer.group().member_id().await.expect("group member id");
         assert!(generation >= 0, "consumer should have a valid generation");
         assert!(!member_id.is_empty(), "consumer should have a member id");
 

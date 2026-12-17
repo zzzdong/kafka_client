@@ -292,7 +292,7 @@ let client = Client::builder(vec![addr])
 ### Producer
 
 ```rust
-let producer = client.producer(ProducerConfig::new()).await;
+let producer = client.producer(ProducerConfig::new()).await?;
 let record = ProducerRecord::new("topic", Bytes::from("message"));
 producer.send(record).await?;
 producer.flush().await?;
@@ -301,10 +301,10 @@ producer.flush().await?;
 ### Consumer
 
 ```rust
-let consumer = client.consumer(
+let mut consumer = client.consumer(
     ConsumerConfig::new().with_group_id("my-group")
         .with_earliest()
-);
+)?;
 consumer.subscribe(vec!["topic".to_string()]).await?;
 let records = consumer.poll_timeout(Duration::from_millis(5000)).await?;
 ```

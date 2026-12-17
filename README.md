@@ -42,6 +42,11 @@ let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
 // Query cluster metadata
 let brokers = client.metadata().get_all_brokers().await;
 println!("Discovered {} brokers", brokers.len());
+
+// `close(self)` consumes the client and releases all broker connections.
+// Finish or drop producers/consumers first; to share the client between
+// tasks, wrap it in `Arc<Client>` and close the last owner.
+client.close().await?;
 ```
 
 ### Producer
@@ -55,12 +60,12 @@ let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .await?;
 
 // Default config
-let producer = client.producer_default().await;
+let producer = client.producer_default().await?;
 
 // Or with custom config
 let producer = client.producer(
     ProducerConfig::new().with_acks(-1).with_retries(3)
-).await;
+).await?;
 
 // Send messages
 let record = ProducerRecord::new("my-topic", Bytes::from("hello world"));
@@ -80,6 +85,10 @@ for delivery in deliveries {
 
 // Ensure all messages are delivered
 producer.flush().await?;
+
+// Tombstones (null values) are produced with `tombstone` / `with_key`
+let tombstone = ProducerRecord::tombstone("my-topic").with_key("user-42");
+producer.send(tombstone).await?;
 ```
 
 `ProducerConfig` also exposes `with_compression(CompressionType)` (gzip,
@@ -87,6 +96,9 @@ Snappy, LZ4, Zstandard), bounded buffering (`with_buffer_memory` /
 `with_buffer_records`), per-broker `with_max_in_flight`, and
 `with_delivery_timeout`. Ready partitions for the same broker are aggregated
 into one `ProduceRequest`; `send_direct` bypasses batching and retries.
+`ProducerConfig::validate` rejects unusable configurations (zero buffers or
+batches, unsupported `acks`, idempotence/transaction conflicts, out-of-range
+timeouts) with `KafkaError::InvalidConfiguration` when the producer is created.
 
 ### Consumer
 
@@ -97,15 +109,15 @@ let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .build()
     .await?;
 
-// Default group consumer
-let mut consumer = client.consumer_default();
+// Default consumer (direct mode — no group coordination)
+let mut consumer = client.consumer_default()?;
 
 // Or with custom config (group mode)
 let mut consumer = client.consumer(
     ConsumerConfig::new()
         .with_group_id("my-consumer-group")
         .with_earliest()
-);
+)?;
 
 consumer.subscribe(vec!["my-topic".to_string()]).await?;
 
@@ -120,6 +132,11 @@ for record in records {
 `with_read_committed()` enables `READ_COMMITTED` isolation (aborted
 transactional records are filtered out), and `seek_and_wait` invalidates
 in-flight fetches before replaying from the requested offset.
+`ConsumerRecord.value` is `Option<Bytes>`: `None` is a tombstone (null value),
+which is distinct from an empty value (`Some(Bytes::new())`).
+`ConsumerConfig::validate` rejects invalid configurations (zero
+`max_poll_records`, invalid/overflowing timeouts, zero fetch limits, ...) with
+`KafkaError::InvalidConfiguration` when the consumer is created.
 
 ### Admin
 

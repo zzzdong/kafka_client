@@ -98,13 +98,18 @@ async fn main() {
     // Create producer config (will be used later)
     let producer_config = ProducerConfig::new();
 
-    let producer = client.producer(producer_config).await;
+    let producer = client
+        .producer(producer_config)
+        .await
+        .expect("Failed to create producer");
 
     // Consume messages — start before producing
     println!("\n[4] Consuming messages...");
     let consumer_config = ConsumerConfig::new().with_group_id("example-consumer-group");
 
-    let mut consumer = client.consumer(consumer_config);
+    let mut consumer = client
+        .consumer(consumer_config)
+        .expect("Failed to create consumer");
 
     match consumer.subscribe(vec![topic.clone()]).await {
         Ok(_) => println!("Subscribed to topic '{}'", topic),
@@ -152,7 +157,10 @@ async fn main() {
                     r.key
                         .as_ref()
                         .map(|k| String::from_utf8_lossy(k).to_string()),
-                    String::from_utf8_lossy(&r.value)
+                    r.value
+                        .as_deref()
+                        .map(|v| String::from_utf8_lossy(v).into_owned())
+                        .unwrap_or_else(|| "<tombstone>".to_string())
                 );
                 count += 1;
             }

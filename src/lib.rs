@@ -16,11 +16,11 @@
 //!     .await?;
 //!
 //! // Producer — send messages
-//! let producer = client.producer_default().await;
+//! let producer = client.producer_default().await?;
 //! producer.send(ProducerRecord::new("my-topic", b"hello".into())).await?;
 //!
 //! // Consumer — read messages
-//! let mut consumer = client.consumer_default();
+//! let mut consumer = client.consumer_default()?;
 //! consumer.subscribe(vec!["my-topic".into()]).await?;
 //! let records = consumer.poll().await?;
 //!
@@ -30,15 +30,15 @@
 //! # Advanced Configuration
 //!
 //! ```ignore
-//! // Custom producer config
+//! // Custom producer config (invalid configs fail with InvalidConfiguration)
 //! let producer = client.producer(
 //!     ProducerConfig::new().with_acks(-1).with_retries(3)
-//! ).await;
+//! ).await?;
 //!
 //! // Consumer with group coordination  
 //! let mut consumer = client.consumer(
-//!     ConsumerConfig::new("my-group").with_earliest()
-//! );
+//!     ConsumerConfig::new().with_group_id("my-group").with_earliest()
+//! )?;
 //! ```
 
 // Layered architecture
@@ -138,8 +138,13 @@ use tracing::warn;
 ///     .build()
 ///     .await?;
 ///
-/// let producer = client.producer_default().await;
-/// let consumer = client.consumer_default();
+/// let producer = client.producer_default().await?;
+/// let consumer = client.consumer_default()?;
+///
+/// // ... use producer / consumer, then finish or close them ...
+/// drop(producer);
+/// drop(consumer);
+/// client.close().await?;
 /// ```
 pub struct Client {
     cluster: Arc<ClusterClient>,
@@ -160,12 +165,28 @@ impl Client {
 
     /// Create a [`Producer`] with default configuration.
     ///
-    /// Equivalent to `client.producer(ProducerConfig::default()).await`.
-    pub async fn producer_default(&self) -> Producer {
+    /// Equivalent to `client.producer(ProducerConfig::default()).await?`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KafkaError::InvalidConfiguration`] if the configuration fails
+    /// validation (the default configuration is valid; the `Result` keeps the
+    /// factory signature uniform with [`producer`](Self::producer)).
+    pub async fn producer_default(&self) -> Result<Producer> {
         Producer::new(self.cluster.clone(), ProducerConfig::default()).await
     }
 
     /// Create a [`Producer`] with custom configuration.
+    ///
+    /// The configuration is validated before any broker RPC is issued; an
+    /// invalid configuration (zero buffer/batch limits, unsupported `acks`,
+    /// idempotence/transaction conflicts, out-of-range timeouts, ...) returns
+    /// [`KafkaError::InvalidConfiguration`]. See
+    /// [`ProducerConfig::validate`] for the full rule list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KafkaError::InvalidConfiguration`] if `config` is invalid.
     ///
     /// # Example
     ///
@@ -174,7 +195,7 @@ impl Client {
     ///     ProducerConfig::new().with_acks(-1).with_retries(5)
     /// ).await?;
     /// ```
-    pub async fn producer(&self, config: ProducerConfig) -> Producer {
+    pub async fn producer(&self, config: ProducerConfig) -> Result<Producer> {
         Producer::new(self.cluster.clone(), config).await
     }
 
@@ -186,26 +207,41 @@ impl Client {
     ///
     /// Creates a direct-mode consumer (no consumer group). All partitions
     /// of the subscribed topics are fetched directly from the cluster.
-    /// Use [`Consumer`] with `ConsumerConfig::new("my-group")` for
-    /// group-coordinated consumption.
-    pub fn consumer_default(&self) -> Consumer {
+    /// Use [`Consumer`] with `ConsumerConfig::new().with_group_id("my-group")`
+    /// for group-coordinated consumption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KafkaError::InvalidConfiguration`] if the configuration fails
+    /// validation (the default configuration is valid; the `Result` keeps the
+    /// factory signature uniform with [`consumer`](Self::consumer)).
+    pub fn consumer_default(&self) -> Result<Consumer> {
         Consumer::new(self.cluster.clone(), ConsumerConfig::default())
     }
 
     /// Create a [`Consumer`] with custom configuration.
     ///
+    /// The configuration is validated before the background task is spawned;
+    /// an invalid configuration returns [`KafkaError::InvalidConfiguration`]
+    /// instead of panicking or wedging the consumer. See
+    /// [`ConsumerConfig::validate`] for the full rule list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KafkaError::InvalidConfiguration`] if `config` is invalid.
+    ///
     /// # Example
     ///
     /// ```ignore
     /// // Simple consumer (no consumer group)
-    /// let consumer = client.consumer(ConsumerConfig::default());
+    /// let consumer = client.consumer(ConsumerConfig::default())?;
     ///
     /// // Group consumer
     /// let consumer = client.consumer(
-    ///     ConsumerConfig::new("my-group").with_earliest()
-    /// );
+    ///     ConsumerConfig::new().with_group_id("my-group").with_earliest()
+    /// )?;
     /// ```
-    pub fn consumer(&self, config: ConsumerConfig) -> Consumer {
+    pub fn consumer(&self, config: ConsumerConfig) -> Result<Consumer> {
         Consumer::new(self.cluster.clone(), config)
     }
 
@@ -266,7 +302,19 @@ impl Client {
     }
 
     /// Close the client, releasing all broker connections.
-    pub async fn close(&self) -> Result<()> {
+    ///
+    /// Consumes the client: after this call the [`Client`] can no longer be
+    /// used to create producers, consumers or admin clients. This makes the
+    /// shutdown explicit and prevents accidentally reusing a closed client.
+    ///
+    /// [`Producer`], [`Consumer`] and [`AdminClient`](admin::AdminClient)
+    /// values created earlier hold their own reference to the shared
+    /// connection pool (`Arc<ClusterClient>`), so finish or close them before
+    /// calling this method. To share the client between tasks, wrap it in an
+    /// [`Arc`] and call `close` once the last task is done (for example via
+    /// `Arc::try_unwrap(client)` or `Arc::into_inner(client)`); `Client` itself
+    /// is not `Clone`.
+    pub async fn close(self) -> Result<()> {
         self.cluster.close().await
     }
 }

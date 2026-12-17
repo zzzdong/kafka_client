@@ -58,7 +58,12 @@ async fn delete_topics(client: &Client, topics: &[&str]) {
 fn values_of(records: &[kafka_client::ConsumerRecord]) -> Vec<String> {
     records
         .iter()
-        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+        .map(|r| {
+            r.value
+                .as_deref()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .unwrap_or_else(|| "<tombstone>".to_string())
+        })
         .collect()
 }
 
@@ -87,7 +92,8 @@ async fn test_per_broker_aggregates_multiple_topics_and_partitions() {
                     .with_batch_size(64 * 1024 * 1024)
                     .with_max_in_flight(2),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
 
         let mut records = Vec::new();
         let mut expected_a = HashSet::new();
@@ -175,7 +181,8 @@ async fn test_compression_roundtrip() {
                     .with_compression(CompressionType::Gzip)
                     .with_linger(10),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
 
         let mut expected = HashSet::new();
         let mut deliveries = Vec::new();
@@ -229,7 +236,8 @@ async fn test_acks_zero_does_not_wait_for_response() {
                     .with_retries(5)
                     .with_linger(1),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
 
         let send = async {
             for i in 0..5 {
@@ -284,7 +292,8 @@ async fn test_send_batch_auto_flushes_at_batch_size() {
                     .with_linger(60_000)
                     .with_batch_size(1024),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
 
         let records: Vec<ProducerRecord> = (0..20)
             .map(|i| {
@@ -335,7 +344,8 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
                     .with_linger(60_000)
                     .with_batch_size(64 * 1024 * 1024),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
         let oversized: Vec<ProducerRecord> = (0..5)
             .map(|i| {
                 ProducerRecord::new(
@@ -388,7 +398,8 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
                         .with_delivery_timeout(1500)
                         .with_retries(3),
                 )
-                .await,
+                .await
+                .expect("Failed to create producer"),
         );
         let make_batch = |topic: &str, prefix: &str| -> Vec<ProducerRecord> {
             (0..2)
@@ -532,7 +543,8 @@ async fn test_max_in_flight_preserves_partition_order() {
                     .with_linger(60_000)
                     .with_batch_size(64 * 1024 * 1024),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
 
         let mut records = Vec::new();
         for partition in 0..6 {
@@ -605,7 +617,8 @@ async fn test_send_direct_is_single_request_and_keeps_order() {
                     .with_linger(60_000)
                     .with_batch_size(64 * 1024 * 1024),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
         for i in 0..5 {
             let meta = producer
                 .send_direct(
@@ -655,7 +668,8 @@ async fn test_send_direct_is_single_request_and_keeps_order() {
         // Idempotent direct sends attach the next per-partition sequence.
         let idempotent = client
             .producer(ProducerConfig::new().with_linger(60_000))
-            .await;
+            .await
+            .expect("Failed to create producer");
         let mut last_offset = -1;
         for i in 0..3 {
             let meta = idempotent
@@ -729,7 +743,8 @@ async fn test_delivery_timeout_counts_from_enqueue() {
                     .with_batch_size(64 * 1024 * 1024)
                     .with_retries(3),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
 
         let handles = producer
             .send_batch(vec![
@@ -782,7 +797,8 @@ async fn test_buffered_record_expires_without_flush_even_with_long_linger() {
                     .with_linger(10_000)
                     .with_batch_size(64 * 1024 * 1024),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
         let started = Instant::now();
         let handles = producer
             .send_batch(vec![
@@ -834,11 +850,15 @@ async fn test_commit_fails_after_record_failure_and_abort_recovers() {
                 .producer(
                     ProducerConfig::new()
                         .with_transactional_id(unique("acc-txn-fail-id"))
-                        .with_delivery_timeout(400)
+                        // Generous enough for the first transaction-coordinator
+                        // lookup on a freshly started broker; the failing
+                        // record still expires well within the test timeout.
+                        .with_delivery_timeout(1500)
                         .with_linger(60_000)
                         .with_batch_size(64 * 1024 * 1024),
                 )
-                .await,
+                .await
+                .expect("Failed to create producer"),
         );
         producer
             .init_transactions()
@@ -929,7 +949,11 @@ async fn test_commit_fails_after_record_failure_and_abort_recovers() {
         )
         .await;
         assert_eq!(consumed.len(), 1);
-        assert_eq!(String::from_utf8_lossy(&consumed[0].value), "after-abort");
+        assert_eq!(
+            consumed[0].value.as_deref(),
+            Some(&b"after-abort"[..]),
+            "only the committed record may be consumed"
+        );
 
         producer.close().await.expect("close");
         delete_topics(&client, &[&topic]).await;
@@ -953,7 +977,8 @@ async fn test_read_committed_sees_only_committed_transaction() {
                     .with_transactional_id(unique("acc-eos-id"))
                     .with_linger(50),
             )
-            .await;
+            .await
+            .expect("Failed to create producer");
         producer
             .init_transactions()
             .await
@@ -991,14 +1016,16 @@ async fn test_read_committed_sees_only_committed_transaction() {
 
         // A read_committed consumer must see only the committed record, even
         // though the aborted one occupies an earlier offset.
-        let mut consumer = client.consumer(
-            ConsumerConfig::new()
-                .with_group_id(group)
-                .with_auto_offset_reset(AutoOffsetReset::Earliest)
-                .with_isolation_level(IsolationLevel::ReadCommitted)
-                .with_min_bytes(0)
-                .with_max_wait(Duration::from_secs(2)),
-        );
+        let mut consumer = client
+            .consumer(
+                ConsumerConfig::new()
+                    .with_group_id(group)
+                    .with_auto_offset_reset(AutoOffsetReset::Earliest)
+                    .with_isolation_level(IsolationLevel::ReadCommitted)
+                    .with_min_bytes(0)
+                    .with_max_wait(Duration::from_secs(2)),
+            )
+            .expect("Failed to create consumer");
         consumer.subscribe(vec![topic.clone()]).await.unwrap();
         let mut values = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1007,11 +1034,12 @@ async fn test_read_committed_sees_only_committed_transaction() {
                 .poll_timeout(Duration::from_secs(2))
                 .await
                 .expect("poll");
-            values.extend(
-                records
-                    .into_iter()
-                    .map(|r| String::from_utf8_lossy(&r.value).into_owned()),
-            );
+            values.extend(records.into_iter().map(|r| {
+                r.value
+                    .as_deref()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .unwrap_or_else(|| "<tombstone>".to_string())
+            }));
         }
         assert_eq!(
             values,

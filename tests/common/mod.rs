@@ -129,7 +129,10 @@ pub async fn produce_messages(client: &Client, topic: &str, count: i32) -> Vec<R
         .with_retries(10)
         .with_linger(1); // minimum positive linger (interval requires > 0)
 
-    let producer = client.producer(config).await;
+    let producer = client
+        .producer(config)
+        .await
+        .expect("failed to create producer");
 
     let mut metadatas = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -138,7 +141,7 @@ pub async fn produce_messages(client: &Client, topic: &str, count: i32) -> Vec<R
         let meta = producer
             .send(record)
             .await
-            .expect(&format!("Failed to produce msg-{}", i));
+            .unwrap_or_else(|e| panic!("Failed to produce msg-{i}: {e}"));
         metadatas.push(meta);
     }
     producer.flush().await.unwrap();
@@ -157,7 +160,10 @@ pub async fn produce_messages_with_keys(
         .with_timeout(15000)
         .with_retries(10)
         .with_linger(1);
-    let producer = client.producer(config).await;
+    let producer = client
+        .producer(config)
+        .await
+        .expect("failed to create producer");
     let mut metadatas = Vec::with_capacity(count as usize);
     for i in 0..count {
         let key = bytes::Bytes::from(format!("key-{}", i % key_count));
@@ -167,7 +173,7 @@ pub async fn produce_messages_with_keys(
         let meta = producer
             .send(record)
             .await
-            .expect(&format!("Failed to produce keyed msg-{}", i));
+            .unwrap_or_else(|e| panic!("Failed to produce keyed msg-{i}: {e}"));
         metadatas.push(meta);
     }
     producer.flush().await.unwrap();
@@ -199,7 +205,9 @@ pub async fn consume_all_timeout(
     expected_count: i32,
     timeout: Duration,
 ) -> Vec<ConsumerRecord> {
-    let mut consumer = client.consumer(consumer_config(group_id, AutoOffsetReset::Earliest));
+    let mut consumer = client
+        .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
+        .expect("failed to create consumer");
     consumer.subscribe(vec![topic.to_string()]).await.unwrap();
 
     // No assignment wait loop — consumer auto-joins on first poll().
@@ -272,20 +280,19 @@ pub async fn wait_for_new_leader(
 ) -> Option<i32> {
     for _ in 0..max_secs {
         client.refresh_metadata().await.unwrap();
-        if let Some(tm) = client.metadata().get_topic(topic).await {
-            if let Some(p) = tm
+        if let Some(tm) = client.metadata().get_topic(topic).await
+            && let Some(p) = tm
                 .partitions
                 .iter()
                 .find(|p| p.partition_index == partition)
-            {
-                if p.leader_id != old_leader && p.leader_id >= 0 {
-                    println!(
-                        "  Partition {}/{} leader changed: {} -> {}",
-                        topic, partition, old_leader, p.leader_id
-                    );
-                    return Some(p.leader_id);
-                }
-            }
+            && p.leader_id != old_leader
+            && p.leader_id >= 0
+        {
+            println!(
+                "  Partition {}/{} leader changed: {} -> {}",
+                topic, partition, old_leader, p.leader_id
+            );
+            return Some(p.leader_id);
         }
         sleep(Duration::from_secs(1)).await;
     }

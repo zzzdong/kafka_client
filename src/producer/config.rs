@@ -3,10 +3,17 @@
 //! [`ProducerConfig`] is the single place where producer tuning knobs live. It
 //! is a plain value type: setters are pure and clamp values that would make the
 //! producer panic or deadlock (for example a zero `linger_ms`, a zero buffer or
-//! a zero in-flight limit). The accumulator and the broker dispatcher only read
-//! the fields, so configuration bugs cannot silently reach the network layer.
+//! a zero in-flight limit), while [`ProducerConfig::validate`] rejects
+//! configurations that are unusable or contradictory (zero buffers/batches,
+//! unsupported `acks`, idempotence/transaction conflicts, out-of-range
+//! timeouts). Construction validates first and returns
+//! [`KafkaError::InvalidConfiguration`] instead of panicking. The accumulator
+//! and the broker dispatcher only read the fields, so configuration bugs
+//! cannot silently reach the network layer.
 
 use kafka_client_protocol_core::CompressionType;
+
+use crate::error::{KafkaError, Result};
 
 use super::router::PartitionRouting;
 
@@ -30,7 +37,10 @@ pub struct ProducerConfig {
     /// Required acknowledgements from the broker.
     ///
     /// `-1` = all in-sync replicas (default), `1` = leader only, `0` =
-    /// fire-and-forget. Idempotence forces `-1`.
+    /// fire-and-forget. Values other than `-1`, `0` and `1` are rejected by
+    /// [`validate`](Self::validate). Idempotence requires `-1`: setting `0` or
+    /// `1` while idempotence is enabled is rejected at construction, so call
+    /// [`with_idempotence(false)`](Self::with_idempotence) first to use them.
     pub acks: i16,
     /// Per-request timeout passed to the broker in `ProduceRequest.timeout_ms`.
     pub timeout_ms: i32,
@@ -148,8 +158,12 @@ impl ProducerConfig {
 
     /// Set the required acknowledgements (`-1`, `1` or `0`).
     ///
-    /// Idempotent producers still send `acks = -1`; this value only takes
-    /// effect when idempotence is disabled.
+    /// Idempotent producers require `acks = -1`. Calling this with `0` or `1`
+    /// while idempotence is enabled makes the configuration invalid
+    /// ([`validate`](Self::validate) rejects it at construction); disable
+    /// idempotence with [`with_idempotence(false)`](Self::with_idempotence)
+    /// before selecting another `acks` level. Any value outside `-1`, `0`, `1`
+    /// is rejected.
     pub fn with_acks(mut self, acks: i16) -> Self {
         self.acks = acks;
         self
@@ -159,7 +173,10 @@ impl ProducerConfig {
     ///
     /// Disable it only if you need `acks = 0/1` or target a broker older than
     /// Kafka 0.11. Idempotence implies `acks = -1` and effectively unbounded
-    /// retries (bounded by the delivery timeout).
+    /// retries (bounded by the delivery timeout). Enabling idempotence resets
+    /// `acks` to `-1` and `retries` to the maximum; an idempotent configuration
+    /// with `acks != -1` or `retries == 0` is rejected by
+    /// [`validate`](Self::validate).
     pub fn with_idempotence(mut self, enabled: bool) -> Self {
         self.enable_idempotence = enabled;
         if enabled {
@@ -199,10 +216,131 @@ impl ProducerConfig {
         self
     }
 
+    /// Validate the configuration before constructing a producer.
+    ///
+    /// [`Client::producer`](crate::Client::producer) and
+    /// [`Client::producer_default`](crate::Client::producer_default) run this
+    /// check before any broker RPC; an invalid configuration fails with
+    /// [`KafkaError::InvalidConfiguration`] instead of being silently clamped
+    /// or panicking in the background actor.
+    ///
+    /// # Rules
+    ///
+    /// * Buffers/batches: `buffer_memory > 0`, `buffer_records > 0`,
+    ///   `batch_size > 0`, `max_batch_bytes > 0`, `command_queue_capacity > 0`
+    ///   and `max_in_flight_requests >= 1` (a zero command queue would panic
+    ///   `tokio::sync::mpsc::channel`, a zero batch limit would never flush).
+    /// * `acks` must be `-1`, `0` or `1`.
+    /// * Idempotence: `enable_idempotence` requires `acks == -1` and
+    ///   `retries > 0` (Kafka refuses an idempotent producer with `acks = 0/1`
+    ///   or no retries).
+    /// * Transactions: a non-empty `transactional_id` requires idempotence to
+    ///   be enabled (and therefore `acks == -1`); an empty `transactional_id`
+    ///   is rejected.
+    /// * Timeouts: `delivery_timeout_ms` must be in
+    ///   `[1, MAX_DELIVERY_TIMEOUT_MS]` (7 days), `timeout_ms > 0` and
+    ///   `transaction_timeout_ms > 0`.
+    /// * `linger_ms` must not exceed `i32::MAX` milliseconds (the Kafka
+    ///   `int32` linger range). `linger_ms == 0` is accepted and clamped to
+    ///   `1` ms when the producer is constructed; the builder setters continue
+    ///   to clamp zero values, so only fields assigned directly can violate
+    ///   these rules.
+    pub fn validate(&self) -> Result<()> {
+        if self.buffer_memory == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "buffer_memory must be greater than zero".into(),
+            ));
+        }
+        if self.buffer_records == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "buffer_records must be greater than zero".into(),
+            ));
+        }
+        if self.batch_size == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "batch_size must be greater than zero".into(),
+            ));
+        }
+        if self.max_batch_bytes == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "max_batch_bytes must be greater than zero".into(),
+            ));
+        }
+        if self.command_queue_capacity == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "command_queue_capacity must be greater than zero".into(),
+            ));
+        }
+        if self.max_in_flight_requests == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "max_in_flight_requests must be at least 1".into(),
+            ));
+        }
+        if !(-1..=1).contains(&self.acks) {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "acks must be -1, 0 or 1 (got {})",
+                self.acks
+            )));
+        }
+        if self.enable_idempotence && self.acks != -1 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "idempotence requires acks=-1 (got acks={}); call \
+                 `with_idempotence(false)` to use acks 0/1",
+                self.acks
+            )));
+        }
+        if self.enable_idempotence && self.retries == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "idempotence requires retries > 0 (the producer must retry to \
+                 preserve exactly-once delivery)"
+                    .into(),
+            ));
+        }
+        if let Some(transactional_id) = self.transactional_id.as_deref() {
+            if transactional_id.is_empty() {
+                return Err(KafkaError::InvalidConfiguration(
+                    "transactional_id must not be empty".into(),
+                ));
+            }
+            if !self.enable_idempotence {
+                return Err(KafkaError::InvalidConfiguration(
+                    "transactional_id requires idempotence (enable_idempotence=true, acks=-1)"
+                        .into(),
+                ));
+            }
+        }
+        if self.delivery_timeout_ms == 0 || self.delivery_timeout_ms > MAX_DELIVERY_TIMEOUT_MS {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "delivery_timeout_ms must be in [1, {MAX_DELIVERY_TIMEOUT_MS}] (got {})",
+                self.delivery_timeout_ms
+            )));
+        }
+        if self.timeout_ms <= 0 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "timeout_ms must be greater than zero (got {})",
+                self.timeout_ms
+            )));
+        }
+        if self.transaction_timeout_ms <= 0 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "transaction_timeout_ms must be greater than zero (got {})",
+                self.transaction_timeout_ms
+            )));
+        }
+        if self.linger_ms > i32::MAX as u64 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "linger_ms must not exceed i32::MAX milliseconds (got {})",
+                self.linger_ms
+            )));
+        }
+        Ok(())
+    }
+
     /// Clamp direct field assignments into the supported range.
     ///
     /// `ProducerConfig` fields are public, so callers can bypass the setters.
-    /// This is applied when the producer is constructed.
+    /// This is applied when the producer is constructed, after
+    /// [`validate`](Self::validate) has rejected unusable configurations.
     pub(crate) fn normalized(mut self) -> Self {
         self.delivery_timeout_ms = self.delivery_timeout_ms.clamp(1, MAX_DELIVERY_TIMEOUT_MS);
         self.linger_ms = self.linger_ms.max(1);
@@ -253,7 +391,9 @@ impl ProducerConfig {
     /// only be sent between
     /// [`begin_transaction`](crate::Producer::begin_transaction) and
     /// [`commit_transaction`](crate::Producer::commit_transaction) /
-    /// [`abort_transaction`](crate::Producer::abort_transaction).
+    /// [`abort_transaction`](crate::Producer::abort_transaction). The
+    /// transactional id must be non-empty and idempotence must remain enabled;
+    /// otherwise [`validate`](Self::validate) rejects the configuration.
     pub fn with_transactional_id(mut self, transactional_id: impl Into<String>) -> Self {
         self.transactional_id = Some(transactional_id.into());
         self.enable_idempotence = true;
@@ -420,5 +560,166 @@ mod tests {
     fn compression_is_configurable() {
         let config = ProducerConfig::new().with_compression(CompressionType::Gzip);
         assert_eq!(config.compression, CompressionType::Gzip);
+    }
+
+    #[test]
+    fn default_config_validates() {
+        assert!(ProducerConfig::new().validate().is_ok());
+        assert!(
+            ProducerConfig::new()
+                .with_transactional_id("txn-1")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            ProducerConfig::new()
+                .with_idempotence(false)
+                .with_acks(0)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            ProducerConfig::new()
+                .with_idempotence(false)
+                .with_acks(1)
+                .with_retries(0)
+                .validate()
+                .is_ok(),
+            "a non-idempotent producer may disable retries"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_zero_limits() {
+        let cases: Vec<(ProducerConfig, &str)> = vec![
+            (
+                ProducerConfig {
+                    buffer_memory: 0,
+                    ..ProducerConfig::new()
+                },
+                "buffer_memory",
+            ),
+            (
+                ProducerConfig {
+                    buffer_records: 0,
+                    ..ProducerConfig::new()
+                },
+                "buffer_records",
+            ),
+            (
+                ProducerConfig {
+                    batch_size: 0,
+                    ..ProducerConfig::new()
+                },
+                "batch_size",
+            ),
+            (
+                ProducerConfig {
+                    max_batch_bytes: 0,
+                    ..ProducerConfig::new()
+                },
+                "max_batch_bytes",
+            ),
+            (
+                ProducerConfig {
+                    command_queue_capacity: 0,
+                    ..ProducerConfig::new()
+                },
+                "command_queue_capacity",
+            ),
+            (
+                ProducerConfig {
+                    max_in_flight_requests: 0,
+                    ..ProducerConfig::new()
+                },
+                "max_in_flight_requests",
+            ),
+        ];
+        for (config, field) in cases {
+            let err = config.validate().unwrap_err();
+            assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
+            assert!(
+                err.to_string().contains(field),
+                "expected error for {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_acks_and_idempotence_conflicts() {
+        // Only -1, 0 and 1 are valid Kafka acks values.
+        let mut config = ProducerConfig::new();
+        config.acks = 2;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("acks"), "{err}");
+
+        // Idempotence requires acks=-1.
+        let config = ProducerConfig::new().with_acks(1);
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("idempotence requires acks=-1"),
+            "{err}"
+        );
+        let config = ProducerConfig::new().with_acks(0);
+        assert!(config.validate().is_err());
+
+        // Idempotence requires retries > 0.
+        let config = ProducerConfig::new().with_retries(0);
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("idempotence requires retries > 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_transactional_conflicts() {
+        // Transactional producer with idempotence forcibly disabled.
+        let mut config = ProducerConfig::new().with_transactional_id("txn-1");
+        config.enable_idempotence = false;
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("transactional_id requires idempotence"),
+            "{err}"
+        );
+
+        // Empty transactional id.
+        let config = ProducerConfig::new().with_transactional_id("");
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("transactional_id"), "{err}");
+
+        // Direct field edit that breaks the transactional/acks invariant.
+        let mut config = ProducerConfig::new().with_transactional_id("txn-1");
+        config.acks = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_timeouts() {
+        let mut config = ProducerConfig::new();
+        config.delivery_timeout_ms = 0;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("delivery_timeout_ms"), "{err}");
+
+        let mut config = ProducerConfig::new();
+        config.delivery_timeout_ms = MAX_DELIVERY_TIMEOUT_MS + 1;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("delivery_timeout_ms"), "{err}");
+
+        let mut config = ProducerConfig::new();
+        config.timeout_ms = 0;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("timeout_ms"), "{err}");
+
+        let mut config = ProducerConfig::new();
+        config.transaction_timeout_ms = 0;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("transaction_timeout_ms"), "{err}");
+
+        let mut config = ProducerConfig::new();
+        config.linger_ms = i32::MAX as u64 + 1;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("linger_ms"), "{err}");
     }
 }

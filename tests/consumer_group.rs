@@ -32,7 +32,11 @@ async fn wait_for_assignment(
 ) -> std::collections::HashMap<String, Vec<i32>> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let a = consumer.group().assignment().await;
+        let a = consumer
+            .group()
+            .assignment()
+            .await
+            .expect("group assignment");
         let total: usize = a.values().map(|v| v.len()).sum();
         if total > 0 {
             return a;
@@ -53,7 +57,9 @@ async fn test_consumer_group_assignment() {
 
     // 消费者加入组，验证获得分区分配
     let c1_client = build_test_client().await;
-    let mut c1 = c1_client.consumer(consumer_config("cg-group-test", AutoOffsetReset::Earliest));
+    let mut c1 = c1_client
+        .consumer(consumer_config("cg-group-test", AutoOffsetReset::Earliest))
+        .expect("Failed to create consumer");
     c1.subscribe(vec!["tc-group".to_string()]).await.unwrap();
 
     // 等待组加入
@@ -77,7 +83,9 @@ async fn test_consumer_group_rebalance() {
 
     // 消费者 1 加入组
     let c1_client = build_test_client().await;
-    let mut c1 = c1_client.consumer(consumer_config(&group_id, AutoOffsetReset::Earliest));
+    let mut c1 = c1_client
+        .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
+        .expect("Failed to create consumer");
     c1.subscribe(vec!["tc-rebalance".to_string()])
         .await
         .unwrap();
@@ -89,7 +97,9 @@ async fn test_consumer_group_rebalance() {
 
     // 消费者 2 加入同一个组 → 触发 Rebalance
     let c2_client = build_test_client().await;
-    let mut c2 = c2_client.consumer(consumer_config(&group_id, AutoOffsetReset::Earliest));
+    let mut c2 = c2_client
+        .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
+        .expect("Failed to create consumer");
     c2.subscribe(vec!["tc-rebalance".to_string()])
         .await
         .unwrap();
@@ -101,7 +111,7 @@ async fn test_consumer_group_rebalance() {
 
     // 消费者 1 的分配应发生变化（rebalance 后减少）
     sleep(Duration::from_secs(3)).await;
-    let a1_after = c1.group().assignment().await;
+    let a1_after = c1.group().assignment().await.expect("group assignment");
     let total1_after: usize = a1_after.values().map(|v| v.len()).sum();
     println!("  Consumer 1 after rebalance: {} partitions", total1_after);
 
@@ -149,7 +159,9 @@ async fn test_consumer_group_sticky_assignment() {
 
     // Consumer 1 alone owns all partitions.
     let c1_client = build_test_client().await;
-    let mut c1 = c1_client.consumer(sticky_config());
+    let mut c1 = c1_client
+        .consumer(sticky_config())
+        .expect("Failed to create consumer");
     c1.subscribe(vec!["tc-sticky".to_string()]).await.unwrap();
     let a1 = wait_for_assignment(&c1, Duration::from_secs(30)).await;
     let a1_parts: HashSet<i32> = a1.values().flat_map(|v| v.iter()).copied().collect();
@@ -162,7 +174,9 @@ async fn test_consumer_group_sticky_assignment() {
     // Consumer 2 joins: rebalance hands over exactly half, and the sticky
     // assignor keeps consumer 1 on its previous partitions as much as possible.
     let c2_client = build_test_client().await;
-    let mut c2 = c2_client.consumer(sticky_config());
+    let mut c2 = c2_client
+        .consumer(sticky_config())
+        .expect("Failed to create consumer");
     c2.subscribe(vec!["tc-sticky".to_string()]).await.unwrap();
     let a2 = wait_for_assignment(&c2, Duration::from_secs(30)).await;
     let a2_parts: HashSet<i32> = a2.values().flat_map(|v| v.iter()).copied().collect();
@@ -173,7 +187,7 @@ async fn test_consumer_group_sticky_assignment() {
     );
 
     sleep(Duration::from_secs(3)).await;
-    let a1_after = c1.group().assignment().await;
+    let a1_after = c1.group().assignment().await.expect("group assignment");
     let a1_after_parts: HashSet<i32> = a1_after.values().flat_map(|v| v.iter()).copied().collect();
     assert_eq!(a1_after_parts.len(), 2, "consumer 1 should keep half");
     let kept = a1_parts.intersection(&a1_after_parts).count();

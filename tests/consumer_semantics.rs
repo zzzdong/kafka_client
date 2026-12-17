@@ -16,7 +16,7 @@
 mod common;
 
 use common::{build_test_client, compose, run_with_timeout};
-use kafka_client::{ConsumerConfig, ProducerConfig, ProducerRecord};
+use kafka_client::{ConsumerConfig, Header, ProducerConfig, ProducerRecord};
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,7 +49,7 @@ async fn collect_direct(
     expected: usize,
     timeout: Duration,
 ) -> Vec<kafka_client::ConsumerRecord> {
-    let mut consumer = client.consumer(config);
+    let mut consumer = client.consumer(config).expect("Failed to create consumer");
     consumer
         .assign(topic.to_string(), vec![0])
         .await
@@ -66,22 +66,28 @@ async fn collect_direct(
     }
     // Give an extra poll window so a record that should have been filtered
     // (or a duplicate) has a chance to surface before assertions run.
-    if all.len() >= expected {
-        if let Ok(extra) = consumer.poll_timeout(Duration::from_millis(300)).await
-            && !extra.is_empty()
-        {
-            all.extend(extra);
-        }
+    if all.len() >= expected
+        && let Ok(extra) = consumer.poll_timeout(Duration::from_millis(300)).await
+        && !extra.is_empty()
+    {
+        all.extend(extra);
     }
     consumer.close().await.expect("close");
     all
 }
 
 fn values(records: &[kafka_client::ConsumerRecord]) -> HashSet<String> {
-    records
-        .iter()
-        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
-        .collect()
+    records.iter().map(display_value).collect()
+}
+
+/// Human-readable value for assertions/messages: `<tombstone>` for a null
+/// value, otherwise the UTF-8 lossy payload.
+fn display_value(record: &kafka_client::ConsumerRecord) -> String {
+    record
+        .value
+        .as_deref()
+        .map(|v| String::from_utf8_lossy(v).into_owned())
+        .unwrap_or_else(|| "<tombstone>".to_string())
 }
 
 #[tokio::test]
@@ -96,7 +102,8 @@ async fn read_committed_filters_aborted_and_keeps_committed() {
         // Aborted transaction: must never be visible to READ_COMMITTED.
         let producer = client
             .producer(ProducerConfig::new().with_transactional_id(unique("cs-txn")))
-            .await;
+            .await
+            .expect("Failed to create producer");
         producer.init_transactions().await.unwrap();
         producer.begin_transaction().await.unwrap();
         producer
@@ -122,7 +129,10 @@ async fn read_committed_filters_aborted_and_keeps_committed() {
         producer.commit_transaction().await.unwrap();
 
         // Non-transactional record: always visible.
-        let plain = client.producer(ProducerConfig::new()).await;
+        let plain = client
+            .producer(ProducerConfig::new())
+            .await
+            .expect("Failed to create producer");
         plain
             .send(ProducerRecord::new(topic.clone(), "plain-1".into()))
             .await
@@ -177,7 +187,7 @@ async fn read_committed_filters_aborted_and_keeps_committed() {
             "no duplicate or control records expected: {:?}",
             committed
                 .iter()
-                .map(|r| (r.offset, String::from_utf8_lossy(&r.value).into_owned()))
+                .map(|r| (r.offset, display_value(r)))
                 .collect::<Vec<_>>()
         );
 
@@ -197,11 +207,13 @@ async fn poll_never_exceeds_max_poll_records() {
         common::wait_for_topic_ready(&client, &topic, 1).await;
         common::produce_messages(&client, &topic, 30).await;
 
-        let mut consumer = client.consumer(
-            ConsumerConfig::new()
-                .with_earliest()
-                .with_max_poll_records(5),
-        );
+        let mut consumer = client
+            .consumer(
+                ConsumerConfig::new()
+                    .with_earliest()
+                    .with_max_poll_records(5),
+            )
+            .expect("Failed to create consumer");
         consumer
             .assign(topic.clone(), vec![0])
             .await
@@ -245,11 +257,13 @@ async fn seek_and_wait_replays_from_requested_offset_without_stale_duplicates() 
         common::wait_for_topic_ready(&client, &topic, 1).await;
         common::produce_messages(&client, &topic, 12).await;
 
-        let mut consumer = client.consumer(
-            ConsumerConfig::new()
-                .with_earliest()
-                .with_max_poll_records(4),
-        );
+        let mut consumer = client
+            .consumer(
+                ConsumerConfig::new()
+                    .with_earliest()
+                    .with_max_poll_records(4),
+            )
+            .expect("Failed to create consumer");
         consumer
             .assign(topic.clone(), vec![0])
             .await
@@ -313,6 +327,227 @@ async fn seek_and_wait_replays_from_requested_offset_without_stale_duplicates() 
             (4..12).collect::<HashSet<_>>(),
             "replay should cover offsets 4..12 exactly: {offsets:?}"
         );
+
+        delete_topics(&client, &[&topic]).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tombstone_null_value_roundtrips_and_is_distinct_from_empty_value() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let topic = unique("cs-tombstones");
+        common::create_topic(&client, &topic, 1).await;
+        common::wait_for_topic_ready(&client, &topic, 1).await;
+
+        let producer = client
+            .producer(ProducerConfig::new())
+            .await
+            .expect("Failed to create producer");
+
+        // 1) Baseline: key + normal value.
+        producer
+            .send(ProducerRecord::new(topic.clone(), "alive".into()).with_key("user-1"))
+            .await
+            .expect("send alive");
+        // 2) key + null value (tombstone).
+        producer
+            .send(ProducerRecord::tombstone(topic.clone()).with_key("user-1"))
+            .await
+            .expect("send tombstone");
+        // 3) key + explicit zero-length value: must stay Some(empty), not None.
+        producer
+            .send(ProducerRecord::new(topic.clone(), bytes::Bytes::new()).with_key("user-2"))
+            .await
+            .expect("send empty value");
+        // 4) A second tombstone for the same key: the tombstone itself is still
+        //    a readable record (compaction/delete semantics).
+        producer
+            .send(ProducerRecord::tombstone(topic.clone()).with_key("user-2"))
+            .await
+            .expect("send second tombstone");
+        // 5) A tombstone may carry headers; they must survive next to the null
+        //    value.
+        producer
+            .send(
+                ProducerRecord::tombstone(topic.clone())
+                    .with_key("user-3")
+                    .with_headers(vec![Header {
+                        key: "reason".into(),
+                        value: "gdpr-delete".into(),
+                    }]),
+            )
+            .await
+            .expect("send tombstone with header");
+        producer.flush().await.expect("flush");
+        producer.close().await.expect("close producer");
+
+        let records = collect_direct(
+            &client,
+            &topic,
+            ConsumerConfig::new().with_earliest(),
+            5,
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(
+            records.len(),
+            5,
+            "all five records must be readable: {records:?}"
+        );
+
+        let keys: Vec<Option<&[u8]>> = records.iter().map(|r| r.key.as_deref()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                Some(&b"user-1"[..]),
+                Some(&b"user-1"[..]),
+                Some(&b"user-2"[..]),
+                Some(&b"user-2"[..]),
+                Some(&b"user-3"[..]),
+            ],
+            "keys must be preserved on normal, tombstone and empty-value records"
+        );
+
+        // value semantics: None = tombstone, Some(empty) = zero-length value.
+        assert_eq!(records[0].value.as_deref(), Some(&b"alive"[..]));
+        assert_eq!(
+            records[1].value, None,
+            "key + null value must decode as None"
+        );
+        assert_eq!(
+            records[2].value,
+            Some(bytes::Bytes::new()),
+            "key + empty value must decode as Some(empty), not None"
+        );
+        assert_ne!(
+            records[1].value, records[2].value,
+            "tombstone and empty value must stay distinct end to end"
+        );
+        assert_eq!(
+            records[3].value, None,
+            "a repeated tombstone for the same key must remain readable"
+        );
+        assert_eq!(
+            records[4].value, None,
+            "tombstone with headers must keep a null value"
+        );
+        assert_eq!(records[4].key.as_deref(), Some(&b"user-3"[..]));
+        assert_eq!(records[4].headers.len(), 1);
+        assert_eq!(records[4].headers[0].key, "reason");
+        assert_eq!(
+            records[4].headers[0].value.as_ref(),
+            &b"gdpr-delete"[..],
+            "headers on a tombstone must survive"
+        );
+
+        delete_topics(&client, &[&topic]).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn transactional_tombstones_respect_read_committed() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let topic = unique("cs-txn-tombstones");
+        common::create_topic(&client, &topic, 1).await;
+        common::wait_for_topic_ready(&client, &topic, 1).await;
+
+        let producer = client
+            .producer(ProducerConfig::new().with_transactional_id(unique("cs-txn-tombstone")))
+            .await
+            .expect("Failed to create producer");
+        producer
+            .init_transactions()
+            .await
+            .expect("init_transactions");
+
+        // Aborted transaction: a tombstone and a normal record; both must be
+        // invisible to READ_COMMITTED.
+        producer.begin_transaction().await.expect("begin");
+        producer
+            .send(ProducerRecord::tombstone(topic.clone()).with_key("aborted-key"))
+            .await
+            .expect("send aborted tombstone");
+        producer
+            .send(
+                ProducerRecord::new(topic.clone(), "aborted-value".into()).with_key("aborted-key"),
+            )
+            .await
+            .expect("send aborted value");
+        producer.abort_transaction().await.expect("abort");
+
+        // Committed transaction: a normal record and a tombstone for another key.
+        producer.begin_transaction().await.expect("begin 2");
+        producer
+            .send(ProducerRecord::new(topic.clone(), "committed-value".into()).with_key("live-key"))
+            .await
+            .expect("send committed value");
+        producer
+            .send(ProducerRecord::tombstone(topic.clone()).with_key("deleted-key"))
+            .await
+            .expect("send committed tombstone");
+        producer.commit_transaction().await.expect("commit");
+
+        // READ_COMMITTED: only the two committed records; the committed
+        // tombstone stays a null value while the aborted tombstone is filtered.
+        let committed = collect_direct(
+            &client,
+            &topic,
+            ConsumerConfig::new().with_earliest().with_read_committed(),
+            2,
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(
+            committed.len(),
+            2,
+            "aborted transaction must be filtered: {:?}",
+            committed
+                .iter()
+                .map(|r| (r.offset, r.key.clone(), r.value.clone()))
+                .collect::<Vec<_>>()
+        );
+        let committed_keys: Vec<Option<&[u8]>> =
+            committed.iter().map(|r| r.key.as_deref()).collect();
+        assert_eq!(
+            committed_keys,
+            vec![Some(&b"live-key"[..]), Some(&b"deleted-key"[..])]
+        );
+        assert_eq!(committed[0].value.as_deref(), Some(&b"committed-value"[..]));
+        assert_eq!(
+            committed[1].value, None,
+            "a committed tombstone must be visible as None under read_committed"
+        );
+
+        // READ_UNCOMMITTED: the aborted records are visible too, including the
+        // aborted tombstone as None; control markers stay hidden.
+        let uncommitted = collect_direct(
+            &client,
+            &topic,
+            ConsumerConfig::new().with_earliest(),
+            4,
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(
+            uncommitted.len(),
+            4,
+            "read_uncommitted should expose aborted + committed data records"
+        );
+        assert_eq!(
+            uncommitted[0].value, None,
+            "aborted tombstone is readable under read_uncommitted"
+        );
+        assert_eq!(uncommitted[1].value.as_deref(), Some(&b"aborted-value"[..]));
+        assert_eq!(uncommitted[2].key.as_deref(), Some(&b"live-key"[..]));
+        assert_eq!(uncommitted[3].value, None, "committed tombstone");
 
         delete_topics(&client, &[&topic]).await;
         client.close().await.unwrap();

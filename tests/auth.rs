@@ -108,7 +108,10 @@ async fn test_sasl_authentication() {
         common::wait_for_topic_ready(&client, topic, 1).await;
 
         // 生产消息
-        let producer = client.producer(ProducerConfig::new()).await;
+        let producer = client
+            .producer(ProducerConfig::new())
+            .await
+            .expect("Failed to create producer");
 
         for i in 0..5 {
             let record = ProducerRecord::new(topic, bytes::Bytes::from(format!("sasl-msg-{}", i)));
@@ -120,17 +123,23 @@ async fn test_sasl_authentication() {
         producer.flush().await.expect("Failed to flush producer");
         println!("  Produced 5 messages via SASL auth");
 
-        let mut consumer = client.consumer(
-            ConsumerConfig::new()
-                .with_group_id("sasl-auth-test")
-                .with_earliest(),
-        );
+        let mut consumer = client
+            .consumer(
+                ConsumerConfig::new()
+                    .with_group_id("sasl-auth-test")
+                    .with_earliest(),
+            )
+            .expect("Failed to create consumer");
 
         consumer.subscribe(vec![topic.to_string()]).await.unwrap();
 
         // 等待分配
         for i in 0..10 {
-            let assignment = consumer.group().assignment().await;
+            let assignment = consumer
+                .group()
+                .assignment()
+                .await
+                .expect("group assignment");
             let has_partitions: usize = assignment.values().map(|v| v.len()).sum();
             if has_partitions > 0 {
                 println!("  Consumer joined group after ~{}s", i + 1);
@@ -157,7 +166,11 @@ async fn test_sasl_authentication() {
         );
 
         for r in &all {
-            let value = String::from_utf8_lossy(&r.value);
+            let value = r
+                .value
+                .as_deref()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .unwrap_or_else(|| "<tombstone>".to_string());
             println!("    {}", value);
         }
 

@@ -90,7 +90,10 @@ async fn main() {
     println!("\n[3] Producing {} messages to '{}'...", msg_count, topic);
     let producer_config = ProducerConfig::new().with_retries(5); // more retries for large batch resilience
 
-    let producer = client.producer(producer_config).await;
+    let producer = client
+        .producer(producer_config)
+        .await
+        .expect("Failed to create producer");
 
     // Batch all messages to avoid per-message network round-trips
     let records: Vec<ProducerRecord> = (0..msg_count)
@@ -140,7 +143,9 @@ async fn main() {
         .with_max_bytes(1048576)
         .with_max_wait(Duration::from_secs(5));
 
-    let mut consumer = client.consumer(consumer_config);
+    let mut consumer = client
+        .consumer(consumer_config)
+        .expect("Failed to create consumer");
     match consumer.subscribe(vec![topic.clone()]).await {
         Ok(_) => println!("  Subscribed to '{}'", topic),
         Err(e) => {
@@ -160,7 +165,10 @@ async fn main() {
                         "  Received: partition={}, offset={}, value={}",
                         r.partition,
                         r.offset,
-                        String::from_utf8_lossy(&r.value)
+                        r.value
+                            .as_deref()
+                            .map(|v| String::from_utf8_lossy(v).into_owned())
+                            .unwrap_or_else(|| "<tombstone>".to_string())
                     );
                 }
                 all_records.extend(records);

@@ -137,30 +137,92 @@ pub struct Header {
 }
 
 /// Producer record.
+///
+/// # Tombstones (null values)
+///
+/// `value` is an `Option<Bytes>`:
+///
+/// * `Some(bytes)` produces a normal record with that value;
+/// * `None` produces a **tombstone** — a record whose value is null on the
+///   wire (Kafka encodes the value length as `-1`). A tombstone is *not* the
+///   same as an empty value (`Some(Bytes::new())`, encoded with length `0`).
+///   Compacted topics use tombstones to delete the current value of a key, so
+///   a tombstone is normally produced together with a key.
+///
+/// Build a tombstone with [`ProducerRecord::tombstone`] (or clear the value of
+/// an existing record with [`without_value`](Self::without_value)):
+///
+/// ```ignore
+/// let delete = ProducerRecord::tombstone("users").with_key("user-42");
+/// producer.send(delete).await?;
+/// ```
+///
+/// [`ProducerRecord::new`] keeps accepting a plain value (`Bytes` or
+/// `impl Into<Bytes>` through [`with_value`](Self::with_value)) for existing
+/// callers.
 #[derive(Debug, Clone)]
 pub struct ProducerRecord {
     pub topic: String,
     pub partition: Option<i32>,
     pub key: Option<Bytes>,
-    pub value: Bytes,
+    /// Record value; `None` is a tombstone (null value on the wire).
+    pub value: Option<Bytes>,
     pub timestamp: Option<i64>,
     pub headers: Vec<Header>,
 }
 
 impl ProducerRecord {
+    /// Create a record with a value.
+    ///
+    /// The value parameter is `Bytes` (as in previous releases) so existing
+    /// callers that pass `"...".into()` keep compiling. Use
+    /// [`tombstone`](Self::tombstone) to produce a null value, or
+    /// [`with_value`](Self::with_value) to set an `impl Into<Bytes>`.
     pub fn new(topic: impl Into<String>, value: Bytes) -> Self {
         Self {
             topic: topic.into(),
             partition: None,
             key: None,
-            value,
+            value: Some(value),
             timestamp: None,
             headers: Vec::new(),
         }
     }
 
-    pub fn with_key(mut self, key: Bytes) -> Self {
-        self.key = Some(key);
+    /// Create a tombstone record: a record with a null value.
+    ///
+    /// Kafka encodes the value as `-1` (null), which is how compacted topics
+    /// delete the current value for a key. Combine with
+    /// [`with_key`](Self::with_key) so the tombstone targets a specific key.
+    pub fn tombstone(topic: impl Into<String>) -> Self {
+        Self {
+            topic: topic.into(),
+            partition: None,
+            key: None,
+            value: None,
+            timestamp: None,
+            headers: Vec::new(),
+        }
+    }
+
+    /// Set the record value (`Some(value)`).
+    ///
+    /// Accepts anything that converts into [`Bytes`] (`Bytes`, `Vec<u8>`,
+    /// `String`, `&'static str`, ...).
+    pub fn with_value(mut self, value: impl Into<Bytes>) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+
+    /// Clear the record value, turning this record into a tombstone.
+    pub fn without_value(mut self) -> Self {
+        self.value = None;
+        self
+    }
+
+    /// Set the record key.
+    pub fn with_key(mut self, key: impl Into<Bytes>) -> Self {
+        self.key = Some(key.into());
         self
     }
 
@@ -177,6 +239,11 @@ impl ProducerRecord {
     pub fn with_headers(mut self, headers: Vec<Header>) -> Self {
         self.headers = headers;
         self
+    }
+
+    /// Whether this record is a tombstone (null value).
+    pub fn is_tombstone(&self) -> bool {
+        self.value.is_none()
     }
 }
 
@@ -1769,7 +1836,12 @@ pub struct Producer {
 
 impl Producer {
     /// Create the Producer and start the background actor.
-    pub(crate) async fn new(cluster: Arc<ClusterClient>, config: ProducerConfig) -> Self {
+    ///
+    /// Validates `config` first (see [`ProducerConfig::validate`]); an invalid
+    /// configuration returns [`KafkaError::InvalidConfiguration`] before any
+    /// broker RPC is issued or the background task is spawned.
+    pub(crate) async fn new(cluster: Arc<ClusterClient>, config: ProducerConfig) -> Result<Self> {
+        config.validate()?;
         let mut config = config.normalized();
         // Dynamically discover the broker's max.message.bytes to bound
         // per-partition batches. The reactive MESSAGE_TOO_LARGE split path
@@ -1835,7 +1907,7 @@ impl Producer {
             debug!("Producer background task exited");
         });
 
-        Self { command_tx }
+        Ok(Self { command_tx })
     }
 
     /// Send a single message and return its metadata.
@@ -2171,6 +2243,47 @@ mod tests {
         assert_eq!(record.partition, Some(3));
         assert_eq!(record.timestamp, Some(99));
         assert_eq!(record.key.as_deref(), Some(&b"k"[..]));
+        assert_eq!(record.value.as_deref(), Some(&b"v"[..]));
+        assert!(!record.is_tombstone());
         assert_eq!(record.headers.len(), 1);
+    }
+
+    #[test]
+    fn tombstone_and_value_builders_keep_null_versus_empty_distinct() {
+        // `tombstone` produces a null value ...
+        let tombstone = ProducerRecord::tombstone("topic").with_key("k");
+        assert!(tombstone.is_tombstone());
+        assert_eq!(tombstone.value, None);
+        assert_eq!(tombstone.key.as_deref(), Some(&b"k"[..]));
+
+        // ... while `new(topic, Bytes::new())` is an explicit empty value.
+        let empty = ProducerRecord::new("topic", Bytes::new());
+        assert!(!empty.is_tombstone());
+        assert_eq!(empty.value, Some(Bytes::new()));
+        assert_ne!(tombstone.value, empty.value);
+
+        // `with_value` sets (or replaces) the value; `without_value` clears it.
+        let set = ProducerRecord::tombstone("topic").with_value("v");
+        assert_eq!(set.value.as_deref(), Some(&b"v"[..]));
+        assert!(!set.is_tombstone());
+        let cleared = set.without_value();
+        assert_eq!(cleared.value, None);
+        assert!(cleared.is_tombstone());
+    }
+
+    #[test]
+    fn record_wire_size_treats_tombstone_value_as_zero_bytes() {
+        let tombstone = ProducerRecord::tombstone("t").with_key(Bytes::from_static(b"key"));
+        let empty = ProducerRecord::new("t", Bytes::new()).with_key(Bytes::from_static(b"key"));
+        assert_eq!(
+            record_wire_size(&tombstone),
+            record_wire_size(&empty),
+            "a null value has the same wire size as a zero-length value"
+        );
+        let with_value = tombstone.clone().with_value(Bytes::from_static(b"value"));
+        assert_eq!(
+            record_wire_size(&with_value),
+            record_wire_size(&tombstone) + b"value".len()
+        );
     }
 }

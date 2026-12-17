@@ -77,13 +77,14 @@ pub(crate) enum ConsumerCommand {
     GetOffset {
         topic: String,
         partition: i32,
-        reply: oneshot::Sender<Option<i64>>,
+        reply: oneshot::Sender<Result<Option<i64>>>,
     },
     /// Set the next fetch offset for a partition (internal use / fast-forward)
     SetOffset {
         topic: String,
         partition: i32,
         offset: i64,
+        reply: oneshot::Sender<Result<()>>,
     },
     /// Send a heartbeat (group mode only)
     Heartbeat { reply: oneshot::Sender<Result<()>> },
@@ -91,12 +92,12 @@ pub(crate) enum ConsumerCommand {
     Leave { reply: oneshot::Sender<Result<()>> },
     /// Get current partition assignment
     GetAssignment {
-        reply: oneshot::Sender<HashMap<String, Vec<i32>>>,
+        reply: oneshot::Sender<Result<HashMap<String, Vec<i32>>>>,
     },
     /// Get the group's current generation and member id (for transactional
     /// offset commits).
     GetGroupMetadata {
-        reply: oneshot::Sender<(i32, String)>,
+        reply: oneshot::Sender<Result<(i32, String)>>,
     },
     /// Shutdown the background task. When `done` is set it is resolved after
     /// the final offset commit, group leave, fetch-session close and task
@@ -155,8 +156,19 @@ pub struct ConsumerRecord {
     pub partition: i32,
     pub offset: i64,
     pub timestamp: i64,
+    /// Record key, or `None` when the record was produced without a key.
     pub key: Option<Bytes>,
-    pub value: Bytes,
+    /// Record value.
+    ///
+    /// `Some(bytes)` is a normal value; `None` is a **tombstone** (the record
+    /// was produced with a null value, which Kafka encodes as a `-1` length).
+    /// A tombstone is distinct from `Some(Bytes::new())`, which is a
+    /// zero-length value (encoded with length `0`). Compaction uses tombstones
+    /// to delete older values for the same key.
+    pub value: Option<Bytes>,
+    /// Record headers. Unlike the record value, a header value is always
+    /// exposed as bytes (`None` on the wire is surfaced as empty bytes for
+    /// backwards compatibility).
     pub headers: Vec<Header>,
 }
 
@@ -202,7 +214,10 @@ impl RecordBatchCursor {
                 offset,
                 timestamp: self.first_timestamp + rec.timestamp_delta,
                 key: rec.key,
-                value: rec.value.unwrap_or_default(),
+                // Preserve the null/empty distinction end to end: a record
+                // decoded with `value = None` is a tombstone, while
+                // `Some(Bytes::new())` is an empty value.
+                value: rec.value,
                 headers: rec
                     .headers
                     .into_iter()
@@ -259,5 +274,31 @@ mod tests {
         assert!(!cursor.is_exhausted());
         assert!(cursor.next().is_some());
         assert!(cursor.is_exhausted());
+    }
+
+    #[test]
+    fn cursor_preserves_tombstone_versus_empty_value() {
+        let mut batch = RecordBatch::new(0);
+        // A record with no value at all (null value on the wire) ...
+        batch.add_record(Record::new(0, 0).with_key(Bytes::from_static(b"k")));
+        // ... and a record with an explicit zero-length value.
+        batch.add_record(
+            Record::new(1, 0)
+                .with_key(Bytes::from_static(b"k"))
+                .with_value(Bytes::new()),
+        );
+        let mut cursor = RecordBatchCursor::new("t".to_string(), 0, batch, 0);
+
+        let tombstone = cursor.next().expect("tombstone");
+        assert_eq!(tombstone.key.as_deref(), Some(&b"k"[..]));
+        assert_eq!(tombstone.value, None, "null value must stay None");
+
+        let empty = cursor.next().expect("empty value");
+        assert_eq!(empty.key.as_deref(), Some(&b"k"[..]));
+        assert_eq!(
+            empty.value,
+            Some(Bytes::new()),
+            "zero-length value must stay Some(empty)"
+        );
     }
 }

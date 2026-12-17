@@ -215,7 +215,7 @@ async fn start_compose(cluster: &Cluster) {
         .stderr(std::process::Stdio::inherit())
         .status()
         .await
-        .expect(&format!("Failed to execute '{} compose'", cli));
+        .unwrap_or_else(|e| panic!("Failed to execute '{} compose': {e}", cli));
 
     assert!(
         status.success(),
@@ -298,16 +298,13 @@ async fn wait_for_cluster(cluster: &Cluster) {
                 .with_metadata_ttl(Duration::from_secs(5))
                 .build()
                 .await;
-            match client {
-                Ok(c) => {
-                    let meta_result = c.refresh_metadata().await;
-                    let _ = c.close().await;
-                    if meta_result.is_ok() {
-                        eprintln!("  Kafka API ready after ~{}s", attempt);
-                        return;
-                    }
+            if let Ok(c) = client {
+                let meta_result = c.refresh_metadata().await;
+                let _ = c.close().await;
+                if meta_result.is_ok() {
+                    eprintln!("  Kafka API ready after ~{}s", attempt);
+                    return;
                 }
-                Err(_) => {}
             }
             if std::time::Instant::now() + Duration::from_secs(3) > deadline {
                 panic!("Timeout waiting for Kafka API at {:?}", addrs);

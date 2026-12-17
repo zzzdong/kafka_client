@@ -67,6 +67,108 @@ use crate::error::{KafkaError, Result};
 /// RPC, `try_poll` returns "no data" instead of blocking the caller.
 const TRY_POLL_FACADE_TIMEOUT: Duration = Duration::from_millis(20);
 
+/// Upper bound for consumer timeouts that are sent to the broker as `i32`
+/// milliseconds (or converted with `as i32` internally).
+const MAX_BROKER_TIMEOUT_MS: u128 = i32::MAX as u128;
+
+/// Validate one duration that is transmitted as `i32` milliseconds.
+fn validate_timeout_ms(name: &str, value: Duration) -> Result<()> {
+    let millis = value.as_millis();
+    if millis == 0 {
+        return Err(KafkaError::InvalidConfiguration(format!(
+            "{name} must be at least 1 ms (got {value:?})"
+        )));
+    }
+    if millis > MAX_BROKER_TIMEOUT_MS {
+        return Err(KafkaError::InvalidConfiguration(format!(
+            "{name} must fit in i32 milliseconds (max {MAX_BROKER_TIMEOUT_MS} ms, got {millis} ms)"
+        )));
+    }
+    Ok(())
+}
+
+impl ConsumerConfig {
+    /// Validate this configuration before constructing a consumer.
+    ///
+    /// [`Client::consumer`](crate::Client::consumer) and
+    /// [`Client::consumer_default`](crate::Client::consumer_default) call this
+    /// before spawning the background task; an invalid configuration fails
+    /// with [`KafkaError::InvalidConfiguration`] instead of panicking or
+    /// wedging the consumer. The same check is available to callers that want
+    /// to validate a configuration up front.
+    ///
+    /// # Rules
+    ///
+    /// * `group_id`: when set, must be a non-empty string.
+    /// * `max_poll_records` must be greater than zero.
+    /// * `auto_commit_interval` must be between 1 ms and `i32::MAX` ms (it
+    ///   drives a `tokio::time::interval`, which panics on a zero period).
+    /// * `min_bytes >= 0`, `max_bytes > 0`, `partition_max_bytes > 0`.
+    /// * `max_wait`, `max_poll_interval`, `session_timeout`, `rebalance_timeout`
+    ///   and `heartbeat_interval` must be between 1 ms and `i32::MAX` ms, so
+    ///   the broker-facing `i32` millisecond fields cannot overflow.
+    /// * In group mode, `heartbeat_interval` must be shorter than
+    ///   `session_timeout` (Kafka requires it; otherwise the member can be
+    ///   evicted before its first heartbeat).
+    /// * `retries >= 0`; `retry_backoff` must be between 1 ms and
+    ///   `i32::MAX` ms so retry scheduling cannot overflow.
+    ///
+    /// `isolation_level` is a closed enum (`ReadUncommitted` / `ReadCommitted`),
+    /// so an invalid isolation level cannot be expressed.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(group_id) = self.group_id.as_deref()
+            && group_id.is_empty()
+        {
+            return Err(KafkaError::InvalidConfiguration(
+                "group_id must not be empty; use None for a direct-mode consumer".into(),
+            ));
+        }
+        if self.max_poll_records == 0 {
+            return Err(KafkaError::InvalidConfiguration(
+                "max_poll_records must be greater than zero".into(),
+            ));
+        }
+        validate_timeout_ms("auto_commit_interval", self.auto_commit_interval)?;
+        if self.min_bytes < 0 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "min_bytes must be non-negative (got {})",
+                self.min_bytes
+            )));
+        }
+        if self.max_bytes <= 0 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "max_bytes must be greater than zero (got {})",
+                self.max_bytes
+            )));
+        }
+        if self.partition_max_bytes <= 0 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "partition_max_bytes must be greater than zero (got {})",
+                self.partition_max_bytes
+            )));
+        }
+        validate_timeout_ms("max_wait", self.max_wait)?;
+        validate_timeout_ms("max_poll_interval", self.max_poll_interval)?;
+        validate_timeout_ms("session_timeout", self.session_timeout)?;
+        validate_timeout_ms("rebalance_timeout", self.rebalance_timeout)?;
+        validate_timeout_ms("heartbeat_interval", self.heartbeat_interval)?;
+        if self.group_id.is_some() && self.heartbeat_interval >= self.session_timeout {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "heartbeat_interval ({:?}) must be shorter than session_timeout ({:?})",
+                self.heartbeat_interval, self.session_timeout
+            )));
+        }
+        if self.retries < 0 {
+            return Err(KafkaError::InvalidConfiguration(format!(
+                "retries must be non-negative (got {})",
+                self.retries
+            )));
+        }
+        validate_timeout_ms("retry_backoff", self.retry_backoff)?;
+        Ok(())
+    }
+}
+
 // ===========================================================================
 // ConsumerStream — auto-closing streaming wrapper
 // ===========================================================================
@@ -183,7 +285,13 @@ pub struct Consumer {
 }
 
 impl Consumer {
-    pub(crate) fn new(cluster: Arc<ClusterClient>, config: ConsumerConfig) -> Self {
+    /// Create a consumer and start its background task.
+    ///
+    /// Validates `config` first; see [`ConsumerConfig::validate`] for the
+    /// rules. Returns [`KafkaError::InvalidConfiguration`] for an invalid
+    /// configuration without spawning a task.
+    pub(crate) fn new(cluster: Arc<ClusterClient>, config: ConsumerConfig) -> Result<Self> {
+        config.validate()?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         let is_group = config.group_id.is_some();
@@ -192,7 +300,7 @@ impl Consumer {
         spawn_consumer_task(cluster, config, cmd_rx);
 
         let cmd_tx_clone = cmd_tx.clone();
-        Self {
+        Ok(Self {
             cmd_tx,
             offset_handle: handles::OffsetHandle {
                 cmd_tx: cmd_tx_clone.clone(),
@@ -202,7 +310,7 @@ impl Consumer {
             },
             is_group,
             max_poll_records,
-        }
+        })
     }
 
     /// Subscribe to topics.
@@ -445,11 +553,24 @@ impl Consumer {
     }
 
     /// Access offset management handle.
+    ///
+    /// Every handle method returns a [`Result`]: once this consumer's
+    /// background task has terminated, `get`/`set`/`commit` return
+    /// [`KafkaError::ConnectionClosed`] instead of `None`, a silent no-op or a
+    /// default value. A rejected request (for example a negative offset passed
+    /// to [`OffsetHandle::set`]) is reported as an error as well.
     pub fn offsets(&self) -> &OffsetHandle {
         &self.offset_handle
     }
 
     /// Access group coordination handle.
+    ///
+    /// Query methods ([`GroupHandle::assignment`],
+    /// [`GroupHandle::generation`], [`GroupHandle::member_id`]) and
+    /// [`GroupHandle::heartbeat`]/[`GroupHandle::leave`]/[`GroupHandle::commit`]
+    /// return a [`Result`], so a terminated consumer or a failed group RPC is
+    /// observable instead of looking like an empty assignment, generation `0`
+    /// or an empty member id.
     pub fn group(&self) -> &GroupHandle {
         &self.group_handle
     }
@@ -583,5 +704,123 @@ mod tests {
             StreamAction::RetryAfter(Duration::from_millis(200)),
             "NoOffsetStored keeps waiting rather than ending as EOF"
         );
+    }
+
+    #[test]
+    fn default_consumer_config_validates() {
+        assert!(ConsumerConfig::new().validate().is_ok());
+        assert!(ConsumerConfig::new().with_group_id("g").validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_zero_max_poll_records() {
+        let err = ConsumerConfig::new()
+            .with_max_poll_records(0)
+            .validate()
+            .unwrap_err();
+        assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
+        assert!(err.to_string().contains("max_poll_records"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_zero_or_overflowing_durations() {
+        let cases: Vec<(ConsumerConfig, &str)> = vec![
+            (
+                ConsumerConfig::new().with_max_wait(Duration::ZERO),
+                "max_wait",
+            ),
+            (
+                ConsumerConfig::new().with_max_poll_interval(Duration::ZERO),
+                "max_poll_interval",
+            ),
+            (
+                ConsumerConfig::new().with_session_timeout(Duration::ZERO),
+                "session_timeout",
+            ),
+            (
+                ConsumerConfig::new().with_rebalance_timeout(Duration::ZERO),
+                "rebalance_timeout",
+            ),
+            (
+                ConsumerConfig::new().with_heartbeat_interval(Duration::ZERO),
+                "heartbeat_interval",
+            ),
+            (
+                ConsumerConfig::new().with_max_wait(Duration::from_millis(i32::MAX as u64 + 1)),
+                "max_wait",
+            ),
+            (
+                ConsumerConfig::new()
+                    .with_session_timeout(Duration::from_millis(i32::MAX as u64 + 1)),
+                "session_timeout",
+            ),
+            (
+                ConsumerConfig::new().with_auto_commit_interval(Duration::ZERO),
+                "auto_commit_interval",
+            ),
+            (
+                ConsumerConfig::new()
+                    .with_auto_commit_interval(Duration::from_millis(i32::MAX as u64 + 1)),
+                "auto_commit_interval",
+            ),
+            (
+                ConsumerConfig::new().with_retry_backoff(Duration::ZERO),
+                "retry_backoff",
+            ),
+            (
+                ConsumerConfig::new()
+                    .with_retry_backoff(Duration::from_millis(i32::MAX as u64 + 1)),
+                "retry_backoff",
+            ),
+        ];
+        for (config, field) in cases {
+            let err = config.validate().unwrap_err();
+            assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
+            assert!(
+                err.to_string().contains(field),
+                "expected error for {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_fetch_sizes_and_group_settings() {
+        let cases: Vec<(ConsumerConfig, &str)> = vec![
+            (ConsumerConfig::new().with_min_bytes(-1), "min_bytes"),
+            (ConsumerConfig::new().with_max_bytes(0), "max_bytes"),
+            (
+                ConsumerConfig::new().with_partition_max_bytes(0),
+                "partition_max_bytes",
+            ),
+            (ConsumerConfig::new().with_group_id(""), "group_id"),
+            (ConsumerConfig::new().with_retries(-1), "retries"),
+        ];
+        for (config, field) in cases {
+            let err = config.validate().unwrap_err();
+            assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
+            assert!(
+                err.to_string().contains(field),
+                "expected error for {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_requires_heartbeat_shorter_than_session_timeout_in_group_mode() {
+        // Group mode: a heartbeat at/after the session timeout would evict the
+        // member before it can heartbeat.
+        let config = ConsumerConfig::new()
+            .with_group_id("g")
+            .with_session_timeout(Duration::from_secs(10))
+            .with_heartbeat_interval(Duration::from_secs(10));
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("heartbeat_interval"), "{err}");
+
+        // Direct mode does not use the heartbeat loop, so the same values are
+        // accepted there.
+        let direct = ConsumerConfig::new()
+            .with_session_timeout(Duration::from_secs(10))
+            .with_heartbeat_interval(Duration::from_secs(10));
+        assert!(direct.validate().is_ok());
     }
 }

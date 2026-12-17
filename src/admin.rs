@@ -198,11 +198,24 @@ pub struct NewTopic {
     /// Topic name (required).
     pub name: String,
     /// Number of partitions.
+    ///
+    /// Ignored when [`replica_assignments`](Self::replica_assignments) is set:
+    /// [`AdminClient::create_topics`] sends `-1` for this field in that case
+    /// (a Kafka requirement), regardless of the value stored here.
     pub num_partitions: i32,
     /// Replication factor.
+    ///
+    /// Ignored when [`replica_assignments`](Self::replica_assignments) is set:
+    /// [`AdminClient::create_topics`] sends `-1` for this field in that case
+    /// (a Kafka requirement), regardless of the value stored here.
     pub replication_factor: i16,
     /// Optional per-partition replica assignments.
-    /// When specified, `num_partitions` and `replication_factor` are ignored.
+    ///
+    /// When specified, the explicit assignments define the partition count and
+    /// replicas; [`AdminClient::create_topics`] sends `num_partitions = -1` and
+    /// `replication_factor = -1` as required by Kafka, so callers do not need
+    /// to pass `-1` themselves (the `num_partitions`/`replication_factor`
+    /// values are ignored either way).
     pub replica_assignments: Option<Vec<Vec<i32>>>,
     /// Optional topic-level configs (e.g. `("retention.ms", "86400000")`).
     pub configs: Vec<(String, String)>,
@@ -229,9 +242,65 @@ impl NewTopic {
 
     /// Use custom partition replica assignments instead of a uniform
     /// replication factor.
+    ///
+    /// The partition count is `assignments.len()` and each entry lists the
+    /// broker ids holding that partition's replicas. When set,
+    /// `num_partitions` and `replication_factor` are ignored by
+    /// [`AdminClient::create_topics`], which sends `-1` for both as Kafka
+    /// requires.
     pub fn with_replica_assignments(mut self, assignments: Vec<Vec<i32>>) -> Self {
         self.replica_assignments = Some(assignments);
         self
+    }
+}
+
+/// Build the `CreatableTopic` wire DTO for a [`NewTopic`].
+///
+/// Kafka requires `num_partitions = -1` and `replication_factor = -1` whenever
+/// explicit `assignments` are present. The wire values are therefore derived
+/// here from `replica_assignments` instead of trusting the caller to pass `-1`:
+/// any `num_partitions`/`replication_factor` on `NewTopic` is ignored for
+/// assignment-based creation.
+fn creatable_topic(topic: &NewTopic) -> CreatableTopic {
+    let has_assignments = topic.replica_assignments.is_some();
+    let assignments: Vec<CreatableReplicaAssignment> = topic
+        .replica_assignments
+        .as_ref()
+        .map(|a| {
+            a.iter()
+                .enumerate()
+                .map(|(idx, ids)| CreatableReplicaAssignment {
+                    partition_index: idx as i32,
+                    broker_ids: ids.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let configs: Vec<CreatableTopicConfig> = topic
+        .configs
+        .iter()
+        .map(|(k, v)| CreatableTopicConfig {
+            name: k.clone(),
+            value: Some(v.clone()),
+        })
+        .collect();
+
+    CreatableTopic {
+        name: topic.name.clone(),
+        // Kafka rejects manual replica assignments unless both fields are -1.
+        num_partitions: if has_assignments {
+            -1
+        } else {
+            topic.num_partitions
+        },
+        replication_factor: if has_assignments {
+            -1
+        } else {
+            topic.replication_factor
+        },
+        assignments,
+        configs,
     }
 }
 
@@ -909,41 +978,7 @@ impl AdminClient {
             return Ok(Vec::new());
         }
 
-        let creatable: Vec<CreatableTopic> = topics
-            .iter()
-            .map(|t| {
-                let assignments: Vec<CreatableReplicaAssignment> = t
-                    .replica_assignments
-                    .as_ref()
-                    .map(|a| {
-                        a.iter()
-                            .enumerate()
-                            .map(|(idx, ids)| CreatableReplicaAssignment {
-                                partition_index: idx as i32,
-                                broker_ids: ids.clone(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let configs: Vec<CreatableTopicConfig> = t
-                    .configs
-                    .iter()
-                    .map(|(k, v)| CreatableTopicConfig {
-                        name: k.clone(),
-                        value: Some(v.clone()),
-                    })
-                    .collect();
-
-                CreatableTopic {
-                    name: t.name.clone(),
-                    num_partitions: t.num_partitions,
-                    replication_factor: t.replication_factor,
-                    assignments,
-                    configs,
-                }
-            })
-            .collect();
+        let creatable: Vec<CreatableTopic> = topics.iter().map(creatable_topic).collect();
 
         let request = CreateTopicsRequest {
             topics: creatable,
@@ -4192,6 +4227,46 @@ mod tests {
         assert!(results[1].error_code.is_ok());
         assert_eq!(results[2].topic.as_deref(), Some("zeta"));
         assert_eq!(results[2].partition, 1);
+    }
+
+    #[test]
+    fn creatable_topic_forces_minus_one_for_replica_assignments() {
+        let uniform = NewTopic::new("uniform", 3, 2).with_config("retention.ms", "1000");
+        let spec = creatable_topic(&uniform);
+        assert_eq!(spec.name, "uniform");
+        assert_eq!(spec.num_partitions, 3);
+        assert_eq!(spec.replication_factor, 2);
+        assert!(spec.assignments.is_empty());
+        assert_eq!(spec.configs.len(), 1);
+        assert_eq!(spec.configs[0].name, "retention.ms");
+        assert_eq!(spec.configs[0].value.as_deref(), Some("1000"));
+
+        // Realistic (non -1) values must be ignored when assignments are given:
+        // Kafka requires -1/-1 on the wire for manual replica assignments.
+        let assigned =
+            NewTopic::new("assigned", 4, 3).with_replica_assignments(vec![vec![1, 2], vec![2, 3]]);
+        let spec = creatable_topic(&assigned);
+        assert_eq!(spec.name, "assigned");
+        assert_eq!(
+            spec.num_partitions, -1,
+            "assignments require num_partitions=-1"
+        );
+        assert_eq!(
+            spec.replication_factor, -1,
+            "assignments require replication_factor=-1"
+        );
+        assert_eq!(spec.assignments.len(), 2);
+        assert_eq!(spec.assignments[0].partition_index, 0);
+        assert_eq!(spec.assignments[0].broker_ids, vec![1, 2]);
+        assert_eq!(spec.assignments[1].partition_index, 1);
+        assert_eq!(spec.assignments[1].broker_ids, vec![2, 3]);
+
+        // Passing -1 explicitly keeps working.
+        let explicit = NewTopic::new("explicit", -1, -1).with_replica_assignments(vec![vec![0]]);
+        let spec = creatable_topic(&explicit);
+        assert_eq!(spec.num_partitions, -1);
+        assert_eq!(spec.replication_factor, -1);
+        assert_eq!(spec.assignments.len(), 1);
     }
 
     #[test]

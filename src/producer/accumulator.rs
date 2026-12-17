@@ -46,7 +46,9 @@ pub(crate) type PartitionKey = (String, i32);
 /// timestamp, offset deltas, headers) so a buffer full of tiny records still
 /// consumes budget.
 pub(crate) fn record_wire_size(record: &ProducerRecord) -> usize {
-    record.value.len()
+    // A tombstone (`None`) contributes no value bytes; it is still accounted
+    // for by the fixed per-record overhead below.
+    record.value.as_ref().map(|v| v.len()).unwrap_or(0)
         + record.key.as_ref().map(|k| k.len()).unwrap_or(0)
         + record
             .headers
@@ -724,8 +726,8 @@ mod tests {
         let (left, right) = split_chunk(chunk);
         assert_eq!(left.entries.len(), 2);
         assert_eq!(right.entries.len(), 3);
-        assert_eq!(&left.entries[0].record.value[..], b"v0");
-        assert_eq!(&right.entries[2].record.value[..], b"v4");
+        assert_eq!(left.entries[0].record.value.as_deref(), Some(&b"v0"[..]));
+        assert_eq!(right.entries[2].record.value.as_deref(), Some(&b"v4"[..]));
 
         let base = RecordMetadata {
             topic: "t".into(),

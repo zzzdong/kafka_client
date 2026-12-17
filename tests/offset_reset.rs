@@ -36,15 +36,20 @@ async fn test_offset_reset_policies() {
     common::produce_messages(&client, "tc-latest", 3).await;
 
     let latest_client = build_test_client().await;
-    let mut consumer =
-        latest_client.consumer(consumer_config("cg-latest-test", AutoOffsetReset::Latest));
+    let mut consumer = latest_client
+        .consumer(consumer_config("cg-latest-test", AutoOffsetReset::Latest))
+        .expect("Failed to create consumer");
     consumer
         .subscribe(vec!["tc-latest".to_string()])
         .await
         .unwrap();
 
     loop {
-        let a = consumer.group().assignment().await;
+        let a = consumer
+            .group()
+            .assignment()
+            .await
+            .expect("group assignment");
         let total: usize = a.values().map(|v| v.len()).sum();
         if total > 0 {
             break;

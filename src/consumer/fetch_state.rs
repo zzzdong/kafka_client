@@ -436,7 +436,7 @@ mod tests {
             offset: 0,
             timestamp: 0,
             key: None,
-            value: Bytes::new(),
+            value: Some(Bytes::new()),
             headers: Vec::new(),
         }]);
         let old_epoch = state.epochs().current_partition_epoch("t", 0);

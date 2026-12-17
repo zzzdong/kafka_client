@@ -350,7 +350,7 @@ mod tests {
             offset,
             timestamp: 0,
             key: None,
-            value: Bytes::new(),
+            value: Some(Bytes::new()),
             headers: Vec::new(),
         }
     }

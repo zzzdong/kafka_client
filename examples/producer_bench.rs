@@ -124,11 +124,14 @@ async fn main() {
         client
             .producer(
                 ProducerConfig::new()
+                    // Idempotence requires acks=-1; ACKS=1/0 users opt out.
+                    .with_idempotence(acks == -1)
                     .with_acks(acks)
                     .with_batch_size(batch_size)
                     .with_linger(linger_ms),
             )
-            .await,
+            .await
+            .expect("Failed to create producer"),
     );
 
     // ── Payload ──

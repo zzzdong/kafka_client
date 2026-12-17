@@ -109,13 +109,15 @@ async fn test_admin_topic_and_cluster_operations() {
         );
 
         // Create with explicit replica assignments (exercises the
-        // partition_index mapping; num_partitions/replication_factor must be
-        // -1 for manual assignments).
+        // partition_index mapping). Realistic num_partitions/replication_factor
+        // values are passed on purpose: create_topics must ignore them and send
+        // num_partitions=-1, replication_factor=-1 as Kafka requires whenever
+        // replica assignments are present.
         let assigned_topic = unique("admin-assigned");
         let broker_id = cluster.brokers[0].id;
         let result = admin
             .create_topic(
-                &NewTopic::new(assigned_topic.clone(), -1, -1)
+                &NewTopic::new(assigned_topic.clone(), 1, 1)
                     .with_replica_assignments(vec![vec![broker_id]]),
             )
             .await
@@ -124,6 +126,21 @@ async fn test_admin_topic_and_cluster_operations() {
             result.is_success() || result.already_exists(),
             "create topic with assignments failed: {}",
             result.error_code
+        );
+        common::wait_for_topic_ready(&client, &assigned_topic, 1).await;
+        let assigned = admin
+            .describe_topics(std::slice::from_ref(&assigned_topic))
+            .await
+            .expect("describe assigned topic");
+        assert_eq!(
+            assigned[0].partitions.len(),
+            1,
+            "explicit replica assignment defines exactly one partition"
+        );
+        assert!(
+            assigned[0].partitions[0].replicas.contains(&broker_id),
+            "assigned partition must be hosted on the requested broker {broker_id}: {:?}",
+            assigned[0].partitions[0].replicas
         );
 
         // Regular topic + describe + list + delete.
@@ -770,7 +787,9 @@ async fn test_admin_delete_records() {
         );
 
         // Records before the deletion point must be gone.
-        let mut consumer = client.consumer(ConsumerConfig::new().with_earliest());
+        let mut consumer = client
+            .consumer(ConsumerConfig::new().with_earliest())
+            .expect("Failed to create consumer");
         consumer.assign(topic.clone(), vec![0]).await.unwrap();
         let records = consumer
             .poll_timeout(Duration::from_secs(5))

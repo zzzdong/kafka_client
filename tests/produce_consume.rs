@@ -38,7 +38,10 @@ async fn test_produce_and_consume() {
                 r.topic,
                 r.partition,
                 r.offset,
-                String::from_utf8_lossy(&r.value)
+                r.value
+                    .as_deref()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .unwrap_or_else(|| "<tombstone>".to_string())
             );
         }
 
@@ -65,7 +68,10 @@ async fn test_produce_with_headers() {
         // Refresh metadata before producing to avoid NOT_LEADER_OR_FOLLOWER
         client.refresh_metadata().await.unwrap();
 
-        let producer = client.producer(ProducerConfig::new()).await;
+        let producer = client
+            .producer(ProducerConfig::new())
+            .await
+            .expect("Failed to create producer");
 
         let record =
             kafka_client::ProducerRecord::new("tc-headers", bytes::Bytes::from("msg-with-headers"))
@@ -111,7 +117,8 @@ async fn test_produce_to_explicit_partition() {
 
         let producer = client
             .producer(ProducerConfig::new().with_retries(10))
-            .await;
+            .await
+            .expect("Failed to create producer");
 
         // Wait for topic metadata to be fully propagated
         client.refresh_metadata().await.unwrap();
@@ -157,7 +164,10 @@ async fn test_produce_with_acks_all() {
             .with_timeout(15000)
             .with_retries(10);
 
-        let producer = client.producer(config).await;
+        let producer = client
+            .producer(config)
+            .await
+            .expect("Failed to create producer");
 
         // Refresh metadata to ensure partition leader is known
         client.refresh_metadata().await.unwrap();

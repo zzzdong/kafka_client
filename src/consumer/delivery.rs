@@ -504,7 +504,7 @@ mod tests {
             offset: 7,
             timestamp: 1,
             key: None,
-            value: Bytes::from_static(b"v"),
+            value: Some(Bytes::from_static(b"v")),
             headers: vec![Header {
                 key: "h".into(),
                 value: Bytes::from_static(b"x"),

@@ -85,7 +85,7 @@ async fn test_kerberos_multi_broker_gssapi() {
 
     // 故意设置一个全局 broker_hostname: 只有当"连接级主机名优先"的修复
     // 生效时, broker2/3 才能用各自 advertised host 认证通过。
-    let client = 'retry: loop {
+    let client = 'retry: {
         for attempt in 1..=20 {
             match kafka_client::Client::builder(vec![bootstrap.clone()])
                 .with_kerberos(creds.clone())

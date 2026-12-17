@@ -342,19 +342,24 @@ impl ConsumerOrchestrator {
                 partition,
                 reply,
             } => {
-                let _ = reply.send(self.positions.next_offset(&topic, partition));
+                // `Ok(None)` is reserved for "this partition has no position
+                // yet"; a closed channel is reported by the handle itself.
+                let _ = reply.send(Ok(self.positions.next_offset(&topic, partition)));
             }
             ConsumerCommand::SetOffset {
                 topic,
                 partition,
                 offset,
+                reply,
             } => {
                 if let Err(e) = validate_seek_offset(offset) {
                     warn!("Ignoring SetOffset for {topic}/{partition}: {e}");
+                    let _ = reply.send(Err(e));
                     return;
                 }
                 self.positions.set_position(&topic, partition, offset);
                 self.fetcher.invalidate_partition(&topic, partition);
+                let _ = reply.send(Ok(()));
                 self.pump().await;
             }
             ConsumerCommand::Heartbeat { reply } => {
@@ -375,10 +380,10 @@ impl ConsumerOrchestrator {
                 let _ = reply.send(result);
             }
             ConsumerCommand::GetAssignment { reply } => {
-                let _ = reply.send(self.assignment.clone());
+                let _ = reply.send(Ok(self.assignment.clone()));
             }
             ConsumerCommand::GetGroupMetadata { reply } => {
-                let _ = reply.send((self.group.generation_id, self.group.member_id.clone()));
+                let _ = reply.send(Ok((self.group.generation_id, self.group.member_id.clone())));
             }
             ConsumerCommand::Unsubscribe { reply } => {
                 // A failed LeaveGroup must not prevent local cleanup; the member

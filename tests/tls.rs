@@ -140,7 +140,10 @@ async fn test_tls_produce_and_consume() {
     println!("  Topic '{}' created", topic);
     common::wait_for_topic_ready(&client, topic, 1).await;
 
-    let producer = client.producer(ProducerConfig::new()).await;
+    let producer = client
+        .producer(ProducerConfig::new())
+        .await
+        .expect("Failed to create producer");
 
     for i in 0..5 {
         let record = ProducerRecord::new(topic, bytes::Bytes::from(format!("tls-msg-{}", i)));
@@ -152,11 +155,13 @@ async fn test_tls_produce_and_consume() {
     producer.flush().await.expect("Failed to flush producer");
     println!("  Produced 5 messages via TLS");
 
-    let mut consumer = client.consumer(
-        ConsumerConfig::new()
-            .with_group_id("tls-test-group")
-            .with_earliest(),
-    );
+    let mut consumer = client
+        .consumer(
+            ConsumerConfig::new()
+                .with_group_id("tls-test-group")
+                .with_earliest(),
+        )
+        .expect("Failed to create consumer");
 
     consumer
         .subscribe(vec![topic.to_string()])
@@ -164,7 +169,11 @@ async fn test_tls_produce_and_consume() {
         .expect("Failed to subscribe via TLS");
 
     for i in 0..10 {
-        let assignment = consumer.group().assignment().await;
+        let assignment = consumer
+            .group()
+            .assignment()
+            .await
+            .expect("group assignment");
         let has_partitions: usize = assignment.values().map(|v| v.len()).sum();
         if has_partitions > 0 {
             println!("  Consumer joined group after ~{}s", i + 1);
@@ -190,7 +199,11 @@ async fn test_tls_produce_and_consume() {
     );
 
     for r in &all {
-        let value = String::from_utf8_lossy(&r.value);
+        let value = r
+            .value
+            .as_deref()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_else(|| "<tombstone>".to_string());
         println!("    {}", value);
     }
 
@@ -235,7 +248,10 @@ async fn test_tls_with_ca_cert_verification() {
     println!("  Topic '{}' created via CA-verified TLS", topic);
     common::wait_for_topic_ready(&client, topic, 1).await;
 
-    let producer = client.producer(ProducerConfig::new()).await;
+    let producer = client
+        .producer(ProducerConfig::new())
+        .await
+        .expect("Failed to create producer");
 
     let record = ProducerRecord::new(topic, bytes::Bytes::from("ca-verified-msg"));
     producer
@@ -252,7 +268,11 @@ async fn test_tls_with_ca_cert_verification() {
     );
     println!(
         "  Consumed message: {}",
-        String::from_utf8_lossy(&records[0].value)
+        records[0]
+            .value
+            .as_deref()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_else(|| "<tombstone>".to_string())
     );
 
     if let Err(e) = client.close().await {
