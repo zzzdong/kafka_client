@@ -1,13 +1,13 @@
-//! Producer API 集成测试。
+//! Producer API integration tests.
 //!
-//! 覆盖:
-//! - send_batch 返回的逐条交付句柄（成功路径按输入顺序 resolve 正确 partition/offset）
-//! - send_batch 失败可观测（无 leader / 入缓冲失败 / 事务 abort 丢弃）
-//! - send 与 send_batch 混用同一分区时 pending/records 不错位（C-11 回归）
+//! Covers:
+//! - per-record delivery handles returned by send_batch (the success path resolves the correct partition/offset in input order)
+//! - send_batch failures are observable (no leader / buffer enqueue failure / dropped by transaction abort)
+//! - mixing send and send_batch on the same partition keeps pending/records aligned (C-11 regression)
 //! - send_direct / flush / close
-//! - 幂等生产者默认开启时的正常生产 (ack 元数据有效)
+//! - normal produce with the idempotent producer enabled by default (ack metadata valid)
 //!
-//! 单独运行:
+//! Run standalone:
 //!   KAFKA_BOOTSTRAP=127.0.0.1:9092 KAFKA_CLUSTER_SIZE=1 \
 //!     cargo test --test producer_api --features integration_tests -- --nocapture
 

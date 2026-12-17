@@ -1,9 +1,10 @@
-//! SASL 认证集成测试
+//! SASL authentication integration tests
 //!
-//! 验证 SASL PLAIN / SCRAM 认证机制可以正常连接并进行基本生产消费。
-//! 需要 SASL 单节点集群（docker-compose.sasl.yml）。
+//! Verifies that the SASL PLAIN / SCRAM authentication mechanisms can connect
+//! and perform basic produce/consume operations.
+//! Requires a single-node SASL cluster (docker-compose.sasl.yml).
 //!
-//! 单独运行:
+//! Run standalone:
 //! ```bash
 //! cd tests
 //! docker compose -f docker-compose.sasl.yml up -d
@@ -12,7 +13,7 @@
 //!   cargo test --test auth --features integration_tests -- --nocapture
 //! ```
 //!
-//! 自动运行（会尝试自动启动集群）:
+//! Automatic run (attempts to start the cluster automatically):
 //!   cargo test --test auth --features integration_tests -- --nocapture
 
 #![cfg(feature = "integration_tests")]
@@ -26,7 +27,8 @@ use kafka_client::{
 };
 use std::time::Duration;
 
-/// 确保 SASL 集群已就绪（如果环境变量未设置则自动启动）
+/// Ensure the SASL cluster is ready (auto-start if the environment variables
+/// are not set)
 async fn setup() {
     compose::ensure(&compose::clusters::SASL).await;
 }
@@ -39,7 +41,7 @@ fn sasl_bootstrap_addrs() -> Vec<String> {
     bootstrap.split(',').map(|s| s.trim().to_string()).collect()
 }
 
-/// 从环境变量读取 SASL 配置
+/// Read the SASL configuration from environment variables
 fn sasl_config_from_env() -> Option<(SaslMechanismType, String, String)> {
     let mechanism = match std::env::var("SASL_MECHANISM").as_deref() {
         Ok("PLAIN") => SaslMechanismType::Plain,
@@ -80,7 +82,7 @@ async fn test_sasl_authentication() {
             .await
             .expect("Failed to build Client with SASL auth");
 
-        // 1. 验证 metadata 可以正常获取
+        // 1. Verify metadata can be fetched
         client
             .refresh_metadata()
             .await
@@ -90,10 +92,10 @@ async fn test_sasl_authentication() {
         println!("  Metadata OK: {} broker(s) in cluster", brokers.len());
         assert!(!brokers.is_empty(), "Expected at least 1 broker");
 
-        // 2. 基本生产消费验证
+        // 2. Basic produce/consume verification
         let topic = "sasl-auth-test-topic";
 
-        // 创建主题（SASL 是单节点集群，rf=1）
+        // Create the topic (SASL is a single-node cluster, rf=1)
         let result = client
             .admin()
             .create_topic(&NewTopic::new(topic, 1, 1))
@@ -107,7 +109,7 @@ async fn test_sasl_authentication() {
         println!("  Topic '{}' created (rf=1)", topic);
         common::wait_for_topic_ready(&client, topic, 1).await;
 
-        // 生产消息
+        // Produce messages
         let producer = client
             .producer(ProducerConfig::new())
             .await
@@ -133,7 +135,7 @@ async fn test_sasl_authentication() {
 
         consumer.subscribe(vec![topic.to_string()]).await.unwrap();
 
-        // 等待分配
+        // Wait for assignment
         for i in 0..10 {
             let assignment = consumer
                 .group()
@@ -148,7 +150,7 @@ async fn test_sasl_authentication() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        // 消费消息
+        // Consume messages
         let mut all = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while all.len() < 5 && std::time::Instant::now() < deadline {

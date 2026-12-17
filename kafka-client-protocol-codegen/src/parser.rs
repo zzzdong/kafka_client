@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
 
-/// 解析目录中的所有 JSON 文件
+/// Parse all JSON files in a directory
 pub fn parse_directory(
     dir: &Path,
 ) -> Result<(Vec<ParsedMessage>, Vec<ParsedStruct>), anyhow::Error> {
@@ -40,7 +40,7 @@ pub fn parse_directory(
     Ok((messages, structs))
 }
 
-/// 解析单个 JSON 文件
+/// Parse a single JSON file
 fn parse_file(path: &Path) -> anyhow::Result<(Option<ParsedMessage>, Option<ParsedStruct>)> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("Failed to read file: {}", path.display()))?;
@@ -48,7 +48,7 @@ fn parse_file(path: &Path) -> anyhow::Result<(Option<ParsedMessage>, Option<Pars
     let value: serde_json::Value = json5::from_str(&content)
         .with_context(|| format!("Failed to parse JSON: {}", path.display()))?;
 
-    // 检查是否是共享结构体（type = "struct"）
+    // Check whether this is a shared struct (type = "struct")
     if let Some(type_val) = value.get("type")
         && type_val.as_str() == Some("struct")
     {
@@ -56,23 +56,23 @@ fn parse_file(path: &Path) -> anyhow::Result<(Option<ParsedMessage>, Option<Pars
         return Ok((None, Some(parse_struct(def))));
     }
 
-    // 否则是普通消息
+    // Otherwise it is a regular message
     let def: MessageDef = json5::from_str(&content)?;
     Ok((Some(parse_message(def)), None))
 }
 
-/// 解析消息
+/// Parse a message
 fn parse_message(def: MessageDef) -> ParsedMessage {
     let struct_name = to_pascal_case(&def.name);
     let api_key = def.api_key.map(|k| k as i16);
 
-    // 收集所有内联结构体
+    // Collect all inline structs
     let mut inline_structs = Vec::new();
     let mut visited = HashSet::new();
 
-    // 处理 commonStructs - 这些结构体需要被定义
+    // Handle commonStructs - these structs need to be defined
     for cs in &def.common_structs {
-        let cs_fields = parse_fields_simple_list(&cs.fields, &mut inline_structs, &mut visited);
+        let cs_fields = parse_fields_simple_list(&cs.fields);
 
         inline_structs.push(InlineStructInfo {
             name: cs.name.clone(),
@@ -85,8 +85,8 @@ fn parse_message(def: MessageDef) -> ParsedMessage {
         visited.insert(cs.name.clone());
     }
 
-    // 处理顶层字段中的内联结构体
-    let fields = parse_fields_recursive(&def.fields, &def.name, &mut inline_structs, &mut visited);
+    // Handle inline structs in top-level fields
+    let fields = parse_fields_recursive(&def.fields, &mut inline_structs, &mut visited);
 
     ParsedMessage {
         name: def.name,
@@ -102,7 +102,7 @@ fn parse_message(def: MessageDef) -> ParsedMessage {
     }
 }
 
-/// 解析共享结构体
+/// Parse a shared struct
 fn parse_struct(def: StructDef) -> ParsedStruct {
     let struct_name = to_pascal_case(&def.name);
 
@@ -122,33 +122,30 @@ fn parse_struct(def: StructDef) -> ParsedStruct {
     }
 }
 
-/// 递归解析字段列表，收集所有内联结构体
+/// Recursively parse a field list, collecting all inline structs
 fn parse_fields_recursive(
     fields: &[FieldDef],
-    parent_name: &str,
     inline_structs: &mut Vec<InlineStructInfo>,
     visited: &mut HashSet<String>,
 ) -> Vec<ParsedField> {
     fields
         .iter()
-        .map(|f| parse_field_recursive(f, parent_name, inline_structs, visited))
+        .map(|f| parse_field_recursive(f, inline_structs, visited))
         .collect()
 }
 
-/// 解析简单字段列表（不处理字段级别的内联结构体）
-fn parse_fields_simple_list(
-    fields: &[FieldDef],
-    _inline_structs: &mut Vec<InlineStructInfo>,
-    _visited: &mut HashSet<String>,
-) -> Vec<ParsedField> {
+/// Parse a simple field list (does not handle field-level inline structs)
+fn parse_fields_simple_list(fields: &[FieldDef]) -> Vec<ParsedField> {
     fields.iter().map(parse_field_simple).collect()
 }
 
-/// 字段类型是否属于 Kafka 协议中可为 null 的引用类型。
+/// Whether the field type is one of the reference types that can be null in the
+/// Kafka protocol.
 ///
-/// 可空类型：`string` / `bytes` / `records` / `uuid` / 数组（`[]...`）/ 结构体
-/// （内联字段或引用 commonStruct / 顶层 struct，即任何非标量命名类型）。
-/// Kafka 标量类型永远不能为 null；`ignorable` 也不代表可空。
+/// Nullable-capable types: `string` / `bytes` / `records` / `uuid` / arrays
+/// (`[]...`) / structs (inline fields or references to a commonStruct /
+/// top-level struct, i.e. any non-scalar named type). Kafka scalar types can
+/// never be null; `ignorable` does not imply nullable either.
 fn is_nullable_capable_type(field_type: &str) -> bool {
     if matches!(field_type, "string" | "bytes" | "records" | "uuid") {
         return true;
@@ -171,10 +168,9 @@ fn is_nullable_capable_type(field_type: &str) -> bool {
     )
 }
 
-/// 递归解析字段（支持嵌套内联结构体）
+/// Recursively parse a field (supports nested inline structs)
 fn parse_field_recursive(
     field: &FieldDef,
-    _parent_name: &str,
     inline_structs: &mut Vec<InlineStructInfo>,
     visited: &mut HashSet<String>,
 ) -> ParsedField {
@@ -185,24 +181,26 @@ fn parse_field_recursive(
         _ => false,
     });
 
-    // 只有引用类型（string, bytes, records, uuid, [] 数组, 或自定义结构体类型）才能为 null
-    // ignorable 只表示该字段可以跳过，不等于 null。不能将 ignorable 作为 nullable 的条件。
-    // 否则 int32 等标量类型会被错误地标记为 Option<i32>。
-    // 注意：结构体既可能是内联字段（field.fields），也可能是对 commonStruct /
-    // 顶层 struct 的引用（如 StreamsGroup* 的 UserEndpoint: Endpoint）。
+    // Only reference types (string, bytes, records, uuid, [] arrays, or custom
+    // struct types) can be null. `ignorable` only means the field may be
+    // skipped; it does not mean null and must not be used as a nullable
+    // condition, or scalars such as int32 would be wrongly marked as
+    // Option<i32>. Note that a struct may be either an inline field
+    // (field.fields) or a reference to a commonStruct / top-level struct (e.g.
+    // StreamsGroup*'s UserEndpoint: Endpoint).
     let can_be_nullable = is_nullable_capable_type(&field.field_type);
 
     let nullable_versions = if can_be_nullable {
-        // 只有引用类型才使用 nullable_versions
+        // Only reference types use nullable_versions
         field.nullable_versions.clone()
     } else {
         None
     };
 
-    // 只有引用类型才考虑 is_nullable
+    // Only reference types consider is_nullable
     let is_nullable = if can_be_nullable { is_nullable } else { false };
 
-    // 检查是否有内联字段（嵌套结构体）
+    // Check whether there are inline fields (nested struct)
     let rust_type = if let Some(inner_fields) = &field.fields {
         let struct_name = extract_struct_name(&field.field_type);
         let is_array_type = field.field_type.starts_with("[]");
@@ -210,8 +208,7 @@ fn parse_field_recursive(
         if !visited.contains(&struct_name) {
             visited.insert(struct_name.clone());
 
-            let parsed_inner_fields =
-                parse_fields_recursive(inner_fields, &struct_name, inline_structs, visited);
+            let parsed_inner_fields = parse_fields_recursive(inner_fields, inline_structs, visited);
 
             inline_structs.push(InlineStructInfo {
                 name: struct_name.clone(),
@@ -249,7 +246,7 @@ fn parse_field_recursive(
 
     ParsedField {
         name: field.name.clone(),
-        rust_name: to_field_name(&field.name), // 使用 to_field_name 而不是 to_snake_case
+        rust_name: to_field_name(&field.name), // Use to_field_name rather than to_snake_case
         rust_type,
         versions: field.versions.clone(),
         nullable_versions,
@@ -262,8 +259,8 @@ fn parse_field_recursive(
     }
 }
 
-/// 简单解析字段（用于 commonStructs）
-/// 简单解析字段（用于共享结构体，无内联嵌套）
+/// Parse a simple field (for commonStructs)
+/// Parse a simple field (for shared structs, without inline nesting)
 fn parse_field_simple(field: &FieldDef) -> ParsedField {
     let is_nullable = field.nullable_versions.is_some();
     let default_is_null = field.default.as_ref().is_some_and(|d| match d {
@@ -272,7 +269,8 @@ fn parse_field_simple(field: &FieldDef) -> ParsedField {
         _ => false,
     });
 
-    // 与 parse_field_recursive 保持一致：引用 commonStruct 的结构体字段也可空。
+    // Keep consistent with parse_field_recursive: struct fields referencing a
+    // commonStruct can also be nullable.
     let can_be_nullable = is_nullable_capable_type(&field.field_type);
 
     let nullable_versions = if can_be_nullable {
@@ -307,7 +305,7 @@ fn parse_field_simple(field: &FieldDef) -> ParsedField {
     }
 }
 
-/// 从类型字符串中提取结构体名称
+/// Extract the struct name from a type string
 fn extract_struct_name(type_str: &str) -> String {
     let name = if let Some(stripped) = type_str.strip_prefix("[]") {
         stripped

@@ -1,5 +1,5 @@
 // src/downloader.rs
-//! Kafka 协议定义下载器
+//! Kafka protocol definition downloader
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use thiserror::Error;
 
 const KAFKA_GITHUB_RAW: &str = "https://raw.githubusercontent.com/apache/kafka";
 
-/// 下载错误类型
+/// Download error type
 #[derive(Debug, Error)]
 pub enum DownloadError {
     #[error("IO error: {0}")]
@@ -23,21 +23,21 @@ pub enum DownloadError {
     NoFilesDownloaded,
 }
 
-/// API 定义（包含请求和响应文件名）
+/// API definition (includes the request and response file names)
 #[derive(Debug, Clone)]
 pub struct ApiDefinition {
-    /// API 基础名称（如 "Produce"）
+    /// API base name (e.g. "Produce")
     pub base_name: &'static str,
-    /// 请求文件名（如 "ProduceRequest.json"）
+    /// Request file name (e.g. "ProduceRequest.json")
     pub request_file: &'static str,
-    /// 响应文件名（如 "ProduceResponse.json"）
+    /// Response file name (e.g. "ProduceResponse.json")
     pub response_file: Option<&'static str>,
-    /// API Key
+    /// API key
     pub api_key: Option<u16>,
 }
 
 impl ApiDefinition {
-    /// 创建标准 API（有 Request 和 Response）
+    /// Create a standard API (with Request and Response)
     pub const fn standard(
         base_name: &'static str,
         request_file: &'static str,
@@ -52,7 +52,7 @@ impl ApiDefinition {
         }
     }
 
-    /// 创建单文件定义（只有一个 .json 文件）
+    /// Create a single-file definition (only one .json file)
     pub const fn single_file(name: &'static str) -> Self {
         Self {
             base_name: name,
@@ -62,7 +62,7 @@ impl ApiDefinition {
         }
     }
 
-    /// 获取所有需要下载的文件名
+    /// Get all file names that need to be downloaded
     pub fn files_to_download(&self) -> Vec<&'static str> {
         let mut files = vec![self.request_file];
         if let Some(resp) = self.response_file {
@@ -72,9 +72,9 @@ impl ApiDefinition {
     }
 }
 
-/// 完整的 Kafka API 列表（基于 Kafka 4.2 实际文件）
+/// Full list of Kafka APIs (based on the actual Kafka 4.2 files)
 pub const KNOWN_APIS: &[ApiDefinition] = &[
-    // ============ 标准 API（有 Request + Response）============
+    // ============ Standard APIs (with Request + Response) ============
     ApiDefinition::standard(
         "AddOffsetsToTxn",
         "AddOffsetsToTxnRequest.json",
@@ -623,7 +623,7 @@ pub const KNOWN_APIS: &[ApiDefinition] = &[
         "WriteTxnMarkersResponse.json",
         Some(27),
     ),
-    // ============ 单文件记录（只有单个 .json 文件）============
+    // ============ Single-file records (only a single .json file) ============
     ApiDefinition::single_file("ConsumerProtocolAssignment.json"),
     ApiDefinition::single_file("ConsumerProtocolSubscription.json"),
     ApiDefinition::single_file("DefaultPrincipalData.json"),
@@ -633,18 +633,18 @@ pub const KNOWN_APIS: &[ApiDefinition] = &[
     ApiDefinition::single_file("SnapshotFooterRecord.json"),
     ApiDefinition::single_file("SnapshotHeaderRecord.json"),
     ApiDefinition::single_file("VotersRecord.json"),
-    // ============ 请求/响应头 ============
+    // ============ Request/response headers ============
     ApiDefinition::single_file("RequestHeader.json"),
     ApiDefinition::single_file("ResponseHeader.json"),
 ];
 
-/// 下载配置
+/// Download configuration
 #[derive(Debug, Clone)]
 pub struct DownloadConfig {
     pub version: String,
     pub output_dir: PathBuf,
     pub force: bool,
-    pub apis: Option<Vec<String>>, // 如果指定，只下载这些 API 的基础名称
+    pub apis: Option<Vec<String>>, // If specified, only download the base names of these APIs
 }
 
 impl Default for DownloadConfig {
@@ -658,7 +658,7 @@ impl Default for DownloadConfig {
     }
 }
 
-/// 下载 Kafka 协议定义
+/// Download Kafka protocol definitions
 pub fn download_protocol_definitions(config: &DownloadConfig) -> Result<PathBuf, DownloadError> {
     let proto_dir = &config.output_dir;
 
@@ -671,7 +671,7 @@ pub fn download_protocol_definitions(config: &DownloadConfig) -> Result<PathBuf,
 
     fs::create_dir_all(proto_dir)?;
 
-    // 确定要下载的 API
+    // Determine which APIs to download
     let apis_to_download: Vec<&ApiDefinition> = if let Some(ref api_names) = config.apis {
         KNOWN_APIS
             .iter()
@@ -731,7 +731,7 @@ pub fn download_protocol_definitions(config: &DownloadConfig) -> Result<PathBuf,
     Ok(proto_dir.to_path_buf())
 }
 
-/// 从本地 Kafka 源码目录复制协议定义
+/// Copy protocol definitions from a local Kafka source directory
 pub fn copy_from_local_source(
     source_dir: &Path,
     output_dir: &Path,
@@ -762,11 +762,12 @@ pub fn copy_from_local_source(
     for entry in fs::read_dir(&message_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            let file_name = path.file_name().unwrap();
+        if path.extension().and_then(|s| s.to_str()) == Some("json")
+            && let Some(file_name) = path.file_name()
+        {
             let dest = proto_dir.join(file_name);
             fs::copy(&path, &dest)?;
-            eprintln!("Copied {:?} -> {:?}", path.file_name().unwrap(), dest);
+            eprintln!("Copied {:?} -> {:?}", file_name, dest);
             copied += 1;
         }
     }
@@ -776,7 +777,7 @@ pub fn copy_from_local_source(
     Ok(proto_dir)
 }
 
-/// 获取可用的 Kafka 版本列表（从 GitHub API）
+/// Get the list of available Kafka versions (from the GitHub API)
 pub fn fetch_available_versions() -> Result<Vec<String>, DownloadError> {
     let client = reqwest::blocking::Client::new();
     let url = "https://api.github.com/repos/apache/kafka/tags";
@@ -797,4 +798,52 @@ pub fn fetch_available_versions() -> Result<Vec<String>, DownloadError> {
         .collect();
 
     Ok(versions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message_dir(source: &Path) -> PathBuf {
+        source
+            .join("clients")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("common")
+            .join("message")
+    }
+
+    #[test]
+    fn copy_from_local_source_copies_only_json_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("kafka");
+        let messages = message_dir(&source);
+        fs::create_dir_all(&messages).unwrap();
+        fs::write(messages.join("ProbeRequest.json"), "{}").unwrap();
+        fs::write(messages.join("notes.txt"), "ignored").unwrap();
+
+        let output = temp.path().join("definitions");
+        let copied = copy_from_local_source(&source, &output, Some("4.2.0")).unwrap();
+
+        assert_eq!(copied, output.join("4.2.0"));
+        assert_eq!(
+            fs::read_to_string(copied.join("ProbeRequest.json")).unwrap(),
+            "{}"
+        );
+        assert!(!copied.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn copy_from_local_source_defaults_to_local_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("kafka");
+        fs::create_dir_all(message_dir(&source)).unwrap();
+
+        let output = temp.path().join("definitions");
+        let copied = copy_from_local_source(&source, &output, None).unwrap();
+
+        assert_eq!(copied, output.join("local"));
+        assert!(copied.is_dir());
+    }
 }

@@ -1,46 +1,79 @@
+use kafka_client_protocol_core::ProtocolError;
 use std::fmt;
 use std::ops::{RangeFrom, RangeInclusive};
 
-/// 版本范围（支持 Kafka JSON 格式）
+/// Version range (supports the Kafka JSON format)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionRange {
-    /// 精确版本，如 "0" 或 "3"
+    /// Exact version, e.g. "0" or "3"
     Exact(i16),
-    /// 范围，如 "0-12"（包含两端）
+    /// Range, e.g. "0-12" (inclusive on both ends)
     Range(RangeInclusive<i16>),
-    /// 从某个版本开始，如 "4+"
+    /// From a version onward, e.g. "4+"
     From(RangeFrom<i16>),
-    /// 所有版本
+    /// All versions
     All,
 }
 
 impl VersionRange {
-    /// 从 Kafka JSON 格式字符串解析
+    /// Parse a Kafka JSON format version-range string.
+    ///
+    /// Accepted forms are `"0"` (exact version), `"0-12"` (inclusive range),
+    /// `"4+"` (from a version onward), and `"0+"` / `"none"` / `"all"` (all
+    /// versions). Surrounding whitespace is ignored.
+    ///
+    /// Invalid input never panics: it falls back to [`VersionRange::All`]. Use
+    /// [`VersionRange::try_parse`] when invalid input must be reported as an
+    /// error.
     pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or(VersionRange::All)
+    }
+
+    /// Parse a Kafka JSON format version-range string, returning an error for
+    /// malformed input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::InvalidData`] when `s` is empty, when a version
+    /// number is not a valid `i16`, when a range contains more than one `-`, or
+    /// when a range's start is greater than its end.
+    pub fn try_parse(s: &str) -> Result<Self, ProtocolError> {
         let s = s.trim();
 
+        if s.is_empty() {
+            return Err(ProtocolError::invalid_data("empty version range"));
+        }
+
         if s == "0+" || s == "none" || s == "all" {
-            return VersionRange::All;
+            return Ok(VersionRange::All);
         }
 
         if s.contains('-') {
             let parts: Vec<&str> = s.split('-').collect();
             if parts.len() == 2 {
-                let start = parts[0].parse::<i16>().unwrap();
-                let end = parts[1].parse::<i16>().unwrap();
-                return VersionRange::Range(start..=end);
+                let start = parse_version(parts[0], s)?;
+                let end = parse_version(parts[1], s)?;
+                if start > end {
+                    return Err(ProtocolError::invalid_data(format!(
+                        "invalid version range {s:?}: start {start} is greater than end {end}"
+                    )));
+                }
+                return Ok(VersionRange::Range(start..=end));
             }
+            return Err(ProtocolError::invalid_data(format!(
+                "invalid version range: {s:?}"
+            )));
         }
 
         if s.ends_with('+') {
-            let start = s.trim_end_matches('+').parse::<i16>().unwrap();
-            return VersionRange::From(start..);
+            let start = parse_version(s.trim_end_matches('+'), s)?;
+            return Ok(VersionRange::From(start..));
         }
 
-        VersionRange::Exact(s.parse().unwrap())
+        Ok(VersionRange::Exact(parse_version(s, s)?))
     }
 
-    /// 检查版本是否在范围内
+    /// Check whether a version is within the range
     pub fn contains(&self, version: i16) -> bool {
         match self {
             VersionRange::Exact(v) => version == *v,
@@ -50,7 +83,7 @@ impl VersionRange {
         }
     }
 
-    /// 获取最小版本
+    /// Get the minimum version
     pub fn min_version(&self) -> i16 {
         match self {
             VersionRange::Exact(v) => *v,
@@ -60,7 +93,7 @@ impl VersionRange {
         }
     }
 
-    /// 获取最大版本（如果有）
+    /// Get the maximum version (if any)
     pub fn max_version(&self) -> Option<i16> {
         match self {
             VersionRange::Exact(v) => Some(*v),
@@ -70,7 +103,7 @@ impl VersionRange {
         }
     }
 
-    /// 与另一个版本范围取交集
+    /// Intersect with another version range
     pub fn intersect(&self, other: &VersionRange) -> Option<VersionRange> {
         let min = self.min_version().max(other.min_version());
 
@@ -89,6 +122,15 @@ impl VersionRange {
     }
 }
 
+/// Parse one version number within the full range string `full`.
+fn parse_version(part: &str, full: &str) -> Result<i16, ProtocolError> {
+    part.parse::<i16>().map_err(|_| {
+        ProtocolError::invalid_data(format!(
+            "invalid version range {full:?}: {part:?} is not an i16"
+        ))
+    })
+}
+
 impl fmt::Display for VersionRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -100,33 +142,33 @@ impl fmt::Display for VersionRange {
     }
 }
 
-/// 版本范围常量
+/// Version range constants
 pub mod versions {
     use super::VersionRange;
 
-    /// 所有版本
+    /// All versions
     pub const ALL: VersionRange = VersionRange::All;
 
-    /// 基础版本 (v0-v2)
+    /// Basic versions (v0-v2)
     pub const BASIC: VersionRange = VersionRange::Range(0..=2);
 
-    /// 扩展版本 (v3-v8)
+    /// Extended versions (v3-v8)
     pub const EXTENDED: VersionRange = VersionRange::Range(3..=8);
 
-    /// 柔性格式版本 (v9+)
+    /// Flexible-format versions (v9+)
     pub const FLEXIBLE: VersionRange = VersionRange::From(9..);
 
-    /// 创建从指定版本开始的版本范围
+    /// Create a version range starting from the given version
     pub fn from(version: i16) -> VersionRange {
         VersionRange::From(version..)
     }
 
-    /// 创建精确版本
+    /// Create an exact version
     pub fn exact(version: i16) -> VersionRange {
         VersionRange::Exact(version)
     }
 
-    /// 创建版本范围
+    /// Create a version range
     pub fn range(start: i16, end: i16) -> VersionRange {
         VersionRange::Range(start..=end)
     }
@@ -149,6 +191,46 @@ mod tests {
     #[test]
     fn test_parse_from() {
         assert_eq!(VersionRange::parse("4+"), VersionRange::From(4..));
+    }
+
+    #[test]
+    fn test_parse_all_forms_and_whitespace() {
+        assert_eq!(VersionRange::parse(" 0+ "), VersionRange::All);
+        assert_eq!(VersionRange::parse("none"), VersionRange::All);
+        assert_eq!(VersionRange::parse("all"), VersionRange::All);
+        assert_eq!(VersionRange::parse(" 3 "), VersionRange::Exact(3));
+        assert_eq!(VersionRange::parse(" 0-12 "), VersionRange::Range(0..=12));
+    }
+
+    #[test]
+    fn test_try_parse_matches_parse_for_valid_input() {
+        for (input, expected) in [
+            ("3", VersionRange::Exact(3)),
+            ("0-12", VersionRange::Range(0..=12)),
+            ("4+", VersionRange::From(4..)),
+            ("0+", VersionRange::All),
+            ("none", VersionRange::All),
+            ("all", VersionRange::All),
+        ] {
+            assert_eq!(VersionRange::try_parse(input).unwrap(), expected);
+            assert_eq!(VersionRange::parse(input), expected);
+        }
+    }
+
+    #[test]
+    fn test_try_parse_rejects_malformed_input_without_panicking() {
+        for input in ["", "   ", "abc", "1-2-3", "-", "0-x", "x+", "5-2", "4++x"] {
+            let err = VersionRange::try_parse(input).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    kafka_client_protocol_core::ProtocolError::InvalidData(_)
+                ),
+                "unexpected error for {input:?}: {err:?}"
+            );
+            // `parse` keeps a safe fallback instead of panicking on malformed input.
+            assert_eq!(VersionRange::parse(input), VersionRange::All, "{input:?}");
+        }
     }
 
     #[test]

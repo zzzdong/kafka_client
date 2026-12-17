@@ -1,6 +1,6 @@
 // src/utils.rs
 
-/// Rust 关键字列表
+/// List of Rust keywords
 pub const RUST_KEYWORDS: &[&str] = &[
     "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
     "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
@@ -9,12 +9,12 @@ pub const RUST_KEYWORDS: &[&str] = &[
     "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "union",
 ];
 
-/// 检查是否是 Rust 关键字
+/// Check whether the string is a Rust keyword
 pub fn is_rust_keyword(s: &str) -> bool {
     RUST_KEYWORDS.contains(&s)
 }
 
-/// 安全地生成字段名（如果是关键字，添加 r# 前缀）
+/// Safely generate a field name (adds the r# prefix for keywords)
 pub fn safe_field_name(name: &str) -> String {
     if is_rust_keyword(name) {
         format!("r#{}", name)
@@ -23,32 +23,32 @@ pub fn safe_field_name(name: &str) -> String {
     }
 }
 
-/// 将 Kafka 字段名转换为有效的 Rust 字段名
+/// Convert a Kafka field name into a valid Rust field name
 ///
-/// 规则：
-/// - 已经是 snake_case 的保持不变（如 throttle_time_ms）
-/// - camelCase 转换为 snake_case（如 throttleTimeMs -> throttle_time_ms）
-/// - PascalCase 转换为 snake_case（如 ErrorCode -> error_code）
-/// - 处理 Rust 关键字（如 type -> r#type）
+/// Rules:
+/// - names already in snake_case are kept as-is (e.g. throttle_time_ms)
+/// - camelCase is converted to snake_case (e.g. throttleTimeMs -> throttle_time_ms)
+/// - PascalCase is converted to snake_case (e.g. ErrorCode -> error_code)
+/// - Rust keywords are handled (e.g. type -> r#type)
 pub fn to_field_name(s: &str) -> String {
     let snake = to_snake_case(s);
     safe_field_name(&snake)
 }
 
-/// 将字符串转换为 snake_case
+/// Convert a string to snake_case
 ///
-/// 处理各种输入格式：
+/// Handles various input formats:
 /// - camelCase: throttleTimeMs -> throttle_time_ms
 /// - PascalCase: ErrorCode -> error_code
 /// - snake_case: throttle_time_ms -> throttle_time_ms
-/// - 大写缩写: KRaftVersionFeature -> k_raft_version_feature
+/// - uppercase acronyms: KRaftVersionFeature -> k_raft_version_feature
 pub fn to_snake_case(s: &str) -> String {
     let mut result = String::new();
     let mut chars = s.chars().peekable();
 
     while let Some(c) = chars.next() {
         if c.is_uppercase() {
-            // 检查是否是大写缩写的一部分
+            // Check whether this is part of an uppercase acronym
             let is_acronym = chars.peek().is_some_and(|&next| next.is_uppercase());
 
             if !result.is_empty() {
@@ -57,7 +57,8 @@ pub fn to_snake_case(s: &str) -> String {
             result.push(c.to_ascii_lowercase());
 
             if is_acronym {
-                // 继续处理缩写中的其他大写字母
+                // Continue processing the remaining uppercase letters of the
+                // acronym
                 while let Some(&next) = chars.peek() {
                     if next.is_uppercase() {
                         result.push(next.to_ascii_lowercase());
@@ -72,14 +73,15 @@ pub fn to_snake_case(s: &str) -> String {
         }
     }
 
-    // 处理特殊情况：KRaft -> k_raft（由上面的缩写逻辑自动处理）
+    // Special case: KRaft -> k_raft (handled automatically by the acronym
+    // logic above)
 
     result
 }
 
-/// 转换为 PascalCase（用于结构体名）
+/// Convert to PascalCase (for struct names)
 pub fn to_pascal_case(s: &str) -> String {
-    // 先转换为 snake_case 再转换为 PascalCase
+    // Convert to snake_case first, then to PascalCase
     let snake = to_snake_case(s);
     let mut result = String::new();
     let mut capitalize_next = true;
@@ -98,7 +100,7 @@ pub fn to_pascal_case(s: &str) -> String {
     result
 }
 
-/// 映射 Kafka 类型到 Rust 类型
+/// Map a Kafka type to a Rust type
 pub fn map_kafka_type_to_rust(
     field_type: &str,
     is_nullable: bool,
@@ -161,7 +163,7 @@ pub fn map_kafka_type_to_rust(
     }
 }
 
-/// 转义字符串（用于属性值）
+/// Escape a string (for attribute values)
 pub fn escape_string(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")

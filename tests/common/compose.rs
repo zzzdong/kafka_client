@@ -1,25 +1,30 @@
-//! Docker Compose 集群生命周期管理
+//! Docker Compose cluster lifecycle management
 //!
-//! 提供按需启动/等待/清理 compose 集群的能力。
-//! 如果对应集群类型的环境变量已设置（由 `run-all-tests.sh` 管理），
-//! 则跳过 compose 操作，直接使用已运行的集群。
+//! Provides on-demand start/wait/cleanup of compose clusters.
+//! If the environment variable for the cluster type is already set (managed by
+//! `run-all-tests.sh`), compose operations are skipped and the running cluster
+//! is used directly.
 //!
-//! # 核心原则
+//! # Core principles
 //!
-//! 1. 每次调用 `ensure()` 都从环境变量或默认值重新解析地址
-//! 2. 全局状态只用于防止重复启动 compose（`AtomicBool`），不缓存地址
-//! 3. `common/mod.rs` 的 `bootstrap_addrs()` / `build_test_client()` 完全基于环境变量
-//! 4. 不同集群类型（THREE_BROKER / SASL / TLS）完全独立，不互相干扰
+//! 1. Every call to `ensure()` re-resolves addresses from environment variables
+//!    or defaults
+//! 2. Global state only prevents duplicate compose starts (`AtomicBool`);
+//!    addresses are not cached
+//! 3. `bootstrap_addrs()` / `build_test_client()` in `common/mod.rs` are based
+//!    entirely on environment variables
+//! 4. Different cluster types (THREE_BROKER / SASL / TLS) are fully independent
+//!    and do not interfere with each other
 //!
-//! # 用法
+//! # Usage
 //!
 //! ```ignore
 //! use common::compose;
 //!
-//! // 声明需要的集群类型（外部管理时无操作，否则自动启动）
+//! // Declare the required cluster type (no-op when externally managed, otherwise auto-start)
 //! compose::ensure(&compose::clusters::THREE_BROKER).await;
 //!
-//! // 然后通过 common::build_test_client() 获取连接
+//! // Then obtain a connection via common::build_test_client()
 //! let client = common::build_test_client().await;
 //! ```
 
@@ -28,27 +33,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 // ============================================================================
-// 集群配置
+// Cluster configuration
 // ============================================================================
 
 pub struct Cluster {
-    /// 人类可读名称（用于日志）
+    /// Human-readable name (used in logs)
     pub name: &'static str,
-    /// docker-compose 文件名
+    /// docker-compose file name
     pub compose_file: &'static str,
-    /// 环境变量名（如 "KAFKA_BOOTSTRAP"、"KAFKA_BOOTSTRAP_SASL"）
+    /// Environment variable name (e.g. "KAFKA_BOOTSTRAP", "KAFKA_BOOTSTRAP_SASL")
     pub env_var: &'static str,
-    /// 默认 bootstrap 地址（当环境变量未设置时使用）
+    /// Default bootstrap address (used when the environment variable is not set)
     pub default_bootstrap: &'static str,
-    /// 默认集群大小
+    /// Default cluster size
     pub default_size: usize,
-    /// 容器名称列表
+    /// List of container names
     pub containers: &'static [&'static str],
-    /// 容器内部端口（用于 readiness 探测）
+    /// Container-internal port (used for readiness probes)
     pub internal_port: u16,
-    /// 主机端口（用于 TCP 连接探测）
+    /// Host port (used for TCP connection probes)
     pub host_port: u16,
-    /// 是否是安全集群（TLS/SASL），无法用明文 Metadata 检查就绪状态
+    /// Whether this is a secure cluster (TLS/SASL), which cannot be checked for
+    /// readiness with a plaintext Metadata request
     pub is_secure: bool,
 }
 
@@ -146,33 +152,35 @@ pub mod clusters {
 }
 
 // ============================================================================
-// 全局标志 — 只用于防止重复启动 compose
+// Global flag — only used to prevent duplicate compose starts
 // ============================================================================
 
 static COMPOSE_STARTED: AtomicBool = AtomicBool::new(false);
 
 // ============================================================================
-// 公共 API
+// Public API
 // ============================================================================
 
-/// 确保指定集群正在运行。
+/// Ensure the given cluster is running.
 ///
-/// - 如果对应环境变量已设置（由 `run-all-tests.sh` 管理），直接返回
-/// - 否则自动启动 docker-compose 并等待就绪
-/// - 进程内只启动一次（`AtomicBool` 保护）
+/// - If the corresponding environment variable is set (managed by
+///   `run-all-tests.sh`), return immediately
+/// - Otherwise start docker-compose automatically and wait until ready
+/// - Starts only once per process (`AtomicBool` guard)
 pub async fn ensure(cluster: &Cluster) {
-    // 环境变量已设置 → 外部管理，完全跳过
+    // Environment variable is set → externally managed, skip completely
     if is_externally_managed(cluster) {
         return;
     }
 
-    // 在 compose 启动前就设置环境变量，使并发测试能直接使用默认地址。
+    // Set the environment variable before starting compose so concurrent tests
+    // can use the default address directly.
     unsafe {
         std::env::set_var(cluster.env_var, cluster.default_bootstrap);
         std::env::set_var("KAFKA_CLUSTER_SIZE", cluster.default_size.to_string());
     }
 
-    // 仅启动一次 compose（AtomicBool 保护）
+    // Start compose only once (`AtomicBool` guard)
     if COMPOSE_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -189,16 +197,16 @@ pub async fn ensure(cluster: &Cluster) {
     wait_for_cluster(cluster).await;
 }
 
-/// 检查集群是否是外部管理的（环境变量已设置）
+/// Check whether the cluster is externally managed (environment variable is set)
 pub fn is_externally_managed(cluster: &Cluster) -> bool {
     std::env::var(cluster.env_var).is_ok()
 }
 
 // ============================================================================
-// 内部函数
+// Internal functions
 // ============================================================================
 
-/// 执行 docker-compose up -d
+/// Run docker-compose up -d
 async fn start_compose(cluster: &Cluster) {
     let cli = detect_container_cli();
     let test_dir = compose_dir();
@@ -225,13 +233,13 @@ async fn start_compose(cluster: &Cluster) {
     );
 }
 
-/// 获取 tests/ 目录的绝对路径
+/// Get the absolute path of the tests/ directory
 fn compose_dir() -> String {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     manifest_dir.join("tests").to_string_lossy().to_string()
 }
 
-/// 检测容器 CLI
+/// Detect the container CLI
 fn detect_container_cli() -> String {
     if let Ok(cli) = std::env::var("KAFKA_CLI") {
         return cli;
@@ -249,11 +257,13 @@ fn detect_container_cli() -> String {
     "docker".to_string()
 }
 
-/// 等待集群就绪。
+/// Wait for the cluster to become ready.
 ///
-/// 1. 等待所有 bootstrap 地址的 TCP 端口可用
-/// 2. 对非安全集群（PLAINTEXT）：用 Kafka Metadata 请求验证 API 就绪
-/// 3. 对安全集群（TLS/SASL）：TCP 就绪后额外等待 KRaft 选举完成
+/// 1. Wait for the TCP ports of all bootstrap addresses
+/// 2. For non-secure clusters (PLAINTEXT): verify API readiness with a Kafka
+///    Metadata request
+/// 3. For secure clusters (TLS/SASL): after TCP is ready, additionally wait for
+///    KRaft election to finish
 async fn wait_for_cluster(cluster: &Cluster) {
     let addrs = resolve_bootstrap_addrs(cluster);
     let timeout = Duration::from_secs(90);
@@ -265,7 +275,7 @@ async fn wait_for_cluster(cluster: &Cluster) {
         timeout
     );
 
-    // Phase 1: TCP port check (适用于所有集群类型)
+    // Phase 1: TCP port check (applies to all cluster types)
     for addr in &addrs {
         let socket_addr: std::net::SocketAddr = addr
             .parse()
@@ -282,16 +292,17 @@ async fn wait_for_cluster(cluster: &Cluster) {
         }
     }
 
-    // Phase 2: Kafka API 就绪检查
+    // Phase 2: Kafka API readiness check
     if cluster.is_secure {
-        // 安全集群（TLS/SASL）：无法用明文连接，等待后乐观继续
+        // Secure cluster (TLS/SASL): cannot connect in plaintext; wait and
+        // continue optimistically
         tokio::time::sleep(Duration::from_secs(10)).await;
         eprintln!(
             "  Secure cluster '{}': TCP ready + 10s grace, continuing",
             cluster.name
         );
     } else {
-        // 明文集群：实际发送 Metadata 请求验证
+        // Plaintext cluster: actually send a Metadata request to verify
         for attempt in 1..=30 {
             let client = kafka_client::Client::builder(addrs.clone())
                 .with_client_id("compose-wait")
@@ -315,7 +326,7 @@ async fn wait_for_cluster(cluster: &Cluster) {
     }
 }
 
-/// 从环境变量或默认值解析 bootstrap 地址
+/// Resolve bootstrap addresses from environment variables or defaults
 fn resolve_bootstrap_addrs(cluster: &Cluster) -> Vec<String> {
     let bootstrap_str = std::env::var(cluster.env_var)
         .or_else(|_| std::env::var("KAFKA_BOOTSTRAP"))

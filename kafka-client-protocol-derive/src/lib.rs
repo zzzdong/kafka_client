@@ -14,31 +14,35 @@ use default::generate_default_value;
 use field::FieldInfo;
 use version_range::VersionRange;
 
-/// 派生 KafkaMessage trait
+/// Derive the KafkaMessage trait
 ///
-/// # 线格式约定
+/// # Wire-format conventions
 ///
-/// - **协议默认值**：`Message::protocol_default()` 按字段的
-///   `#[kafka(default = ...)]` 递归生成；`decode` 的旧版本缺省与 tagged 字段
-///   省略判断都使用它，而不是 Rust 派生 `Default` 的全零值。
-/// - **nullable / `Option<T>` 字段**：按 Kafka 字段级线格式编码（可空
-///   string/bytes/array；flexible 可空 struct 用单字节 marker `-1`/`1`），
-///   并同时生成 encode/size/decode 三条对称分支。
-/// - **`encoded_as_bytes` 字段**：线上是 records 字节块（`Option<T>` 为
-///   nullable bytes，非 `Option` 为非空 bytes：classic `INT32 len`、flexible
-///   `varint(len+1)` 后跟 payload）。
-/// - **tagged 字段**：仅在 flexible 版本写出，按 tag 升序；payload 是字段自身
-///   的 compact 线格式（**不是** `Option<T>` 封套）；值等于协议默认值时省略
-///   tag（如 `finalized_features_epoch = -1`、`high_watermark = i64::MAX`、
-///   `ReplicaState { -1, -1 }`）。解码时读取 tagged section，把已知 tag 还原
-///   到对应字段（校验 payload 无尾随字节），未知 tag 跳过，未出现的已知 tag
-///   使用协议默认值。
+/// - **Protocol defaults**: `Message::protocol_default()` is generated
+///   recursively from each field's `#[kafka(default = ...)]`; old-version
+///   defaults in `decode` and the omission check for tagged fields both use it,
+///   rather than the all-zero values of Rust's derived `Default`.
+/// - **nullable / `Option<T>` fields**: encoded using Kafka's field-level wire
+///   format (nullable string/bytes/array; flexible nullable structs use a
+///   single-byte marker `-1`/`1`), and the symmetric encode/size/decode
+///   branches are generated together.
+/// - **`encoded_as_bytes` fields**: on the wire these are records byte blocks
+///   (`Option<T>` as nullable bytes, non-`Option` as non-null bytes: classic
+///   `INT32 len`, flexible `varint(len+1)` followed by the payload).
+/// - **tagged fields**: only written in flexible versions, in ascending tag
+///   order; the payload is the field's own compact wire format (**not** the
+///   `Option<T>` envelope); the tag is omitted when the value equals the
+///   protocol default (e.g. `finalized_features_epoch = -1`,
+///   `high_watermark = i64::MAX`, `ReplicaState { -1, -1 }`). Decoding reads
+///   the tagged section and restores known tags to their fields (verifying the
+///   payload has no trailing bytes), skips unknown tags, and uses the protocol
+///   default for known tags that are absent.
 ///
-/// # 示例
+/// # Example
 /// ```ignore
 /// use kafka_client_protocol_derive::KafkaMessage;
 ///
-/// // 请求消息
+/// // Request message
 /// #[derive(KafkaMessage, Debug, Clone, Default)]
 /// #[kafka(api_key = 3, msg_type = "request", valid_versions = "0-12", flexible_versions = "9+")]
 /// pub struct MetadataRequest {
@@ -48,7 +52,7 @@ use version_range::VersionRange;
 ///     pub allow_auto_topic_creation: bool,
 /// }
 ///
-/// // 响应消息
+/// // Response message
 /// #[derive(KafkaMessage, Debug, Clone, Default)]
 /// #[kafka(api_key = 3, msg_type = "response", valid_versions = "0-12", flexible_versions = "9+")]
 /// pub struct MetadataResponse {
@@ -58,7 +62,7 @@ use version_range::VersionRange;
 ///     pub cluster_id: Option<String>,
 /// }
 ///
-/// // 普通结构体
+/// // Plain struct
 /// #[derive(KafkaMessage, Debug, Clone, Default)]
 /// #[kafka(valid_versions = "0+")]
 /// pub struct Broker {
@@ -71,7 +75,7 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let name = &input.ident;
 
-    // 解析结构体属性
+    // Parse struct attributes
     let mut api_key = None;
     let mut msg_type = None;
     let mut valid_versions = VersionRange::All;
@@ -79,26 +83,32 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
     let mut flexible_versions_raw = String::new();
 
     for attr in &input.attrs {
-        if attr.path().is_ident("kafka") {
-            parse_struct_attr(
+        if attr.path().is_ident("kafka")
+            && let Err(err) = parse_struct_attr(
                 attr,
                 &mut api_key,
                 &mut msg_type,
                 &mut valid_versions,
                 &mut flexible_versions,
                 &mut flexible_versions_raw,
-            );
+            )
+        {
+            return err.to_compile_error().into();
         }
     }
 
-    // 解析字段
+    // Parse fields
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
-            Fields::Named(fields) => fields
+            Fields::Named(fields) => match fields
                 .named
                 .iter()
                 .map(FieldInfo::from_field)
-                .collect::<Vec<_>>(),
+                .collect::<syn::Result<Vec<_>>>()
+            {
+                Ok(fields) => fields,
+                Err(err) => return err.to_compile_error().into(),
+            },
             _ => {
                 return syn::Error::new_spanned(&input, "Only named fields are supported")
                     .to_compile_error()
@@ -112,15 +122,14 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
         }
     };
 
-    let flexible_start = flexible_versions.as_ref().map(|v| v.min_version());
-
-    let encode_impl = encode::generate_encode(&fields, flexible_start);
-    let decode_impl = decode::generate_decode(&fields, flexible_start);
-    let size_impl = size::generate_size(&fields, flexible_start);
+    let encode_impl = encode::generate_encode(&fields);
+    let decode_impl = decode::generate_decode(&fields);
+    let size_impl = size::generate_size(&fields);
 
     let min_version = valid_versions.min_version();
     let max_version = valid_versions.max_version().unwrap_or(i16::MAX);
-    // "none" 表示不支持 flexible，即使 parse 后 min_version=0
+    // "none" means flexible is not supported, even though parse yields
+    // min_version = 0
     let flexible_version_expr = if flexible_versions_raw == "none" {
         quote! { None }
     } else if let Some(ref fv) = flexible_versions {
@@ -132,13 +141,14 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
 
     let type_name = name.to_string();
 
-    // 协议默认值：按每个字段的 `#[kafka(default = ...)]` 生成（嵌套 struct 递归
-    // 使用 `Message::protocol_default()`），供 tagged 字段省略判断与旧版本缺省使用。
+    // Protocol defaults: generated from each field's `#[kafka(default = ...)]`
+    // (nested structs recursively use `Message::protocol_default()`), for the
+    // tagged-field omission check and old-version defaults.
     let field_names: Vec<_> = fields.iter().map(|f| &f.name).collect();
     let field_defaults: Vec<proc_macro2::TokenStream> =
         fields.iter().map(generate_default_value).collect();
 
-    // 构建 Message trait 实现
+    // Build the Message trait implementation
     let message_impl = quote! {
         impl ::kafka_client_protocol_core::Message for #name {
             fn type_name() -> &'static str {
@@ -169,7 +179,8 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
         }
     };
 
-    // 根据是否有 api_key 和 msg_type 生成额外的 trait 实现
+    // Generate extra trait implementations depending on whether api_key and
+    // msg_type are present
     let extra_impls = if let (Some(key), Some(ty)) = (api_key, msg_type) {
         match ty.as_str() {
             "request" => {
@@ -204,7 +215,7 @@ pub fn kafka_message_derive(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// 解析结构体属性
+/// Parse struct attributes
 fn parse_struct_attr(
     attr: &syn::Attribute,
     api_key: &mut Option<i16>,
@@ -212,7 +223,7 @@ fn parse_struct_attr(
     valid_versions: &mut VersionRange,
     flexible_versions: &mut Option<VersionRange>,
     flexible_versions_raw: &mut String,
-) {
+) -> syn::Result<()> {
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("api_key") {
             let value: syn::LitInt = meta.value()?.parse()?;
@@ -228,8 +239,101 @@ fn parse_struct_attr(
             let raw = value.value();
             *flexible_versions_raw = raw.clone();
             *flexible_versions = Some(VersionRange::parse(&raw));
+        } else {
+            return Err(meta.error("unknown kafka struct attribute"));
         }
         Ok(())
     })
-    .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn struct_attr(item: syn::ItemStruct) -> syn::Attribute {
+        item.attrs
+            .into_iter()
+            .find(|attr| attr.path().is_ident("kafka"))
+            .expect("kafka attribute")
+    }
+
+    #[test]
+    fn valid_struct_attributes_are_parsed() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            #[kafka(api_key = 3, msg_type = "request", valid_versions = "0-12", flexible_versions = "9+")]
+            struct Probe;
+        };
+        let mut api_key = None;
+        let mut msg_type = None;
+        let mut valid_versions = VersionRange::All;
+        let mut flexible_versions = None;
+        let mut flexible_versions_raw = String::new();
+        parse_struct_attr(
+            &struct_attr(item),
+            &mut api_key,
+            &mut msg_type,
+            &mut valid_versions,
+            &mut flexible_versions,
+            &mut flexible_versions_raw,
+        )
+        .expect("valid struct attributes");
+        assert_eq!(api_key, Some(3));
+        assert_eq!(msg_type.as_deref(), Some("request"));
+        assert_eq!(valid_versions, VersionRange::Range(0, 12));
+        assert_eq!(flexible_versions, Some(VersionRange::From(9)));
+        assert_eq!(flexible_versions_raw, "9+");
+    }
+
+    #[test]
+    fn malformed_struct_attribute_is_an_error_not_silently_ignored() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            #[kafka(api_key = "three")]
+            struct Probe;
+        };
+        let mut api_key = None;
+        let mut msg_type = None;
+        let mut valid_versions = VersionRange::All;
+        let mut flexible_versions = None;
+        let mut flexible_versions_raw = String::new();
+        let err = parse_struct_attr(
+            &struct_attr(item),
+            &mut api_key,
+            &mut msg_type,
+            &mut valid_versions,
+            &mut flexible_versions,
+            &mut flexible_versions_raw,
+        )
+        .expect_err("a non-integer `api_key` attribute must fail to parse");
+        assert!(
+            err.to_string().contains("integer"),
+            "unexpected error: {err}"
+        );
+        assert!(api_key.is_none());
+    }
+
+    #[test]
+    fn unknown_struct_attribute_is_an_error_not_silently_ignored() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            #[kafka(versions = "0+")]
+            struct Probe;
+        };
+        let mut api_key = None;
+        let mut msg_type = None;
+        let mut valid_versions = VersionRange::All;
+        let mut flexible_versions = None;
+        let mut flexible_versions_raw = String::new();
+        let err = parse_struct_attr(
+            &struct_attr(item),
+            &mut api_key,
+            &mut msg_type,
+            &mut valid_versions,
+            &mut flexible_versions,
+            &mut flexible_versions_raw,
+        )
+        .expect_err("`versions` is a field attribute, not a struct attribute");
+        assert!(
+            err.to_string().contains("unknown kafka struct attribute"),
+            "unexpected error: {err}"
+        );
+    }
 }

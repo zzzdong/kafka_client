@@ -3,44 +3,44 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use std::fmt;
 
-/// 版本范围（支持 Kafka JSON 格式）
+/// Version range (supports the Kafka JSON format)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionRange {
-    /// 精确版本，如 "0" 或 "3"
+    /// Exact version, e.g. "0" or "3"
     Exact(i16),
-    /// 闭区间，如 "0-12"
+    /// Closed interval, e.g. "0-12"
     Range(i16, i16),
-    /// 从某版本开始，如 "3+"
+    /// From a version onward, e.g. "3+"
     From(i16),
-    /// 所有版本
+    /// All versions
     All,
 }
 
 impl VersionRange {
-    /// 从字符串解析版本范围
+    /// Parse a version range from a string
     pub fn parse(s: &str) -> Self {
         let s = s.trim();
 
-        // 空字符串或 "0+" 表示所有版本
+        // Empty string or "0+" means all versions
         if s.is_empty() || s == "0+" || s == "none" || s == "all" {
             return VersionRange::All;
         }
 
-        // 版本范围 "0-12"
+        // Version range "0-12"
         if let Some(idx) = s.find('-')
             && let (Ok(start), Ok(end)) = (s[..idx].parse::<i16>(), s[idx + 1..].parse::<i16>())
         {
             return VersionRange::Range(start, end);
         }
 
-        // 开放版本 "3+"
+        // Open-ended version "3+"
         if let Some(stripped) = s.strip_suffix('+')
             && let Ok(start) = stripped.parse::<i16>()
         {
             return VersionRange::From(start);
         }
 
-        // 单个版本
+        // Single version
         if let Ok(v) = s.parse::<i16>() {
             return VersionRange::Exact(v);
         }
@@ -48,7 +48,7 @@ impl VersionRange {
         VersionRange::All
     }
 
-    /// 检查版本是否在范围内
+    /// Check whether a version is within the range
     #[allow(dead_code)]
     pub fn contains(&self, version: i16) -> bool {
         match self {
@@ -59,7 +59,7 @@ impl VersionRange {
         }
     }
 
-    /// 获取最小版本
+    /// Get the minimum version
     pub fn min_version(&self) -> i16 {
         match self {
             VersionRange::Exact(v) => *v,
@@ -69,7 +69,7 @@ impl VersionRange {
         }
     }
 
-    /// 获取最大版本
+    /// Get the maximum version
     pub fn max_version(&self) -> Option<i16> {
         match self {
             VersionRange::Exact(v) => Some(*v),
@@ -79,7 +79,7 @@ impl VersionRange {
         }
     }
 
-    /// 生成版本检查表达式
+    /// Generate a version check expression
     pub fn as_check_expr(&self) -> TokenStream {
         match self {
             VersionRange::Exact(v) => quote! { version == #v },

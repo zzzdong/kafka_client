@@ -2,111 +2,111 @@
 use std::io;
 use thiserror::Error;
 
-/// 协议错误类型
+/// Protocol error type.
 ///
-/// 涵盖 Kafka 协议解析过程中可能出现的所有错误
+/// Covers all errors that can occur while parsing Kafka protocol data.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
-    // ============ IO 相关错误 ============
-    /// IO 错误（网络、文件等）
+    // ============ IO-related errors ============
+    /// IO error (network, files, etc.)
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
 
-    // ============ 数据完整性错误 ============
-    /// 数据不足，无法完成解码
+    // ============ Data integrity errors ============
+    /// Insufficient data to complete decoding
     #[error("Insufficient data: expected {expected} bytes, got {actual}")]
     InsufficientData { expected: usize, actual: usize },
 
-    /// 数据超出预期大小
+    /// Data exceeds the expected size
     #[error("Data too large: expected max {max}, got {actual}")]
     DataTooLarge { max: usize, actual: usize },
 
-    /// CRC 校验失败
+    /// CRC checksum failure
     #[error("CRC checksum failed: expected {expected:#x}, got {actual:#x}")]
     CrcMismatch { expected: u32, actual: u32 },
 
-    /// 无效的数据格式
+    /// Invalid data format
     #[error("Invalid data format: {0}")]
     InvalidData(String),
 
-    // ============ 版本相关错误 ============
-    /// 不支持的 API 版本
+    // ============ Version-related errors ============
+    /// Unsupported API version
     #[error("Unsupported API version: {version} for API key {api_key}")]
     UnsupportedVersion { api_key: i16, version: i16 },
 
-    /// 不支持的 API Key
+    /// Unsupported API key
     #[error("Unsupported API key: {0}")]
     UnsupportedApiKey(i16),
 
-    /// 版本协商失败
+    /// Version negotiation failed
     #[error("Version negotiation failed: {0}")]
     VersionNegotiationFailed(String),
 
-    // ============ 编解码错误 ============
-    /// 编码错误
+    // ============ Codec errors ============
+    /// Encoding error
     #[error("Encode error: {0}")]
     Encode(String),
 
-    /// 解码错误
+    /// Decoding error
     #[error("Decode error: {0}")]
     Decode(String),
 
-    /// 未知的字段标签
+    /// Unknown field tag
     #[error("Unknown tagged field tag: {0}")]
     UnknownTag(u32),
 
-    // ============ UTF-8 相关错误 ============
-    /// UTF-8 解码错误
+    // ============ UTF-8-related errors ============
+    /// UTF-8 decoding error
     #[error("UTF-8 decode error: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
 
-    /// 字符串包含 NUL 字符
+    /// String contains a NUL character
     #[error("String contains NUL character: {0}")]
     StringContainsNul(String),
 
-    // ============ 其他错误 ============
-    /// 其他协议错误
+    // ============ Other errors ============
+    /// Other protocol error
     #[error("Protocol error: {0}")]
     Other(String),
 }
 
-/// 协议操作结果类型
+/// Result type for protocol operations
 pub type ProtocolResult<T> = Result<T, ProtocolError>;
 
 impl ProtocolError {
-    /// 创建无效数据错误
+    /// Create an invalid-data error
     pub fn invalid_data(msg: impl Into<String>) -> Self {
         ProtocolError::InvalidData(msg.into())
     }
 
-    /// 创建数据不足错误
+    /// Create an insufficient-data error
     pub fn insufficient_data(expected: usize, actual: usize) -> Self {
         ProtocolError::InsufficientData { expected, actual }
     }
 
-    /// 创建不支持的版本错误
+    /// Create an unsupported-version error
     pub fn unsupported_version(api_key: i16, version: i16) -> Self {
         ProtocolError::UnsupportedVersion { api_key, version }
     }
 
-    /// 检查错误是否可重试
+    /// Check whether the error is retryable
     pub fn is_retryable(&self) -> bool {
         match self {
-            // IO 错误可能可重试
+            // IO errors may be retryable
             ProtocolError::Io(e) => {
-                // 连接重置、超时等可重试
+                // Connection resets, timeouts, etc. are retryable
                 e.kind() == io::ErrorKind::ConnectionReset
                     || e.kind() == io::ErrorKind::TimedOut
                     || e.kind() == io::ErrorKind::BrokenPipe
             }
-            // 数据不足可能是部分读取，可重试
+            // Insufficient data may be a partial read, so it is retryable
             ProtocolError::InsufficientData { .. } => true,
-            // 其他错误通常不可重试
+            // Other errors are generally not retryable
             _ => false,
         }
     }
 
-    /// 获取错误码（用于 Kafka 协议）
+    /// Get the error code (for the Kafka protocol)
     pub fn error_code(&self) -> Option<KafkaErrorCode> {
         match self {
             ProtocolError::UnsupportedVersion { .. } => Some(KafkaErrorCode::UNSUPPORTED_VERSION),
@@ -119,24 +119,25 @@ impl ProtocolError {
 }
 
 // ============================================================================
-// KafkaErrorCode — Kafka 协议错误码定义
+// KafkaErrorCode — Kafka protocol error code definitions
 // ============================================================================
 
-/// Kafka 协议错误码，对应 Kafka 协议规范中定义的错误码。
+/// Kafka protocol error code, corresponding to the error codes defined in the
+/// Kafka protocol specification.
 ///
-/// 每个错误码包含：
-/// - 数字编码（`code()`）
-/// - 是否可重试（`is_retriable()`）
-/// - 人类可读描述（`description()`）
+/// Each error code provides:
+/// - numeric code (`code()`)
+/// - whether it is retryable (`is_retriable()`)
+/// - human-readable description (`description()`)
 ///
-/// # 示例
+/// # Example
 ///
 /// ```ignore
 /// let err = KafkaErrorCode::OFFSET_OUT_OF_RANGE;
 /// assert_eq!(err.code(), 1);
 /// assert!(!err.is_retriable());
 ///
-/// // 从 broker 响应中的错误码转换
+/// // Convert from the error code in a broker response
 /// let err = KafkaErrorCode::from_i16(response.error_code);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,301 +145,301 @@ pub struct KafkaErrorCode(i16);
 
 impl KafkaErrorCode {
     // =======================================================================
-    // 错误码常量定义（按 Kafka 协议规范顺序）
+    // Error code constants (in Kafka protocol specification order)
     // =======================================================================
 
-    /// (0) 无错误
+    /// (0) No error
     pub const NONE: Self = Self(0);
-    /// (1) 请求的偏移量超出服务器维护的范围。不可重试。
+    /// (1) The requested offset is outside the range of offsets maintained by the server. Not retryable.
     pub const OFFSET_OUT_OF_RANGE: Self = Self(1);
-    /// (2) CRC 校验失败、超过有效大小、压缩主题的 null key 或其他损坏。可重试。
+    /// (2) CRC checksum failure, message larger than the valid size, null key for a compacted topic, or other corruption. Retryable.
     pub const CORRUPT_MESSAGE: Self = Self(2);
-    /// (3) 该服务器不托管此主题分区。可重试。
+    /// (3) This server does not host this topic-partition. Retryable.
     pub const UNKNOWN_TOPIC_OR_PARTITION: Self = Self(3);
-    /// (4) 请求的 fetch 大小无效。不可重试。
+    /// (4) The requested fetch size is invalid. Not retryable.
     pub const INVALID_FETCH_SIZE: Self = Self(4);
-    /// (5) 主题分区的 leader 正在选举中。可重试。
+    /// (5) The leader for this topic-partition is being elected. Retryable.
     pub const LEADER_NOT_AVAILABLE: Self = Self(5);
-    /// (6) 该 broker 不是当前 leader 或 replica。可重试。
+    /// (6) This broker is not the current leader or a replica. Retryable.
     pub const NOT_LEADER_OR_FOLLOWER: Self = Self(6);
-    /// (7) 请求超时。可重试。
+    /// (7) The request timed out. Retryable.
     pub const REQUEST_TIMED_OUT: Self = Self(7);
-    /// (8) broker 不可用。不可重试。
+    /// (8) The broker is not available. Not retryable.
     pub const BROKER_NOT_AVAILABLE: Self = Self(8);
-    /// (9) replica 不可用。可重试。
+    /// (9) The replica is not available. Retryable.
     pub const REPLICA_NOT_AVAILABLE: Self = Self(9);
-    /// (10) 消息超过服务器最大消息大小。不可重试。
+    /// (10) The message exceeds the server's maximum message size. Not retryable.
     pub const MESSAGE_TOO_LARGE: Self = Self(10);
-    /// (11) controller 已迁移到其他 broker。不可重试。
+    /// (11) The controller has moved to another broker. Not retryable.
     pub const STALE_CONTROLLER_EPOCH: Self = Self(11);
-    /// (12) 偏移量请求的 metadata 字段过大。不可重试。
+    /// (12) The metadata field of the offset request was too large. Not retryable.
     pub const OFFSET_METADATA_TOO_LARGE: Self = Self(12);
-    /// (13) 在收到响应前服务器断开连接。可重试。
+    /// (13) The server disconnected before a response was received. Retryable.
     pub const NETWORK_EXCEPTION: Self = Self(13);
-    /// (14) coordinator 正在加载中。可重试。
+    /// (14) The coordinator is loading. Retryable.
     pub const COORDINATOR_LOAD_IN_PROGRESS: Self = Self(14);
-    /// (15) coordinator 不可用。可重试。
+    /// (15) The coordinator is not available. Retryable.
     pub const COORDINATOR_NOT_AVAILABLE: Self = Self(15);
-    /// (16) 不是正确的 coordinator。可重试。
+    /// (16) This is not the correct coordinator. Retryable.
     pub const NOT_COORDINATOR: Self = Self(16);
-    /// (17) 对无效主题执行操作。不可重试。
+    /// (17) The request attempted an operation on an invalid topic. Not retryable.
     pub const INVALID_TOPIC_EXCEPTION: Self = Self(17);
-    /// (18) 消息批次大于服务器配置的 segment 大小。不可重试。
+    /// (18) The message batch is larger than the segment size configured on the server. Not retryable.
     pub const RECORD_LIST_TOO_LARGE: Self = Self(18);
-    /// (19) 同步副本不足。可重试。
+    /// (19) There are fewer in-sync replicas than required. Retryable.
     pub const NOT_ENOUGH_REPLICAS: Self = Self(19);
-    /// (20) 消息已写入日志但同步副本不足。可重试。
+    /// (20) Messages were written to the log, but to fewer in-sync replicas than required. Retryable.
     pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: Self = Self(20);
-    /// (21) required acks 值无效。不可重试。
+    /// (21) The required acks value is invalid. Not retryable.
     pub const INVALID_REQUIRED_ACKS: Self = Self(21);
-    /// (22) 指定的 group generation ID 无效。不可重试。
+    /// (22) The specified group generation ID is invalid. Not retryable.
     pub const ILLEGAL_GENERATION: Self = Self(22);
-    /// (23) 组成员的支持协议不兼容。不可重试。
+    /// (23) The protocols supported by the group member are incompatible. Not retryable.
     pub const INCONSISTENT_GROUP_PROTOCOL: Self = Self(23);
-    /// (24) Group ID 无效。不可重试。
+    /// (24) The group ID is invalid. Not retryable.
     pub const INVALID_GROUP_ID: Self = Self(24);
-    /// (25) coordinator 不感知该成员。不可重试。
+    /// (25) The coordinator is not aware of this member. Not retryable.
     pub const UNKNOWN_MEMBER_ID: Self = Self(25);
-    /// (26) session 超时超出范围。不可重试。
+    /// (26) The session timeout is out of range. Not retryable.
     pub const INVALID_SESSION_TIMEOUT: Self = Self(26);
-    /// (27) Group 正在 rebalance，需要重新加入。不可重试。
+    /// (27) The group is rebalancing and a rejoin is needed. Not retryable.
     pub const REBALANCE_IN_PROGRESS: Self = Self(27);
-    /// (28) 提交的偏移量数据大小无效。不可重试。
+    /// (28) The committed offset data size is invalid. Not retryable.
     pub const INVALID_COMMIT_OFFSET_SIZE: Self = Self(28);
-    /// (29) 主题授权失败。不可重试。
+    /// (29) Topic authorization failed. Not retryable.
     pub const TOPIC_AUTHORIZATION_FAILED: Self = Self(29);
-    /// (30) Group 授权失败。不可重试。
+    /// (30) Group authorization failed. Not retryable.
     pub const GROUP_AUTHORIZATION_FAILED: Self = Self(30);
-    /// (31) 集群授权失败。不可重试。
+    /// (31) Cluster authorization failed. Not retryable.
     pub const CLUSTER_AUTHORIZATION_FAILED: Self = Self(31);
-    /// (32) 消息时间戳超出可接受范围。不可重试。
+    /// (32) The message timestamp is outside the acceptable range. Not retryable.
     pub const INVALID_TIMESTAMP: Self = Self(32);
-    /// (33) 不支持请求的 SASL 机制。不可重试。
+    /// (33) The requested SASL mechanism is not supported. Not retryable.
     pub const UNSUPPORTED_SASL_MECHANISM: Self = Self(33);
-    /// (34) 请求在当前 SASL 状态下无效。不可重试。
+    /// (34) The request is not valid in the current SASL state. Not retryable.
     pub const ILLEGAL_SASL_STATE: Self = Self(34);
-    /// (35) 不支持的 API 版本。不可重试。
+    /// (35) Unsupported API version. Not retryable.
     pub const UNSUPPORTED_VERSION: Self = Self(35);
-    /// (36) 主题已存在。不可重试。
+    /// (36) The topic already exists. Not retryable.
     pub const TOPIC_ALREADY_EXISTS: Self = Self(36);
-    /// (37) 分区数小于 1。不可重试。
+    /// (37) The number of partitions is less than 1. Not retryable.
     pub const INVALID_PARTITIONS: Self = Self(37);
-    /// (38) 复制因子小于 1 或大于可用 broker 数。不可重试。
+    /// (38) The replication factor is less than 1 or greater than the number of available brokers. Not retryable.
     pub const INVALID_REPLICATION_FACTOR: Self = Self(38);
-    /// (39) replica 分配无效。不可重试。
+    /// (39) The replica assignment is invalid. Not retryable.
     pub const INVALID_REPLICA_ASSIGNMENT: Self = Self(39);
-    /// (40) 配置无效。不可重试。
+    /// (40) The configuration is invalid. Not retryable.
     pub const INVALID_CONFIG: Self = Self(40);
-    /// (41) 不是正确的集群 controller。可重试。
+    /// (41) This is not the correct cluster controller. Retryable.
     pub const NOT_CONTROLLER: Self = Self(41);
-    /// (42) 请求格式错误或发送到不兼容的 broker。不可重试。
+    /// (42) The request is malformed or was sent to an incompatible broker. Not retryable.
     pub const INVALID_REQUEST: Self = Self(42);
-    /// (43) broker 上的消息格式版本不支持该请求。不可重试。
+    /// (43) The message format version on the broker does not support the request. Not retryable.
     pub const UNSUPPORTED_FOR_MESSAGE_FORMAT: Self = Self(43);
-    /// (44) 请求参数违反配置的策略。不可重试。
+    /// (44) The request parameters violate the configured policy. Not retryable.
     pub const POLICY_VIOLATION: Self = Self(44);
-    /// (45) broker 收到乱序的 sequence number。不可重试。
+    /// (45) The broker received an out-of-order sequence number. Not retryable.
     pub const OUT_OF_ORDER_SEQUENCE_NUMBER: Self = Self(45);
-    /// (46) broker 收到重复的 sequence number。不可重试。
+    /// (46) The broker received a duplicate sequence number. Not retryable.
     pub const DUPLICATE_SEQUENCE_NUMBER: Self = Self(46);
-    /// (47) producer 使用旧的 epoch 尝试 produce。不可重试。
+    /// (47) The producer attempted to produce with an old epoch. Not retryable.
     pub const INVALID_PRODUCER_EPOCH: Self = Self(47);
-    /// (48) producer 在无效状态尝试事务操作。不可重试。
+    /// (48) The producer attempted a transactional operation in an invalid state. Not retryable.
     pub const INVALID_TXN_STATE: Self = Self(48);
-    /// (49) producer 使用的 producer ID 未分配给其 transaction ID。不可重试。
+    /// (49) The producer ID used by the producer is not assigned to its transaction ID. Not retryable.
     pub const INVALID_PRODUCER_ID_MAPPING: Self = Self(49);
-    /// (50) 事务超时超出最大值。不可重试。
+    /// (50) The transaction timeout exceeds the maximum value. Not retryable.
     pub const INVALID_TRANSACTION_TIMEOUT: Self = Self(50);
-    /// (51) 并发事务冲突。可重试。
+    /// (51) Concurrent transactions conflict. Retryable.
     pub const CONCURRENT_TRANSACTIONS: Self = Self(51);
-    /// (52) 事务 coordinator 已被隔离。不可重试。
+    /// (52) The transaction coordinator has been fenced. Not retryable.
     pub const TRANSACTION_COORDINATOR_FENCED: Self = Self(52);
-    /// (53) Transactional ID 授权失败。不可重试。
+    /// (53) Transactional ID authorization failed. Not retryable.
     pub const TRANSACTIONAL_ID_AUTHORIZATION_FAILED: Self = Self(53);
-    /// (54) 安全功能已禁用。不可重试。
+    /// (54) Security features are disabled. Not retryable.
     pub const SECURITY_DISABLED: Self = Self(54);
-    /// (55) broker 未尝试执行该操作。不可重试。
+    /// (55) The broker did not attempt to execute the operation. Not retryable.
     pub const OPERATION_NOT_ATTEMPTED: Self = Self(55);
-    /// (56) 访问磁盘日志文件时出错。可重试。
+    /// (56) An error occurred while accessing a log file on disk. Retryable.
     pub const KAFKA_STORAGE_ERROR: Self = Self(56);
-    /// (57) broker 配置中未找到用户指定的日志目录。不可重试。
+    /// (57) The user-specified log directory was not found in the broker config. Not retryable.
     pub const LOG_DIR_NOT_FOUND: Self = Self(57);
-    /// (58) SASL 认证失败。不可重试。
+    /// (58) SASL authentication failed. Not retryable.
     pub const SASL_AUTHENTICATION_FAILED: Self = Self(58);
-    /// (59) 找不到 producer ID 关联的元数据。不可重试。
+    /// (59) Metadata associated with the producer ID could not be found. Not retryable.
     pub const UNKNOWN_PRODUCER_ID: Self = Self(59);
-    /// (60) 分区 reassignment 正在进行中。不可重试。
+    /// (60) A partition reassignment is in progress. Not retryable.
     pub const REASSIGNMENT_IN_PROGRESS: Self = Self(60);
-    /// (61) Delegation Token 特性未启用。不可重试。
+    /// (61) The Delegation Token feature is not enabled. Not retryable.
     pub const DELEGATION_TOKEN_AUTH_DISABLED: Self = Self(61);
-    /// (62) 服务器上找不到 Delegation Token。不可重试。
+    /// (62) The Delegation Token was not found on the server. Not retryable.
     pub const DELEGATION_TOKEN_NOT_FOUND: Self = Self(62);
-    /// (63) 指定的 Principal 不是有效的 Owner/Renewer。不可重试。
+    /// (63) The specified principal is not a valid owner/renewer. Not retryable.
     pub const DELEGATION_TOKEN_OWNER_MISMATCH: Self = Self(63);
-    /// (64) PLAINTEXT/1-way SSL 通道上不允许 Delegation Token 请求。不可重试。
+    /// (64) Delegation Token requests are not allowed on PLAINTEXT/1-way SSL channels. Not retryable.
     pub const DELEGATION_TOKEN_REQUEST_NOT_ALLOWED: Self = Self(64);
-    /// (65) Delegation Token 授权失败。不可重试。
+    /// (65) Delegation Token authorization failed. Not retryable.
     pub const DELEGATION_TOKEN_AUTHORIZATION_FAILED: Self = Self(65);
-    /// (66) Delegation Token 已过期。不可重试。
+    /// (66) The Delegation Token has expired. Not retryable.
     pub const DELEGATION_TOKEN_EXPIRED: Self = Self(66);
-    /// (67) 不支持的 principalType。不可重试。
+    /// (67) The supplied principalType is not supported. Not retryable.
     pub const INVALID_PRINCIPAL_TYPE: Self = Self(67);
-    /// (68) Group 非空。不可重试。
+    /// (68) The group is not empty. Not retryable.
     pub const NON_EMPTY_GROUP: Self = Self(68);
-    /// (69) Group ID 不存在。不可重试。
+    /// (69) The group ID does not exist. Not retryable.
     pub const GROUP_ID_NOT_FOUND: Self = Self(69);
-    /// (70) 找不到 fetch session ID。可重试。
+    /// (70) The fetch session ID was not found. Retryable.
     pub const FETCH_SESSION_ID_NOT_FOUND: Self = Self(70);
-    /// (71) fetch session epoch 无效。可重试。
+    /// (71) The fetch session epoch is invalid. Retryable.
     pub const INVALID_FETCH_SESSION_EPOCH: Self = Self(71);
-    /// (72) leader broker 上找不到匹配的 listener。可重试。
+    /// (72) No matching listener was found on the leader broker. Retryable.
     pub const LISTENER_NOT_FOUND: Self = Self(72);
-    /// (73) 主题删除已禁用。不可重试。
+    /// (73) Topic deletion is disabled. Not retryable.
     pub const TOPIC_DELETION_DISABLED: Self = Self(73);
-    /// (74) 请求中的 leader epoch 旧于 broker 上的 epoch。可重试。
+    /// (74) The leader epoch in the request is older than the epoch on the broker. Retryable.
     pub const FENCED_LEADER_EPOCH: Self = Self(74);
-    /// (75) 请求中的 leader epoch 新于 broker 上的 epoch。可重试。
+    /// (75) The leader epoch in the request is newer than the epoch on the broker. Retryable.
     pub const UNKNOWN_LEADER_EPOCH: Self = Self(75);
-    /// (76) 请求客户端不支持给定分区的压缩类型。不可重试。
+    /// (76) The requesting client does not support the compression type of the given partition. Not retryable.
     pub const UNSUPPORTED_COMPRESSION_TYPE: Self = Self(76);
-    /// (77) Broker epoch 已更改。不可重试。
+    /// (77) The broker epoch has changed. Not retryable.
     pub const STALE_BROKER_EPOCH: Self = Self(77);
-    /// (78) leader high watermark 尚未追上。可重试。
+    /// (78) The leader high watermark has not yet caught up. Retryable.
     pub const OFFSET_NOT_AVAILABLE: Self = Self(78);
-    /// (79) 成员需要有有效的 member ID。不可重试。
+    /// (79) The member needs a valid member ID. Not retryable.
     pub const MEMBER_ID_REQUIRED: Self = Self(79);
-    /// (80) 首选 leader 不可用。可重试。
+    /// (80) The preferred leader is not available. Retryable.
     pub const PREFERRED_LEADER_NOT_AVAILABLE: Self = Self(80);
-    /// (81) group 已达最大大小。不可重试。
+    /// (81) The group has reached its maximum size. Not retryable.
     pub const GROUP_MAX_SIZE_REACHED: Self = Self(81);
-    /// (82) 具有相同 group.instance.id 的其他 consumer 已注册。不可重试。
+    /// (82) Another consumer with the same group.instance.id has already registered. Not retryable.
     pub const FENCED_INSTANCE_ID: Self = Self(82);
-    /// (83) 没有可用的合格主题分区 leader。可重试。
+    /// (83) No eligible topic-partition leader is available. Retryable.
     pub const ELIGIBLE_LEADERS_NOT_AVAILABLE: Self = Self(83);
-    /// (84) 主题分区不需要 leader 选举。可重试。
+    /// (84) No leader election is needed for the topic-partition. Retryable.
     pub const ELECTION_NOT_NEEDED: Self = Self(84);
-    /// (85) 没有分区 reassignment 正在进行。不可重试。
+    /// (85) No partition reassignment is in progress. Not retryable.
     pub const NO_REASSIGNMENT_IN_PROGRESS: Self = Self(85);
-    /// (86) 在 consumer group 活跃订阅时禁止删除主题偏移量。不可重试。
+    /// (86) Deleting topic offsets is forbidden while the consumer group is actively subscribed. Not retryable.
     pub const GROUP_SUBSCRIBED_TO_TOPIC: Self = Self(86);
-    /// (87) 记录未通过 broker 验证。不可重试。
+    /// (87) The record failed broker validation. Not retryable.
     pub const INVALID_RECORD: Self = Self(87);
-    /// (88) 存在需要清除的不稳定偏移量。可重试。
+    /// (88) Unstable offsets need to be cleared. Retryable.
     pub const UNSTABLE_OFFSET_COMMIT: Self = Self(88);
-    /// (89) 已超过节流配额。可重试。
+    /// (89) The throttling quota has been exceeded. Retryable.
     pub const THROTTLING_QUOTA_EXCEEDED: Self = Self(89);
-    /// (90) 存在具有相同 transactionalId 的更新 producer。不可重试。
+    /// (90) A newer producer with the same transactionalId exists. Not retryable.
     pub const PRODUCER_FENCED: Self = Self(90);
-    /// (91) 请求非法引用不存在的资源。不可重试。
+    /// (91) The request illegally referenced a resource that does not exist. Not retryable.
     pub const RESOURCE_NOT_FOUND: Self = Self(91);
-    /// (92) 请求非法两次引用同一资源。不可重试。
+    /// (92) The request illegally referenced the same resource twice. Not retryable.
     pub const DUPLICATE_RESOURCE: Self = Self(92);
-    /// (93) 请求的凭证不满足可接受性标准。不可重试。
+    /// (93) The requested credential does not meet the acceptability criteria. Not retryable.
     pub const UNACCEPTABLE_CREDENTIAL: Self = Self(93);
-    /// (94) voter 请求的发送者或接收者不是预期的投票者。不可重试。
+    /// (94) The sender or recipient of a voter request is not an expected voter. Not retryable.
     pub const INCONSISTENT_VOTER_SET: Self = Self(94);
-    /// (95) 给定的更新版本无效。不可重试。
+    /// (95) The given update version is invalid. Not retryable.
     pub const INVALID_UPDATE_VERSION: Self = Self(95);
-    /// (96) 由于意外的服务器错误无法更新 finalized features。不可重试。
+    /// (96) Finalized features could not be updated due to an unexpected server error. Not retryable.
     pub const FEATURE_UPDATE_FAILED: Self = Self(96);
-    /// (97) 请求 principal 反序列化失败。不可重试。
+    /// (97) Request principal deserialization failed. Not retryable.
     pub const PRINCIPAL_DESERIALIZATION_FAILURE: Self = Self(97);
-    /// (98) 请求的 snapshot 未找到。不可重试。
+    /// (98) The requested snapshot was not found. Not retryable.
     pub const SNAPSHOT_NOT_FOUND: Self = Self(98);
-    /// (99) 请求的位置无效。不可重试。
+    /// (99) The requested position is invalid. Not retryable.
     pub const POSITION_OUT_OF_RANGE: Self = Self(99);
-    /// (100) 该服务器不托管此主题 ID。可重试。
+    /// (100) This server does not host this topic ID. Retryable.
     pub const UNKNOWN_TOPIC_ID: Self = Self(100);
-    /// (101) 此 broker ID 已被使用。不可重试。
+    /// (101) This broker ID is already in use. Not retryable.
     pub const DUPLICATE_BROKER_REGISTRATION: Self = Self(101);
-    /// (102) 给定的 broker ID 未注册。不可重试。
+    /// (102) The given broker ID is not registered. Not retryable.
     pub const BROKER_ID_NOT_REGISTERED: Self = Self(102);
-    /// (103) 日志的主题 ID 与请求中的主题 ID 不匹配。可重试。
+    /// (103) The log's topic ID does not match the topic ID in the request. Retryable.
     pub const INCONSISTENT_TOPIC_ID: Self = Self(103);
-    /// (104) 请求中的 clusterId 与服务器上的不匹配。不可重试。
+    /// (104) The clusterId in the request does not match the server's. Not retryable.
     pub const INCONSISTENT_CLUSTER_ID: Self = Self(104);
-    /// (105) 找不到 transactionalId。不可重试。
+    /// (105) The transactionalId could not be found. Not retryable.
     pub const TRANSACTIONAL_ID_NOT_FOUND: Self = Self(105);
-    /// (106) fetch session 遇到不一致的主题 ID 使用。可重试。
+    /// (106) The fetch session encountered inconsistent topic ID usage. Retryable.
     pub const FETCH_SESSION_TOPIC_ID_ERROR: Self = Self(106);
-    /// (107) 新 ISR 包含至少一个不合格的 replica。不可重试。
+    /// (107) The new ISR contains at least one ineligible replica. Not retryable.
     pub const INELIGIBLE_REPLICA: Self = Self(107);
-    /// (108) AlterPartition 成功更新分区状态但 leader 已更改。不可重试。
+    /// (108) AlterPartition updated the partition state but the leader has changed. Not retryable.
     pub const NEW_LEADER_ELECTED: Self = Self(108);
-    /// (109) 请求的偏移量已移至分层存储。不可重试。
+    /// (109) The requested offset has moved to tiered storage. Not retryable.
     pub const OFFSET_MOVED_TO_TIERED_STORAGE: Self = Self(109);
-    /// (110) 成员 epoch 被 group coordinator 隔离。不可重试。
+    /// (110) The member epoch is fenced by the group coordinator. Not retryable.
     pub const FENCED_MEMBER_EPOCH: Self = Self(110);
-    /// (111) instance ID 仍被 consumer group 中另一成员使用。不可重试。
+    /// (111) The instance ID is still used by another member of the consumer group. Not retryable.
     pub const UNRELEASED_INSTANCE_ID: Self = Self(111);
-    /// (112) 分配器或其版本范围不受 consumer group 支持。不可重试。
+    /// (112) The assignor or its version range is not supported by the consumer group. Not retryable.
     pub const UNSUPPORTED_ASSIGNOR: Self = Self(112);
-    /// (113) 成员 epoch 已过时。不可重试。
+    /// (113) The member epoch is stale. Not retryable.
     pub const STALE_MEMBER_EPOCH: Self = Self(113);
-    /// (114) 请求被发送到错误类型的端点。不可重试。
+    /// (114) The request was sent to an endpoint of the wrong type. Not retryable.
     pub const MISMATCHED_ENDPOINT_TYPE: Self = Self(114);
-    /// (115) 尚不支持此端点类型。不可重试。
+    /// (115) This endpoint type is not supported yet. Not retryable.
     pub const UNSUPPORTED_ENDPOINT_TYPE: Self = Self(115);
-    /// (116) 此 controller ID 未知。不可重试。
+    /// (116) This controller ID is unknown. Not retryable.
     pub const UNKNOWN_CONTROLLER_ID: Self = Self(116);
-    /// (117) 客户端发送了无效或过期的 subscription ID。不可重试。
+    /// (117) The client sent an invalid or expired subscription ID. Not retryable.
     pub const UNKNOWN_SUBSCRIPTION_ID: Self = Self(117);
-    /// (118) 客户端发送的 push telemetry 请求过大。不可重试。
+    /// (118) The client sent an oversized push telemetry request. Not retryable.
     pub const TELEMETRY_TOO_LARGE: Self = Self(118);
-    /// (119) controller 认为 broker 注册无效。不可重试。
+    /// (119) The controller considers the broker registration invalid. Not retryable.
     pub const INVALID_REGISTRATION: Self = Self(119);
-    /// (120) 服务器遇到事务错误。不可重试。
+    /// (120) The server encountered a transaction error. Not retryable.
     pub const TRANSACTION_ABORTABLE: Self = Self(120);
-    /// (121) 记录状态无效。不可重试。
+    /// (121) The record state is invalid. Not retryable.
     pub const INVALID_RECORD_STATE: Self = Self(121);
-    /// (122) 找不到 share session。可重试。
+    /// (122) The share session was not found. Retryable.
     pub const SHARE_SESSION_NOT_FOUND: Self = Self(122);
-    /// (123) share session epoch 无效。可重试。
+    /// (123) The share session epoch is invalid. Retryable.
     pub const INVALID_SHARE_SESSION_EPOCH: Self = Self(123);
-    /// (124) share-group state epoch 不匹配。不可重试。
+    /// (124) The share-group state epoch does not match. Not retryable.
     pub const FENCED_STATE_EPOCH: Self = Self(124);
-    /// (125) voter key 与接收 replica 的 key 不匹配。不可重试。
+    /// (125) The voter key does not match the key of the receiving replica. Not retryable.
     pub const INVALID_VOTER_KEY: Self = Self(125);
-    /// (126) voter 已存在于 voter 集合中。不可重试。
+    /// (126) The voter is already in the voter set. Not retryable.
     pub const DUPLICATE_VOTER: Self = Self(126);
-    /// (127) voter 不在 voter 集合中。不可重试。
+    /// (127) The voter is not in the voter set. Not retryable.
     pub const VOTER_NOT_FOUND: Self = Self(127);
-    /// (128) 正则表达式无效。不可重试。
+    /// (128) The regular expression is invalid. Not retryable.
     pub const INVALID_REGULAR_EXPRESSION: Self = Self(128);
-    /// (129) 客户端元数据已过时，需要重新引导。不可重试。
+    /// (129) Client metadata is stale and rebootstrap is required. Not retryable.
     pub const REBOOTSTRAP_REQUIRED: Self = Self(129);
-    /// (130) 提供的拓扑无效。不可重试。
+    /// (130) The supplied topology is invalid. Not retryable.
     pub const STREAMS_INVALID_TOPOLOGY: Self = Self(130);
-    /// (131) 提供的拓扑 epoch 无效。不可重试。
+    /// (131) The supplied topology epoch is invalid. Not retryable.
     pub const STREAMS_INVALID_TOPOLOGY_EPOCH: Self = Self(131);
-    /// (132) 提供的拓扑 epoch 已过时。不可重试。
+    /// (132) The supplied topology epoch is stale. Not retryable.
     pub const STREAMS_TOPOLOGY_FENCED: Self = Self(132);
-    /// (133) 已达到 share session 限制。可重试。
+    /// (133) The share session limit has been reached. Retryable.
     pub const SHARE_SESSION_LIMIT_REACHED: Self = Self(133);
 
     // =======================================================================
-    // 方法
+    // Methods
     // =======================================================================
 
-    /// 从 `i16` 错误码创建 `KafkaErrorCode`。
+    /// Create a `KafkaErrorCode` from an `i16` error code.
     #[inline]
     pub const fn from_i16(code: i16) -> Self {
         Self(code)
     }
 
-    /// 获取原始错误码值。
+    /// Get the raw error code value.
     #[inline]
     pub const fn code(&self) -> i16 {
         self.0
     }
 
-    /// 判断该错误码是否表示无错误。
+    /// Check whether this error code means no error.
     #[inline]
     pub const fn is_ok(&self) -> bool {
         self.0 == 0
     }
 
-    /// 判断该错误是否可重试。
+    /// Check whether this error is retryable.
     pub fn is_retriable(&self) -> bool {
         match self.0 {
             2  // CORRUPT_MESSAGE
@@ -477,7 +478,7 @@ impl KafkaErrorCode {
         }
     }
 
-    /// 获取错误码对应的描述文本。
+    /// Get the description text for this error code.
     pub fn description(&self) -> &'static str {
         match self.0 {
             -1 => "The server experienced an unexpected error when processing the request",
@@ -836,9 +837,9 @@ impl std::fmt::Display for KafkaErrorCode {
     }
 }
 
-// ============ 便捷宏 ============
+// ============ Convenience macros ============
 
-/// 确保缓冲区有足够的数据
+/// Ensure the buffer has enough data
 #[macro_export]
 macro_rules! ensure_remaining {
     ($buf:expr, $len:expr) => {
@@ -851,7 +852,7 @@ macro_rules! ensure_remaining {
     };
 }
 
-/// 确保条件成立，否则返回错误
+/// Ensure the condition holds, otherwise return an error
 #[macro_export]
 macro_rules! ensure {
     ($cond:expr, $err:expr) => {
@@ -861,7 +862,7 @@ macro_rules! ensure {
     };
 }
 
-// ============ 错误转换 ============
+// ============ Error conversions ============
 
 impl From<std::str::Utf8Error> for ProtocolError {
     fn from(err: std::str::Utf8Error) -> Self {
@@ -893,7 +894,7 @@ impl From<String> for ProtocolError {
     }
 }
 
-// ============ 测试 ============
+// ============ Tests ============
 
 #[cfg(test)]
 mod tests {

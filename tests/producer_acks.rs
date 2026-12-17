@@ -1,11 +1,11 @@
-//! 生产者 acks 级别测试
+//! Producer acks-level tests
 //!
-//! 验证不同 acks 设置下的生产行为：
-//! - acks=0 (fire-and-forget): 不等待确认，需要超时保护
-//! - acks=1 (leader): 等待 leader 确认
-//! - acks=-1 (all): 等待所有 ISR 确认
+//! Verifies produce behavior under different acks settings:
+//! - acks=0 (fire-and-forget): does not wait for acknowledgement and needs timeout protection
+//! - acks=1 (leader): waits for the leader's acknowledgement
+//! - acks=-1 (all): waits for all ISR acknowledgements
 //!
-//! 单独运行:
+//! Run standalone:
 //!   cargo test --test producer_acks --features integration_tests -- --nocapture
 
 #![cfg(feature = "integration_tests")]

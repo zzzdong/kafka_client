@@ -1,10 +1,10 @@
-//! ACL 集成测试。
+//! ACL integration tests.
 //!
-//! ACL 管理 API (CreateAcls/DescribeAcls/DeleteAcls) 需要 broker 开启
-//! authorizer；本测试使用独立的 ACL 集群（tests/docker-compose.acl.yml，
-//! StandardAuthorizer + ANONYMOUS super user）。
+//! The ACL management APIs (CreateAcls/DescribeAcls/DeleteAcls) require the
+//! broker to have an authorizer enabled; this test uses a dedicated ACL cluster
+//! (tests/docker-compose.acl.yml, StandardAuthorizer + ANONYMOUS super user).
 //!
-//! 单独运行:
+//! Run standalone:
 //!   KAFKA_BOOTSTRAP_ACL=127.0.0.1:9098 KAFKA_CLUSTER_SIZE=1 \
 //!     cargo test --test acl --features integration_tests -- --nocapture
 

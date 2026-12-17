@@ -1,44 +1,45 @@
 // src/record_batch.rs
-//! Kafka Record Batch 完整实现
+//! Full Kafka Record Batch implementation
 //!
-//! 参考: <https://kafka.apache.org/documentation/#recordbatch>
+//! Reference: <https://kafka.apache.org/documentation/#recordbatch>
 
 use crate::error::{ProtocolError, ProtocolResult};
 use crate::message::Message;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-/// Kafka Record Batch - 消息批次
+/// Kafka Record Batch - a batch of messages
 ///
-/// 这是 Kafka 消息格式的核心结构，包含多条 Record
+/// This is the core structure of the Kafka message format; it contains
+/// multiple Records.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordBatch {
-    /// 基础偏移量 (8 bytes)
+    /// Base offset (8 bytes)
     pub base_offset: i64,
-    /// 批次长度 (4 bytes) - 不包含 base_offset 和 length 本身
+    /// Batch length (4 bytes) - excludes base_offset and the length field itself
     pub batch_length: i32,
-    /// 分区 leader epoch (4 bytes)
+    /// Partition leader epoch (4 bytes)
     pub partition_leader_epoch: i32,
-    /// Magic 字节 (1 byte) - 当前版本为 2
+    /// Magic byte (1 byte) - currently version 2
     pub magic: i8,
-    /// CRC 校验 (4 bytes) - 覆盖从 attributes 到 records 结束的所有数据
+    /// CRC checksum (4 bytes) - covers everything from attributes to the end of records
     pub crc: u32,
-    /// 属性 (2 bytes) - 包含压缩类型等信息
+    /// Attributes (2 bytes) - holds the compression type and other flags
     pub attributes: i16,
-    /// 最后一条记录的偏移量增量 (4 bytes)
+    /// Offset delta of the last record (4 bytes)
     pub last_offset_delta: i32,
-    /// 第一条记录的时间戳 (8 bytes)
+    /// Timestamp of the first record (8 bytes)
     pub first_timestamp: i64,
-    /// 最大时间戳 (8 bytes)
+    /// Maximum timestamp (8 bytes)
     pub max_timestamp: i64,
-    /// 生产者 ID (8 bytes) - 用于幂等性
+    /// Producer ID (8 bytes) - used for idempotence
     pub producer_id: i64,
-    /// 生产者 epoch (2 bytes)
+    /// Producer epoch (2 bytes)
     pub producer_epoch: i16,
-    /// 基础序列号 (4 bytes)
+    /// Base sequence number (4 bytes)
     pub base_sequence: i32,
-    /// 记录数量 (4 bytes)
+    /// Record count (4 bytes)
     pub records_count: i32,
-    /// 记录列表
+    /// List of records
     pub records: Vec<Record>,
 }
 
@@ -87,58 +88,59 @@ impl RecordBatch {
     }
 }
 
-/// Kafka Record - 单条消息
+/// Kafka Record - a single message
 ///
-/// 使用变长编码，包含消息键、值和头信息
+/// Uses variable-length encoding and contains the message key, value, and
+/// headers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Record {
-    /// 消息长度 (varint)
+    /// Message length (varint)
     pub length: i32,
-    /// 消息属性 (1 byte)
+    /// Message attributes (1 byte)
     pub attributes: i8,
-    /// 时间戳增量 (varint)
+    /// Timestamp delta (varint)
     pub timestamp_delta: i64,
-    /// 偏移量增量 (varint)
+    /// Offset delta (varint)
     pub offset_delta: i32,
-    /// 消息键 (varint bytes, -1 表示 null)
+    /// Message key (varint bytes, -1 means null)
     pub key: Option<Bytes>,
-    /// 消息值 (varint bytes, -1 表示 null)
+    /// Message value (varint bytes, -1 means null)
     pub value: Option<Bytes>,
-    /// 消息头数量 (varint)
+    /// Number of message headers (varint)
     pub headers_count: i32,
-    /// 消息头列表
+    /// List of message headers
     pub headers: Vec<Header>,
 }
 
-/// 消息头 - 键值对
+/// Message header - a key/value pair
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Header {
-    /// 头键 (varint string)
+    /// Header key (varint string)
     pub key: String,
-    /// 头值 (varint bytes, -1 表示 null)
+    /// Header value (varint bytes, -1 means null)
     pub value: Option<Bytes>,
 }
 
-/// 压缩类型
+/// Compression type
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(i16)]
 pub enum CompressionType {
-    /// 无压缩（attributes 低 3 位 = 0）
+    /// No compression (low 3 bits of attributes = 0)
     #[default]
     None = 0,
-    /// GZIP（标准 gzip 流；attributes 低 3 位 = 1）
+    /// GZIP (standard gzip stream; low 3 bits of attributes = 1)
     Gzip = 1,
-    /// Snappy（Kafka 使用 Xerial framing：magic `\x82SNAPPY\x00` + version +
-    /// compat + 分块 length-prefixed raw snappy；attributes 低 3 位 = 2）
+    /// Snappy (Kafka uses Xerial framing: magic `\x82SNAPPY\x00` + version +
+    /// compat + chunked length-prefixed raw snappy; low 3 bits of attributes = 2)
     Snappy = 2,
-    /// LZ4（标准 LZ4 frame 格式；attributes 低 3 位 = 3）
+    /// LZ4 (standard LZ4 frame format; low 3 bits of attributes = 3)
     Lz4 = 3,
-    /// Zstandard（标准 zstd frame；attributes 低 3 位 = 4）
+    /// Zstandard (standard zstd frame; low 3 bits of attributes = 4)
     Zstd = 4,
 }
 
 impl CompressionType {
-    /// 从 attributes 提取压缩类型
+    /// Extract the compression type from attributes
     pub fn from_attributes(attrs: i16) -> Self {
         match attrs & 0x07 {
             0 => CompressionType::None,
@@ -150,18 +152,18 @@ impl CompressionType {
         }
     }
 
-    /// 转换为 attributes 中的压缩类型位
+    /// Convert to the compression-type bits in attributes
     pub fn to_bits(self) -> i16 {
         self as i16
     }
 }
 
 // ============================================================================
-// RecordBatch 实现
+// RecordBatch implementation
 // ============================================================================
 
 impl RecordBatch {
-    /// 创建新的 RecordBatch
+    /// Create a new RecordBatch
     pub fn new(base_offset: i64) -> Self {
         Self {
             base_offset,
@@ -170,47 +172,53 @@ impl RecordBatch {
         }
     }
 
-    /// 添加记录
+    /// Add a record
     pub fn add_record(&mut self, record: Record) {
         self.records.push(record);
         self.records_count = self.records.len() as i32;
         self.last_offset_delta = self.records_count - 1;
     }
 
-    /// 设置压缩类型。
+    /// Set the compression type.
     ///
-    /// 该类型写入 `attributes` 的低 3 位，并在 [`Message::encode`] 时真正压缩
-    /// records 部分（gzip / Kafka-xerial-snappy / LZ4 frame / zstd）。其它
-    /// attribute 位（timestamp type、transactional、control）保持不变。
+    /// The type is written to the low 3 bits of `attributes` and actually
+    /// compresses the records section during [`Message::encode`] (gzip /
+    /// Kafka-xerial-snappy / LZ4 frame / zstd). Other attribute bits
+    /// (timestamp type, transactional, control) are left unchanged.
     pub fn with_compression(mut self, compression: CompressionType) -> Self {
         self.attributes = (self.attributes & !0x07) | compression.to_bits();
         self
     }
 
-    /// 获取压缩类型
+    /// Get the compression type
     pub fn compression_type(&self) -> CompressionType {
         CompressionType::from_attributes(self.attributes)
     }
 
-    /// 计算 CRC32C（Castagnoli）校验值
+    /// Compute the CRC32C (Castagnoli) checksum
     fn calculate_crc(data: &[u8]) -> u32 {
         crc32c::crc32c(data)
     }
 
-    /// 编码为字节数组（从 `partition_leader_epoch` 到 records 末尾，不含
-    /// `base_offset` 和 `batch_length`）。
+    /// Encode to bytes (from `partition_leader_epoch` through the end of
+    /// records, excluding `base_offset` and `batch_length`).
     ///
-    /// 压缩批次的线格式（Kafka record batch v2）：
-    /// - `attributes` 的低 3 位记录压缩类型；
-    /// - `records_count` 始终是**逻辑**记录数，不是压缩后的字节数；
-    /// - records 部分是“按属性压缩后的整块 records 字节”；
-    /// - `batch_length` 是从 `partition_leader_epoch` 到压缩后 records 末尾
-    ///   的实际字节数；
-    /// - CRC32C 覆盖从 `attributes` 到压缩后 records 末尾的全部字节（含压缩
-    ///   数据，故解码端可以先验 CRC 再解压）。
+    /// Wire format of a compressed batch (Kafka record batch v2):
+    /// - the low 3 bits of `attributes` hold the compression type;
+    /// - `records_count` is always the **logical** record count, not the
+    ///   compressed byte count;
+    /// - the records section is the entire block of records compressed
+    ///   according to the attributes;
+    /// - `batch_length` is the actual byte count from `partition_leader_epoch`
+    ///   through the end of the compressed records;
+    /// - CRC32C covers every byte from `attributes` through the end of the
+    ///   compressed records (including compressed data, so the decoder can
+    ///   verify the CRC before decompressing).
     ///
-    /// `records_count` 的线值由 `self.records.len()` 推导，保证不会与 payload
-    /// 中的实际记录数不一致（结构体字段仅作为解码结果/兼容缓存）。
+    /// The wire value of `records_count` is derived from `self.records.len()`,
+    /// so it can never disagree with the actual number of records in the
+    /// payload (the struct field only serves as a decode result / compatibility
+    /// cache).
     fn encode_to_bytes(&self) -> ProtocolResult<BytesMut> {
         if self.magic != 2 {
             return Err(ProtocolError::invalid_data(format!(
@@ -228,7 +236,8 @@ impl RecordBatch {
         }
         let compression = CompressionType::from_attributes(self.attributes);
 
-        // 先按未压缩格式编码所有记录，再按 attributes 压缩整块 records。
+        // Encode all records uncompressed first, then compress the entire
+        // records block according to the attributes.
         let mut raw_records = BytesMut::new();
         for record in &self.records {
             record.encode(&mut raw_records)?;
@@ -236,14 +245,14 @@ impl RecordBatch {
         ensure_encodable_records_size(raw_records.len())?;
 
         let records_bytes = compress_records(&raw_records, compression)?;
-        // 逻辑记录数，与压缩无关。
+        // Logical record count, independent of compression.
         let records_count = self.records.len() as i32;
 
         let mut buf = BytesMut::new();
-        // 写入 batch 头部（不包含 base_offset 和 batch_length）
+        // Write the batch header (excluding base_offset and batch_length)
         buf.put_i32(self.partition_leader_epoch);
         buf.put_i8(self.magic);
-        // CRC 占位，稍后填充
+        // CRC placeholder, filled in later
         let crc_position = buf.len();
         buf.put_u32(0);
         buf.put_i16(self.attributes);
@@ -256,18 +265,19 @@ impl RecordBatch {
         buf.put_i32(records_count);
         buf.extend_from_slice(&records_bytes);
 
-        // 计算 CRC：从 attributes 开始（跳过 partition_leader_epoch、magic 和 CRC 本身）
+        // Compute the CRC: starts at attributes (skipping partition_leader_epoch,
+        // magic, and the CRC itself)
         let crc_data = &buf[9..];
         let crc = Self::calculate_crc(crc_data);
 
-        // 回填 CRC
+        // Backfill the CRC
         let crc_bytes = crc.to_be_bytes();
         buf[crc_position..crc_position + 4].copy_from_slice(&crc_bytes);
 
         Ok(buf)
     }
 
-    /// 从字节数组解码 RecordBatch（不包含 base_offset 和 batch_length）
+    /// Decode a RecordBatch from bytes (excluding base_offset and batch_length)
     fn decode_from_bytes(buf: &mut Bytes) -> ProtocolResult<Self> {
         if buf.remaining() < 4 {
             return Err(ProtocolError::insufficient_data(4, buf.remaining()));
@@ -289,7 +299,8 @@ impl RecordBatch {
         if buf.remaining() < 4 {
             return Err(ProtocolError::insufficient_data(4, buf.remaining()));
         }
-        // 保存 CRC 校验区域快照（attributes 到 records 结束）
+        // Save a snapshot of the CRC-covered region (attributes through the end
+        // of records)
         let crc_snapshot = buf.slice(..);
         let crc = buf.get_u32();
 
@@ -353,13 +364,13 @@ impl RecordBatch {
         }
         let records_count = buf.get_i32();
 
-        // 解码 records（处理压缩）
+        // Decode records (handling compression)
         if records_count < 0 {
             return Err(ProtocolError::invalid_data("Invalid records count"));
         }
         let compression_type = CompressionType::from_attributes(attributes);
         let records_data = if compression_type != CompressionType::None {
-            // 压缩：records 字段中包含压缩后的整块数据
+            // Compressed: the records field contains the compressed block
             let compressed = buf.copy_to_bytes(buf.remaining());
             let decompressed = decompress_records(&compressed, compression_type)?;
             if records_count as usize > decompressed.len() {
@@ -392,8 +403,8 @@ impl RecordBatch {
         }
 
         Ok(RecordBatch {
-            base_offset: 0,  // 由外层设置
-            batch_length: 0, // 由外层计算
+            base_offset: 0,  // Set by the outer layer
+            batch_length: 0, // Computed by the outer layer
             partition_leader_epoch,
             magic,
             crc,
@@ -411,11 +422,11 @@ impl RecordBatch {
 }
 
 // ============================================================================
-// Record 实现
+// Record implementation
 // ============================================================================
 
 impl Record {
-    /// 创建新的 Record
+    /// Create a new Record
     pub fn new(offset_delta: i32, timestamp_delta: i64) -> Self {
         Self {
             offset_delta,
@@ -424,19 +435,19 @@ impl Record {
         }
     }
 
-    /// 设置消息键
+    /// Set the message key
     pub fn with_key(mut self, key: impl Into<Bytes>) -> Self {
         self.key = Some(key.into());
         self
     }
 
-    /// 设置消息值
+    /// Set the message value
     pub fn with_value(mut self, value: impl Into<Bytes>) -> Self {
         self.value = Some(value.into());
         self
     }
 
-    /// 添加消息头
+    /// Add a message header
     pub fn with_header(mut self, key: impl Into<String>, value: impl Into<Bytes>) -> Self {
         self.headers.push(Header {
             key: key.into(),
@@ -446,20 +457,20 @@ impl Record {
         self
     }
 
-    /// 编码 Record
+    /// Encode a Record
     fn encode(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
         let mut record_buf = BytesMut::new();
 
-        // 属性
+        // Attributes
         record_buf.put_i8(self.attributes);
 
-        // 时间戳增量 (varint)
+        // Timestamp delta (varint)
         encode_varint(&mut record_buf, self.timestamp_delta);
 
-        // 偏移量增量 (varint)
+        // Offset delta (varint)
         encode_varint(&mut record_buf, self.offset_delta as i64);
 
-        // 键 (varint bytes)
+        // Key (varint bytes)
         match &self.key {
             Some(key) => {
                 encode_varint(&mut record_buf, key.len() as i64);
@@ -470,7 +481,7 @@ impl Record {
             }
         }
 
-        // 值 (varint bytes)
+        // Value (varint bytes)
         match &self.value {
             Some(value) => {
                 encode_varint(&mut record_buf, value.len() as i64);
@@ -481,22 +492,22 @@ impl Record {
             }
         }
 
-        // 头数量 (varint)
+        // Header count (varint)
         encode_varint(&mut record_buf, self.headers.len() as i64);
 
-        // 头
+        // Headers
         for header in &self.headers {
             header.encode(&mut record_buf)?;
         }
 
-        // 写入长度 + 内容
+        // Write length + content
         encode_varint(buf, record_buf.len() as i64);
         buf.extend_from_slice(&record_buf);
 
         Ok(())
     }
 
-    /// 解码 Record
+    /// Decode a Record
     fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
         let length_raw = decode_varint(buf)?;
         let length = usize::try_from(length_raw).map_err(|_| {
@@ -520,7 +531,7 @@ impl Record {
         let timestamp_delta = decode_varint(&mut record)?;
         let offset_delta = decode_varint(&mut record)? as i32;
 
-        // 键
+        // Key
         let key_len = decode_varint(&mut record)?;
         let key = if key_len >= 0 {
             let len = key_len as usize;
@@ -532,7 +543,7 @@ impl Record {
             None
         };
 
-        // 值
+        // Value
         let value_len = decode_varint(&mut record)?;
         let value = if value_len >= 0 {
             let len = value_len as usize;
@@ -544,7 +555,7 @@ impl Record {
             None
         };
 
-        // 头
+        // Headers
         let headers_count_raw = decode_varint(&mut record)?;
         if headers_count_raw < 0 || headers_count_raw as usize > record.remaining() {
             return Err(ProtocolError::invalid_data("Invalid headers count"));
@@ -576,17 +587,17 @@ impl Record {
 }
 
 // ============================================================================
-// Header 实现
+// Header implementation
 // ============================================================================
 
 impl Header {
-    /// 编码 Header
+    /// Encode a Header
     fn encode(&self, buf: &mut BytesMut) -> ProtocolResult<()> {
-        // 键 (varint string)
+        // Key (varint string)
         encode_varint(buf, self.key.len() as i64);
         buf.extend_from_slice(self.key.as_bytes());
 
-        // 值 (varint bytes)
+        // Value (varint bytes)
         match &self.value {
             Some(value) => {
                 encode_varint(buf, value.len() as i64);
@@ -600,9 +611,9 @@ impl Header {
         Ok(())
     }
 
-    /// 解码 Header
+    /// Decode a Header
     fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
-        // 键
+        // Key
         let key_len = decode_varint(buf)?;
         if key_len < 0 {
             return Err(ProtocolError::invalid_data("Header key cannot be null"));
@@ -613,7 +624,7 @@ impl Header {
         }
         let key = String::from_utf8_lossy(&buf.copy_to_bytes(key_len)).to_string();
 
-        // 值
+        // Value
         let value_len = decode_varint(buf)?;
         let value = if value_len >= 0 {
             let len = value_len as usize;
@@ -630,7 +641,7 @@ impl Header {
 }
 
 // ============================================================================
-// Message trait 实现
+// Message trait implementation
 // ============================================================================
 
 impl RecordBatch {
@@ -671,23 +682,24 @@ impl Message for RecordBatch {
     }
 
     fn encode(&self, buf: &mut BytesMut, _version: i16) -> ProtocolResult<()> {
-        // 先编码 batch 内容：失败时不向 buf 写入任何部分帧。
+        // Encode the batch content first: on failure, write no partial frame to
+        // `buf`.
         let batch_bytes = self.encode_to_bytes()?;
 
-        // 写入 base_offset
+        // Write base_offset
         buf.put_i64(self.base_offset);
 
-        // 写入 batch_length
+        // Write batch_length
         buf.put_i32(batch_bytes.len() as i32);
 
-        // 写入 batch 内容
+        // Write the batch content
         buf.extend_from_slice(&batch_bytes);
 
         Ok(())
     }
 
     fn flexible_encode(&self, buf: &mut BytesMut, _version: i16) -> ProtocolResult<()> {
-        // RecordBatch 不支持 flexible 格式，与 encode 相同
+        // RecordBatch does not support the flexible format; same as encode
         self.encode(buf, _version)
     }
 
@@ -727,7 +739,7 @@ impl Message for RecordBatch {
     }
 
     fn flexible_decode(buf: &mut Bytes, _version: i16) -> ProtocolResult<Self> {
-        // RecordBatch 不支持 flexible 格式，与 decode 相同
+        // RecordBatch does not support the flexible format; same as decode
         Self::decode(buf, _version)
     }
 
@@ -745,20 +757,20 @@ impl Message for RecordBatch {
 }
 
 // ============================================================================
-// 辅助函数
+// Helper functions
 // ============================================================================
 
-/// ZigZag 编码 - 将有符号整数映射到无符号整数
+/// ZigZag encoding - maps a signed integer to an unsigned integer
 fn zigzag_encode(n: i64) -> u64 {
     ((n << 1) ^ (n >> 63)) as u64
 }
 
-/// ZigZag 解码
+/// ZigZag decoding
 fn zigzag_decode(n: u64) -> i64 {
     ((n >> 1) as i64) ^ (-((n & 1) as i64))
 }
 
-/// 编码变长整数
+/// Encode a variable-length integer
 fn encode_varint(buf: &mut BytesMut, value: i64) {
     let mut n = zigzag_encode(value);
     while n >= 0x80 {
@@ -768,7 +780,7 @@ fn encode_varint(buf: &mut BytesMut, value: i64) {
     buf.put_u8(n as u8);
 }
 
-/// 解码变长整数
+/// Decode a variable-length integer
 fn decode_varint(buf: &mut Bytes) -> ProtocolResult<i64> {
     let mut result: u64 = 0;
     let mut shift = 0;
@@ -795,7 +807,7 @@ fn decode_varint(buf: &mut Bytes) -> ProtocolResult<i64> {
 }
 
 // ============================================================================
-// 压缩/解压辅助函数
+// Compression/decompression helpers
 // ============================================================================
 
 /// Hard cap for a single decompressed record batch. Compressed input is
@@ -803,27 +815,32 @@ fn decode_varint(buf: &mut Bytes) -> ProtocolResult<i64> {
 /// from expanding without bound during decode.
 const MAX_DECOMPRESSED_BATCH_BYTES: usize = 128 * 1024 * 1024;
 
-/// 编码侧上限：未压缩 records 超过该值时拒绝编码，保证编码产物一定能被本
-/// 解码器（以及 broker 的默认上限）接受，避免在压缩前先分配无界内存。
+/// Encode-side limit: reject encoding when the uncompressed records exceed this
+/// size, so the encoded output is guaranteed to be accepted by this decoder (and
+/// by the broker's default limit) and no unbounded memory is allocated before
+/// compression.
 const MAX_ENCODE_RECORDS_BYTES: usize = MAX_DECOMPRESSED_BATCH_BYTES;
 
-/// zstd 压缩级别（与 Kafka 客户端默认级别一致）。
+/// zstd compression level (matches the Kafka client's default level).
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
-/// Xerial Snappy framing（Kafka 对 record batch 的 Snappy 约定）的 magic。
+/// Magic of the Xerial Snappy framing (Kafka's Snappy convention for record
+/// batches).
 ///
-/// 线格式：`\x82SNAPPY\x00` + 版本(i32 BE, 1) + 兼容版本(i32 BE, 1) 后跟若干
-/// 数据块，每块为 `压缩长度(i32 BE)` + 原始 Snappy 块（非 framing 的 raw
-/// snappy）。Kafka Java 客户端用 `SnappyOutputStream`/`SnappyInputStream`
-/// 读写该格式；裸 `snap::raw` 块与之不兼容。
+/// Wire format: `\x82SNAPPY\x00` + version (i32 BE, 1) + compat version
+/// (i32 BE, 1) followed by data blocks, each consisting of `compressed length
+/// (i32 BE)` + a raw Snappy block (non-framed raw snappy). The Kafka Java client
+/// reads and writes this format with `SnappyOutputStream`/`SnappyInputStream`;
+/// bare `snap::raw` blocks are incompatible with it.
 const SNAPPY_XERIAL_MAGIC: [u8; 8] = [0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0x00];
 const SNAPPY_XERIAL_VERSION: i32 = 1;
 const SNAPPY_XERIAL_COMPAT_VERSION: i32 = 1;
 const SNAPPY_XERIAL_HEADER_LEN: usize = 16;
-/// Xerial 块大小：每块最多 32 KiB 未压缩数据（Kafka/Java 实现约定）。
+/// Xerial block size: at most 32 KiB of uncompressed data per block (Kafka/Java
+/// implementation convention).
 const SNAPPY_BLOCK_SIZE: usize = 32 * 1024;
 
-/// 校验待编码的未压缩 records 大小不超过上限。
+/// Verify that the uncompressed records to encode do not exceed the limit.
 fn ensure_encodable_records_size(raw_len: usize) -> ProtocolResult<()> {
     if raw_len > MAX_ENCODE_RECORDS_BYTES {
         return Err(ProtocolError::invalid_data(format!(
@@ -834,7 +851,7 @@ fn ensure_encodable_records_size(raw_len: usize) -> ProtocolResult<()> {
     Ok(())
 }
 
-/// 按压缩类型压缩 records 字节。
+/// Compress the records bytes according to the compression type.
 fn compress_records(raw: &[u8], compression: CompressionType) -> ProtocolResult<BytesMut> {
     use std::io::Write;
 
@@ -856,7 +873,8 @@ fn compress_records(raw: &[u8], compression: CompressionType) -> ProtocolResult<
             Ok(BytesMut::from(compressed.as_slice()))
         }
         CompressionType::Lz4 => {
-            // Kafka 的 LZ4 是标准 LZ4 frame 格式（带帧头/块长度/结束标记）。
+            // Kafka's LZ4 is the standard LZ4 frame format (with frame header,
+            // block lengths, and end mark).
             let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
             encoder
                 .write_all(raw)
@@ -874,10 +892,11 @@ fn compress_records(raw: &[u8], compression: CompressionType) -> ProtocolResult<
     }
 }
 
-/// 以 Xerial framing 压缩 Snappy（Kafka 兼容编码）。
+/// Compress Snappy using Xerial framing (Kafka-compatible encoding).
 ///
-/// 输入按 32 KiB 分块，每块独立做 raw snappy 压缩后写成 `len(i32 BE) + block`。
-/// 空输入产生仅含 16 字节头的合法流。
+/// The input is split into 32 KiB chunks; each chunk is compressed with raw
+/// snappy independently and written as `len(i32 BE) + block`. Empty input
+/// produces a valid stream containing only the 16-byte header.
 fn compress_snappy_xerial(raw: &[u8]) -> ProtocolResult<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len() / 2 + SNAPPY_XERIAL_HEADER_LEN + 16);
     out.extend_from_slice(&SNAPPY_XERIAL_MAGIC);
@@ -908,8 +927,9 @@ fn compress_snappy_xerial(raw: &[u8]) -> ProtocolResult<Vec<u8>> {
     Ok(out)
 }
 
-/// 解压 Snappy records：优先按 Xerial framing 解析，不匹配时回退到裸
-/// raw-snappy 块（兼容旧数据/非 Kafka 生产者）。
+/// Decompress Snappy records: try Xerial framing first, falling back to a bare
+/// raw-snappy block when the header does not match (for legacy data or
+/// non-Kafka producers).
 fn decompress_snappy(compressed: &[u8]) -> ProtocolResult<Vec<u8>> {
     if compressed.len() >= SNAPPY_XERIAL_HEADER_LEN
         && compressed[..SNAPPY_XERIAL_MAGIC.len()] == SNAPPY_XERIAL_MAGIC
@@ -933,7 +953,7 @@ fn decompress_snappy(compressed: &[u8]) -> ProtocolResult<Vec<u8>> {
     Ok(output)
 }
 
-/// 解压 Xerial framing 的 Snappy 流。
+/// Decompress a Snappy stream in Xerial framing.
 fn decompress_snappy_xerial(data: &[u8]) -> ProtocolResult<Vec<u8>> {
     let version = i32::from_be_bytes([data[8], data[9], data[10], data[11]]);
     let compat = i32::from_be_bytes([data[12], data[13], data[14], data[15]]);
@@ -1009,7 +1029,7 @@ fn read_batch_limited<R: std::io::Read>(reader: R, compression: &str) -> Protoco
     Ok(decompressed)
 }
 
-/// 解压 records 数据
+/// Decompress the records data
 fn decompress_records(compressed: &[u8], compression: CompressionType) -> ProtocolResult<Vec<u8>> {
     match compression {
         CompressionType::None => Ok(compressed.to_vec()),
@@ -1029,7 +1049,7 @@ fn decompress_records(compressed: &[u8], compression: CompressionType) -> Protoc
 }
 
 // ============================================================================
-// 测试
+// Tests
 // ============================================================================
 
 #[cfg(test)]
@@ -1098,7 +1118,7 @@ mod tests {
     }
 
     // ========================================================================
-    // P-05: 压缩编码
+    // P-05: compressed encoding
     // ========================================================================
 
     const COMPRESSIONS: [CompressionType; 5] = [
@@ -1109,7 +1129,7 @@ mod tests {
         CompressionType::Zstd,
     ];
 
-    // RecordBatch 线格式的固定偏移（测试用）。
+    // Fixed offsets in the RecordBatch wire format (for tests).
     const BATCH_LENGTH_OFFSET: usize = 8;
     const MAGIC_OFFSET: usize = 16;
     const CRC_OFFSET: usize = 17;
@@ -1131,7 +1151,8 @@ mod tests {
         buf.to_vec()
     }
 
-    /// 手写 batch 帧（含 CRC），用于构造解码端异常输入。
+    /// Hand-written batch frame (including CRC) for constructing malformed
+    /// decoder input.
     fn manual_batch_frame(
         base_offset: i64,
         attributes: i16,
@@ -1161,7 +1182,8 @@ mod tests {
         frame.to_vec()
     }
 
-    /// 高可压缩、> 32 KiB 的批次（Snappy 会拆成多个 xerial 块）。
+    /// Highly compressible batch larger than 32 KiB (Snappy splits it into
+    /// multiple xerial blocks).
     fn compressible_batch(compression: CompressionType) -> RecordBatch {
         let mut batch = RecordBatch::new(42).with_compression(compression);
         batch.first_timestamp = 1_000;
@@ -1190,7 +1212,7 @@ mod tests {
             let total_len = encoded.len();
             let records_count = batch.records.len() as i32;
 
-            // batch_length / attributes / CRC / records_count 全部一致。
+            // batch_length / attributes / CRC / records_count are all consistent.
             let batch_length = i32::from_be_bytes(
                 encoded[BATCH_LENGTH_OFFSET..BATCH_LENGTH_OFFSET + 4]
                     .try_into()
@@ -1252,7 +1274,8 @@ mod tests {
                 assert_eq!(decoded_record.offset_delta, original.offset_delta);
                 assert_eq!(decoded_record.timestamp_delta, original.timestamp_delta);
             }
-            // 解码值的 size() 与原始编码长度一致（base_offset 不参与 size）。
+            // The decoded value's size() matches the original encoded length
+            // (base_offset is not part of size).
             assert_eq!(decoded.size(0), total_len);
 
             if compression == CompressionType::None {
@@ -1325,7 +1348,8 @@ mod tests {
             "xerial compat version"
         );
 
-        // 自行解析 xerial 块并用 raw snappy 解压，验证块结构与原始 records 一致。
+        // Parse the xerial blocks manually and decompress with raw snappy to
+        // verify the block structure matches the original records.
         let raw_records = raw_records_bytes(&batch.records);
         assert!(raw_records.len() > SNAPPY_BLOCK_SIZE);
         let mut pos = SNAPPY_XERIAL_HEADER_LEN;

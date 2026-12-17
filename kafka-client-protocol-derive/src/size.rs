@@ -5,10 +5,10 @@ use crate::version_range::VersionRange;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-/// 生成 size 和 flexible_size 方法
-pub fn generate_size(fields: &[FieldInfo], flexible_version: Option<i16>) -> TokenStream {
-    let size_method = generate_size_single(fields, flexible_version, false);
-    let flexible_size_method = generate_size_single(fields, flexible_version, true);
+/// Generate the size and flexible_size methods
+pub fn generate_size(fields: &[FieldInfo]) -> TokenStream {
+    let size_method = generate_size_single(fields, false);
+    let flexible_size_method = generate_size_single(fields, true);
 
     quote! {
         #size_method
@@ -16,12 +16,8 @@ pub fn generate_size(fields: &[FieldInfo], flexible_version: Option<i16>) -> Tok
     }
 }
 
-/// 生成单个计算大小方法（size 或 flexible_size）
-fn generate_size_single(
-    fields: &[FieldInfo],
-    _flexible_version: Option<i16>,
-    flexible: bool,
-) -> TokenStream {
+/// Generate a single size method (size or flexible_size)
+fn generate_size_single(fields: &[FieldInfo], flexible: bool) -> TokenStream {
     let method_name = if flexible {
         syn::Ident::new("flexible_size", proc_macro2::Span::call_site())
     } else {
@@ -33,7 +29,7 @@ fn generate_size_single(
         .map(|field| generate_size_field(field, flexible))
         .collect();
 
-    // 灵活版本：空的 tagged fields 占 1 byte (varint 0)
+    // Flexible versions: an empty tagged-fields section takes 1 byte (varint 0)
     let tagged_overhead = if flexible {
         quote! { total += 1; }
     } else {
@@ -54,17 +50,20 @@ fn generate_size_single(
     }
 }
 
-/// 生成单个字段的大小计算
+/// Generate the size computation for a single field
 fn generate_size_field(field: &FieldInfo, flexible: bool) -> TokenStream {
     let field_name = &field.name;
     let condition = field.versions.as_check_expr();
 
-    // 标签字段
+    // Tagged fields
     if field.tagged_versions.is_some() {
         if flexible {
-            // Tagged 字段仅在 flexible 模式下编码：存在性按协议默认值判断，
-            // payload 大小按字段自身的 flexible 线格式计算。
-            let tag = field.tag.expect("tagged field must have a tag");
+            // Tagged fields are only encoded in flexible mode: presence is
+            // decided against the protocol default, and the payload size uses
+            // the field's own flexible wire format.
+            let tag = field.tag.expect(
+                "tagged field must have a tag: fields with tagged_versions must declare tag = N",
+            );
             let presence = tagged_presence_expr(field);
             let field_size = generate_tagged_field_size(field);
             return quote! {
@@ -76,13 +75,13 @@ fn generate_size_field(field: &FieldInfo, flexible: bool) -> TokenStream {
                 }
             };
         } else {
-            // 非 flexible 模式下 tagged 字段不存在
+            // Tagged fields do not exist in non-flexible mode
             return TokenStream::new();
         }
     }
 
-    // 非 Option 的 encoded_as_bytes 字段：records 字节块（flexible:
-    // varint(len+1)+payload；classic: i32 len+payload）。
+    // Non-Option encoded_as_bytes fields: a records byte block (flexible:
+    // varint(len+1)+payload; classic: i32 len+payload).
     if field.encoded_as_bytes && !field.is_option() {
         let inner_ty = &field.ty;
         let size_body = if flexible {
@@ -114,12 +113,12 @@ fn generate_size_field(field: &FieldInfo, flexible: bool) -> TokenStream {
         };
     }
 
-    // Option 字段：按内层类型的 Kafka 线格式计算大小，必须与 encode/decode
-    // 使用完全相同的分支。
+    // Option fields: compute the size using the inner type's Kafka wire format,
+    // and use exactly the same branches as encode/decode.
     if field.is_option() {
         let inner = field
             .option_inner()
-            .expect("Option field must have an inner type");
+            .expect("Option field must have an inner type: derive invariant for Option<T>");
         let size_body = generate_option_size(field, &inner, flexible);
         return if field.versions == VersionRange::All {
             size_body
@@ -132,7 +131,7 @@ fn generate_size_field(field: &FieldInfo, flexible: bool) -> TokenStream {
         };
     }
 
-    // 普通字段
+    // Regular field
     let size_call = if flexible {
         quote! { total += self.#field_name.flexible_size(version); }
     } else {
@@ -150,7 +149,8 @@ fn generate_size_field(field: &FieldInfo, flexible: bool) -> TokenStream {
     }
 }
 
-/// 生成 `Option<T>` 字段的大小计算，与 encode/decode 的分支一一对应。
+/// Generate the size computation for an `Option<T>` field, mirroring the
+/// encode/decode branches one-to-one.
 fn generate_option_size(field: &FieldInfo, inner: &OptionInner, flexible: bool) -> TokenStream {
     let field_name = &field.name;
     let may_be_null = field
@@ -185,7 +185,7 @@ fn generate_option_size(field: &FieldInfo, inner: &OptionInner, flexible: bool) 
     }
 }
 
-/// `Some` 在可空版本上的大小。
+/// Size of `Some` in nullable versions.
 fn generate_option_some_nullable_size(
     field_name: &syn::Ident,
     inner: &OptionInner,
@@ -259,7 +259,7 @@ fn generate_option_some_nullable_size(
     }
 }
 
-/// `Some` 在非可空版本上的大小（普通字段线格式）。
+/// Size of `Some` in non-nullable versions (normal field wire format).
 fn generate_option_some_raw_size(
     field_name: &syn::Ident,
     inner: &OptionInner,
@@ -320,7 +320,8 @@ fn generate_option_some_raw_size(
     }
 }
 
-/// `None` 在非可空版本上编码为空值/默认值，其大小。
+/// Size of `None` in non-nullable versions, where it encodes as the
+/// empty/default value.
 fn generate_option_default_size(inner: &OptionInner, flexible: bool) -> TokenStream {
     match (inner, flexible) {
         (OptionInner::Vec(_) | OptionInner::String | OptionInner::Bytes, true)
@@ -347,15 +348,15 @@ fn generate_option_default_size(inner: &OptionInner, flexible: bool) -> TokenStr
     }
 }
 
-/// tagged 字段 payload 的大小（字段自身的 flexible 线格式），与
-/// `encode.rs::generate_tagged_field_encode_body` 一一对应。
+/// Size of a tagged field's payload (the field's own flexible wire format),
+/// matching `encode.rs::generate_tagged_field_encode_body` one-to-one.
 fn generate_tagged_field_size(field: &FieldInfo) -> TokenStream {
     let name = &field.name;
 
     if field.is_option() {
         let inner = field
             .option_inner()
-            .expect("Option field must have an inner type");
+            .expect("Option field must have an inner type: derive invariant for Option<T>");
         return match inner {
             OptionInner::Vec(item) => quote! {
                 compact_array_size(

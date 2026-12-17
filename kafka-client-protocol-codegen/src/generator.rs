@@ -5,13 +5,7 @@ use anyhow::Result;
 use inflector::Inflector;
 use std::fs;
 use std::path::Path;
-
-/// 目标类型
-pub enum MessageType {
-    Request,
-    Response,
-    Struct,
-}
+use std::sync::LazyLock;
 
 /// Escape Markdown link-like bracket groups in generated doc comments.
 ///
@@ -42,13 +36,18 @@ fn escape_doc_brackets(text: &str) -> String {
 }
 
 /// Wrap `Word[digits]` groups in a code span; leave links / bare brackets alone.
+///
+/// The pattern is a static literal, so compilation can only fail if the
+/// source text itself is malformed; `LazyLock` builds it once and reuses it.
 fn escape_doc_brackets_outside_code(text: &str) -> String {
-    let re =
-        regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_]*\[[0-9]+\]").expect("static doc-escaping regex");
-    re.replace_all(text, "`$0`").into_owned()
+    static DOC_ESCAPE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_]*\[[0-9]+\]")
+            .expect("static doc-escaping regex must compile")
+    });
+    DOC_ESCAPE_RE.replace_all(text, "`$0`").into_owned()
 }
 
-/// 生成 API 模块
+/// Generate API modules
 pub fn generate_api_module(
     messages: &[ParsedMessage],
     structs: &[ParsedStruct],
@@ -56,31 +55,29 @@ pub fn generate_api_module(
 ) -> Result<()> {
     fs::create_dir_all(output_dir)?;
 
-    // 生成共享结构体（只有 Message，无 api_key）
+    // Generate shared structs (Message only, no api_key)
     for s in structs {
         generate_struct_file(s, output_dir)?;
     }
 
-    // 生成消息文件（包含内联结构体）
+    // Generate message files (including inline structs)
     for msg in messages {
         generate_message_file(msg, output_dir)?;
     }
 
-    // 生成 mod.rs
+    // Generate mod.rs
     generate_mod_file(messages, structs, output_dir)?;
 
-    // 生成版本映射
+    // Generate the version map
     generate_version_map_file(messages, output_dir)?;
 
     Ok(())
 }
 
-/// 生成消息文件
+/// Generate a message file
 fn generate_message_file(msg: &ParsedMessage, output_dir: &Path) -> Result<()> {
     let file_name = msg.name.to_snake_case();
     let file_path = output_dir.join(format!("{}.rs", file_name));
-
-    let msg_type = determine_message_type(msg);
 
     let mut content = String::new();
     content.push_str("//! Auto-generated from Kafka protocol\n");
@@ -90,39 +87,27 @@ fn generate_message_file(msg: &ParsedMessage, output_dir: &Path) -> Result<()> {
     content.push_str("use bytes::Bytes;\n");
     content.push_str("use uuid::Uuid;\n\n");
 
-    // 先生成所有内联结构体（只实现 Message）
+    // Generate all inline structs first (Message only)
     for s in &msg.inline_structs {
         generate_inline_struct_def(&mut content, s);
         content.push('\n');
     }
 
-    // 生成主消息结构体
-    generate_main_struct_def(&mut content, msg, msg_type);
+    // Generate the main message struct
+    generate_main_struct_def(&mut content, msg);
 
     fs::write(file_path, content)?;
     Ok(())
 }
 
-/// 确定消息类型
-fn determine_message_type(msg: &ParsedMessage) -> MessageType {
-    match msg.msg_type.as_str() {
-        "request" => MessageType::Request,
-        "response" => MessageType::Response,
-        "struct" => MessageType::Struct,
-        _ => MessageType::Struct,
-    }
-}
-
-/// 生成主消息结构体定义
-fn generate_main_struct_def(content: &mut String, msg: &ParsedMessage, _msg_type: MessageType) {
-    let _has_api_key = msg.api_key.is_some();
-
-    // 结构体属性
+/// Generate the main message struct definition
+fn generate_main_struct_def(content: &mut String, msg: &ParsedMessage) {
+    // Struct attributes
     let mut attrs = Vec::new();
     if let Some(api_key) = msg.api_key {
         attrs.push(format!("api_key = {}", api_key));
     }
-    // 添加 msg_type 属性
+    // Add the msg_type attribute
     attrs.push(format!("msg_type = \"{}\"", msg.msg_type));
     attrs.push(format!(
         "valid_versions = \"{}\"",
@@ -147,11 +132,12 @@ fn generate_main_struct_def(content: &mut String, msg: &ParsedMessage, _msg_type
     }
     content.push_str("}\n\n");
 
-    // 注意：trait 实现由派生宏自动生成，不需要在这里手动生成
-    // 派生宏会根据 #[kafka(msg_type = "...")] 自动实现 Request 或 Response
+    // Note: trait implementations are generated automatically by the derive
+    // macro, so they do not need to be generated manually here. The derive
+    // macro implements Request or Response from #[kafka(msg_type = "...")].
 }
 
-/// 生成内联结构体定义（只实现 Message）
+/// Generate an inline struct definition (Message only)
 fn generate_inline_struct_def(content: &mut String, s: &InlineStructInfo) {
     content.push_str("#[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]\n");
     content.push_str(&format!("pub struct {} {{\n", s.struct_name));
@@ -161,7 +147,7 @@ fn generate_inline_struct_def(content: &mut String, s: &InlineStructInfo) {
     content.push_str("}\n\n");
 }
 
-/// 生成字段定义
+/// Generate a field definition
 fn generate_field(content: &mut String, field: &ParsedField) {
     if let Some(about) = &field.about {
         content.push_str(&format!("    /// {}\n", escape_doc_brackets(about)));
@@ -189,7 +175,8 @@ fn generate_field(content: &mut String, field: &ParsedField) {
         attrs.push("map_key".to_string());
     }
 
-    // bytes→struct 映射：线格式中用 bytes 长度前缀，实际类型是结构体
+    // bytes -> struct mapping: the wire format uses a bytes length prefix while
+    // the actual type is a struct
     if field.rust_type.contains("RecordBatch") {
         attrs.push("encoded_as_bytes".to_string());
     }
@@ -201,47 +188,47 @@ fn generate_field(content: &mut String, field: &ParsedField) {
     ));
 }
 
-/// 根据 Rust 类型格式化默认值
+/// Format a default value according to the Rust type
 fn format_default_value(default: &str, rust_type: &str) -> String {
-    // 处理 null
+    // Handle null
     if default == "null" || default == "None" {
         return "None".to_string();
     }
 
-    // 处理空字符串
+    // Handle the empty string
     if default == "\"\"" && (rust_type == "String" || rust_type == "Option<String>") {
         return "String::new()".to_string();
     }
 
-    // 根据目标类型格式化
+    // Format according to the target type
     match rust_type {
-        // 整数类型
+        // Integer types
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => {
-            // 十六进制格式如 "0x7fffffff"
+            // Hex format such as "0x7fffffff"
             if default.starts_with("0x") {
                 return default.to_string();
             }
-            // 尝试解析为整数
+            // Try to parse as an integer
             if let Ok(num) = default.parse::<i64>() {
                 return num.to_string();
             }
-            // 其他情况，直接使用原始字符串
+            // Otherwise, use the raw string as-is
             default.to_string()
         }
-        // 浮点类型
+        // Float types
         "f32" | "f64" => {
             if let Ok(num) = default.parse::<f64>() {
                 return num.to_string();
             }
             default.to_string()
         }
-        // 布尔类型
+        // Boolean type
         "bool" => match default {
             "true" => "true".to_string(),
             "false" => "false".to_string(),
             _ => default.to_string(),
         },
-        // 字符串类型
+        // String type
         "String" => {
             format!("\"{}\"", escape_string(default))
         }
@@ -255,7 +242,7 @@ fn format_default_value(default: &str, rust_type: &str) -> String {
                 format!("Some(\"{}\")", escape_string(default))
             }
         }
-        // Option 类型（非 String）
+        // Option type (non-String)
         s if s.starts_with("Option<") => {
             if default == "null" {
                 return "None".to_string();
@@ -264,14 +251,14 @@ fn format_default_value(default: &str, rust_type: &str) -> String {
             let inner_default = format_default_value(default, inner);
             format!("Some({})", inner_default)
         }
-        // Vec 类型
+        // Vec type
         s if s.starts_with("Vec<") => {
             if default == "null" || default == "None" {
                 return "Vec::new()".to_string();
             }
             default.to_string()
         }
-        // 其他类型（如结构体）
+        // Other types (e.g. structs)
         _ => {
             if default == "null" || default == "None" {
                 return "None".to_string();
@@ -281,7 +268,7 @@ fn format_default_value(default: &str, rust_type: &str) -> String {
     }
 }
 
-/// 生成共享结构体文件
+/// Generate a shared struct file
 fn generate_struct_file(s: &ParsedStruct, output_dir: &Path) -> Result<()> {
     let file_name = s.name.to_snake_case();
     let file_path = output_dir.join(format!("{}.rs", file_name));
@@ -298,7 +285,8 @@ fn generate_struct_file(s: &ParsedStruct, output_dir: &Path) -> Result<()> {
         content.push_str(&format!("/// {}\n", escape_doc_brackets(about)));
     }
 
-    // 共享结构体只需要 valid_versions，不需要 api_key 和 msg_type
+    // Shared structs only need valid_versions; api_key and msg_type are not
+    // required
     let mut attrs = Vec::new();
     attrs.push(format!(
         "valid_versions = \"{}\"",
@@ -324,7 +312,7 @@ fn generate_struct_file(s: &ParsedStruct, output_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 生成 mod.rs
+/// Generate mod.rs
 fn generate_mod_file(
     messages: &[ParsedMessage],
     structs: &[ParsedStruct],
@@ -355,7 +343,7 @@ fn generate_mod_file(
     Ok(())
 }
 
-/// 生成版本映射文件
+/// Generate the version map file
 fn generate_version_map_file(messages: &[ParsedMessage], output_dir: &Path) -> Result<()> {
     let file_path = output_dir.join("version_map.rs");
     let mut content = String::new();
@@ -363,8 +351,8 @@ fn generate_version_map_file(messages: &[ParsedMessage], output_dir: &Path) -> R
     content.push_str("//! API version mapping\n");
     content.push_str("//! DO NOT EDIT\n\n");
 
-    // 生成静态数组（按 API Key 编号排序）
-    content.push_str("/// 客户端支持的 API 版本范围（静态数组）\n");
+    // Generate the static array (sorted by API key)
+    content.push_str("/// API version ranges supported by the client (static array)\n");
     content.push_str("pub const CLIENT_SUPPORTED_VERSIONS: &[(i16, i16, i16)] = &[\n");
 
     let mut version_entries: Vec<(&ParsedMessage, i16, i16, i16)> = messages
@@ -386,8 +374,8 @@ fn generate_version_map_file(messages: &[ParsedMessage], output_dir: &Path) -> R
 
     content.push_str("];\n\n");
 
-    // 生成辅助函数（已按 api_key 排序，使用二分查找）
-    content.push_str("/// 获取指定 API 的支持版本范围\n");
+    // Generate helper functions (already sorted by api_key, using binary search)
+    content.push_str("/// Get the supported version range for the given API\n");
     content.push_str("pub fn get_version_range(api_key: i16) -> Option<(i16, i16)> {\n");
     content.push_str("    CLIENT_SUPPORTED_VERSIONS\n");
     content.push_str("        .binary_search_by_key(&api_key, |&(key, _, _)| key)\n");
@@ -398,7 +386,7 @@ fn generate_version_map_file(messages: &[ParsedMessage], output_dir: &Path) -> R
     content.push_str("        })\n");
     content.push_str("}\n\n");
 
-    content.push_str("/// 检查是否支持指定版本\n");
+    content.push_str("/// Check whether the given version is supported\n");
     content.push_str("pub fn supports_version(api_key: i16, version: i16) -> bool {\n");
     content.push_str("    CLIENT_SUPPORTED_VERSIONS\n");
     content.push_str("        .binary_search_by_key(&api_key, |&(key, _, _)| key)\n");

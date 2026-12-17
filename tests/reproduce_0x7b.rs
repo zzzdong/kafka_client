@@ -1,10 +1,13 @@
-//! 复现探针：连接真实 Java Kafka broker（SunJGSS），走完整 SASL/GSSAPI 握手，
-//! 捕获 broker 回的 AP-REP，解密其 enc-part，验证 SunJGSS `0x7b 0x24` 前缀
-//! 会导致「只从 offset 0 解析」的旧逻辑复现 issue 里的 `0x7b` ASN.1 错误。
+//! Reproduction probe: connects to a real Java Kafka broker (SunJGSS), performs
+//! the full SASL/GSSAPI handshake, captures the AP-REP returned by the broker,
+//! decrypts its enc-part, and verifies that the SunJGSS `0x7b 0x24` prefix
+//! reproduces the `0x7b` ASN.1 error from the issue under the old logic that
+//! only parsed from offset 0.
 //!
-//! 前提：tests/docker-compose.kerberos.yml 正在运行（KDC + GSSAPI Kafka broker）。
+//! Prerequisites: tests/docker-compose.kerberos.yml is running (KDC + GSSAPI
+//! Kafka broker).
 //!
-//! 单独运行：
+//! Run standalone:
 //!   KAFKA_BOOTSTRAP_KERBEROS=127.0.0.1:9096 \
 //!   KERBEROS_KDC_HOST=localhost KERBEROS_KDC_PORT=8888 \
 //!     cargo test --test reproduce_0x7b --features integration_tests -- --nocapture
@@ -30,7 +33,7 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-/// 读取一个完整 Kafka 帧：4 字节大端长度前缀 + payload。
+/// Read one complete Kafka frame: 4-byte big-endian length prefix + payload.
 async fn read_frame(stream: &mut tokio::net::TcpStream) -> std::io::Result<Bytes> {
     use tokio::io::AsyncReadExt;
     let mut len_buf = [0u8; 4];
@@ -41,7 +44,7 @@ async fn read_frame(stream: &mut tokio::net::TcpStream) -> std::io::Result<Bytes
     Ok(Bytes::from(payload))
 }
 
-/// 写入一个完整 Kafka 帧。
+/// Write one complete Kafka frame.
 async fn write_frame(stream: &mut tokio::net::TcpStream, payload: Bytes) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut buf = BytesMut::new();
@@ -74,7 +77,7 @@ async fn reproduce_0x7b_sunjgss_prefix() {
         .with_keytab(&keytab_path)
         .with_realm("EXAMPLE.COM");
 
-    // ── 1. 从 KDC 获取服务票据 (kafka/localhost@EXAMPLE.COM) ──
+    // ── 1. Acquire a service ticket from the KDC (kafka/localhost@EXAMPLE.COM) ──
     let transport = TokioKdcTransport::new(&kdc_host, kdc_port);
     let client = KerberosClient::new(&creds).expect("create KerberosClient");
     let ticket = client
@@ -87,7 +90,7 @@ async fn reproduce_0x7b_sunjgss_prefix() {
         ticket.session_key.len()
     );
 
-    // ── 2. 连接 broker ──
+    // ── 2. Connect to the broker ──
     let mut stream = tokio::net::TcpStream::connect(&bootstrap)
         .await
         .expect("connect to broker");
@@ -115,7 +118,7 @@ async fn reproduce_0x7b_sunjgss_prefix() {
     );
     eprintln!("[repro] SaslHandshake OK (GSSAPI supported)");
 
-    // ── 4. 构造 AP-REQ GSS token 并发送 (SaslAuthenticate, api_key=36, v2) ──
+    // ── 4. Build the AP-REQ GSS token and send it (SaslAuthenticate, api_key=36, v2) ──
     let ctime = krb5_gss::kerberos::util::utc_now_with_micros();
     let (ctime_str, cusec) = ctime;
     let cname = PrincipalName {
@@ -154,7 +157,7 @@ async fn reproduce_0x7b_sunjgss_prefix() {
     let ap_rep = auth_resp.auth_bytes.to_vec();
     eprintln!("[repro] broker AP-REP token: {} bytes", ap_rep.len());
 
-    // ── 5. 解包 GSS wrapper → AP-REP → enc-part 密文 ──
+    // ── 5. Unwrap the GSS wrapper → AP-REP → enc-part ciphertext ──
     let inner = unwrap_gss_token(&ap_rep).expect("unwrap GSS InitialContextToken");
     let enc_part = decode_ap_rep(&inner).expect("decode AP-REP");
     eprintln!(
@@ -163,7 +166,7 @@ async fn reproduce_0x7b_sunjgss_prefix() {
         enc_part.cipher.len()
     );
 
-    // 用 usage 12 (SunJGSS) 解密 enc-part
+    // Decrypt the enc-part with usage 12 (SunJGSS)
     let plain = crypto::decrypt(
         ticket.session_etype,
         &ticket.session_key,
@@ -180,37 +183,44 @@ async fn reproduce_0x7b_sunjgss_prefix() {
         hex::encode(&plain[..plain.len().min(16)])
     );
 
-    // ── 6. 复现：明文确实以 [APPLICATION 27] tag (0x7b) 开头 ──
+    // ── 6. Reproduce: the plaintext indeed starts with the [APPLICATION 27] tag (0x7b) ──
     assert_eq!(
         plain[0], 0x7b,
-        "broker 明文首字节应为 0x7b ([APPLICATION 27] tag), 实际 0x{:02x}",
+        "broker plaintext should start with 0x7b ([APPLICATION 27] tag), got 0x{:02x}",
         plain[0]
     );
-    assert_ne!(plain[0], 0x30, "旧解析器期望 0x30, 实际 0x7b");
+    assert_ne!(
+        plain[0], 0x30,
+        "the old parser expected 0x30 but the plaintext starts with 0x7b"
+    );
     eprintln!(
-        "[repro] >>> 明文以 0x7b ([APPLICATION 27]) 开头 —— 旧解析器把它当裸 SEQUENCE 即报错"
+        "[repro] >>> plaintext starts with 0x7b ([APPLICATION 27]); the old parser treats it as a bare SEQUENCE and fails"
     );
 
-    // ── 7. 验证修复：真正递归剥掉 [APPLICATION 27] 外层，对完整明文一次解析 ──
+    // ── 7. Verify the fix: recursively strip the [APPLICATION 27] wrapper and parse the full plaintext in one pass ──
     let part =
         decode_enc_ap_rep_part(&plain).expect("must parse [APPLICATION 27]-wrapped EncAPRepPart");
     eprintln!(
-        "[repro] >>> 完整明文解析成功: ctime={}, cusec={}",
+        "[repro] >>> full plaintext parsed successfully: ctime={}, cusec={}",
         part.ctime, part.cusec
     );
     assert_eq!(part.ctime, ctime_str, "AP-REP ctime should echo client's");
     assert_eq!(part.cusec, cusec, "AP-REP cusec should echo client's");
 
     eprintln!(
-        "[repro] SUCCESS: broker(Java/SunJGSS) 的 AP-REP enc-part 明文以 [APPLICATION 27] (0x7b) \
-         开头;\n        decode_enc_ap_rep_part 真正剥掉外层包装后正确解析 ctime/cusec 回显验证通过。"
+        "[repro] SUCCESS: the broker (Java/SunJGSS) AP-REP enc-part plaintext starts with \
+         [APPLICATION 27] (0x7b);\n        decode_enc_ap_rep_part strips the outer wrapper and \
+         correctly parses the echoed ctime/cusec."
     );
 }
 
-/// 用户场景：直接用 `GssClient` + `step()` 走完整 GSSAPI 握手（而非经 `kafka_client`）。
+/// User scenario: drive the full GSSAPI handshake directly with `GssClient` +
+/// `step()` (instead of going through `kafka_client`).
 ///
-/// 修复后（移除不严格模式 + 真正解析 `[APPLICATION 27]`），验证在真实 SunJGSS broker
-/// 上**严格双向认证能通过** —— 证明用户不会因为「禁止不严格」而认证失败。
+/// After the fix (removing non-strict mode + actually parsing `[APPLICATION 27]`),
+/// verify that **strict mutual authentication succeeds** against a real SunJGSS
+/// broker — proving users do not fail authentication because of the "no
+/// non-strict mode" rule.
 #[tokio::test]
 async fn user_scenario_b_direct_gssclient_passes() {
     let bootstrap = env_or("KAFKA_BOOTSTRAP_KERBEROS", "127.0.0.1:9096");
@@ -233,7 +243,7 @@ async fn user_scenario_b_direct_gssclient_passes() {
         .with_keytab(&keytab_path)
         .with_realm("EXAMPLE.COM");
 
-    // ── 用 GssClient 直接驱动握手（用户场景 B）──
+    // ── Drive the handshake directly with GssClient (user scenario B) ──
     let gss = GssClient::new(&creds, &kdc_host, kdc_port).expect("create GssClient");
     let mut ctx = gss
         .context_for("kafka/localhost")
@@ -260,7 +270,7 @@ async fn user_scenario_b_direct_gssclient_passes() {
         SaslHandshakeResponse::decode_frame(hs_raw, 1).expect("decode handshake resp");
     assert_eq!(hs_resp.error_code, 0, "handshake should succeed");
 
-    // ── 第 1 轮: AP-REQ 经 step(None) 获得, 发送后收 AP-REP ──
+    // ── Round 1: AP-REQ obtained via step(None), send it and receive AP-REP ──
     let ap_req = ctx
         .step(None)
         .expect("first step")
@@ -287,7 +297,7 @@ async fn user_scenario_b_direct_gssclient_passes() {
     );
     let ap_rep = auth_resp.auth_bytes.to_vec();
 
-    // ── 第 2 轮: 处理 AP-REP（内部严格验证 [APPLICATION 27] + ctime/cusec 回显）──
+    // ── Round 2: handle AP-REP (internally strictly verifies [APPLICATION 27] + ctime/cusec echo) ──
     let round2_token = ctx
         .step(Some(&ap_rep))
         .expect("handle AP-REP under strict verification");
@@ -312,7 +322,7 @@ async fn user_scenario_b_direct_gssclient_passes() {
         SaslAuthenticateResponse::decode_frame(round2_raw, 2).expect("decode round2 resp");
     assert_eq!(round2_resp.error_code, 0, "round2 should succeed");
 
-    // ── 第 3 轮: WRAP exchange ──
+    // ── Round 3: WRAP exchange ──
     let wrap_challenge = round2_resp.auth_bytes.to_vec();
     if !wrap_challenge.is_empty() {
         let final_token = ctx
@@ -339,5 +349,7 @@ async fn user_scenario_b_direct_gssclient_passes() {
         ctx.is_complete(),
         "context must be established after strict AP-REP verification"
     );
-    eprintln!("[scenario_b] SUCCESS: 直接 GssClient 路径在严格验证下通过真实 broker 认证");
+    eprintln!(
+        "[scenario_b] SUCCESS: direct GssClient path authenticated against the real broker under strict verification"
+    );
 }

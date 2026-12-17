@@ -1,12 +1,12 @@
-//! 事务 (Kafka EOS) 集成测试。
+//! Transaction (Kafka EOS) integration tests.
 //!
-//! 覆盖:
-//! - 幂等生产者默认开启 (InitProducerId 惰性初始化)
-//! - 事务提交 (begin -> send -> commit -> 可消费)
-//! - 事务中止后状态机可恢复 (begin -> send -> abort -> 重新 begin/commit)
-//! - 事务内提交消费位移 (TxnOffsetCommit, 使用真实 consumer 的 generation)
+//! Covers:
+//! - idempotent producer enabled by default (lazy InitProducerId initialization)
+//! - transaction commit (begin -> send -> commit -> consumable)
+//! - the state machine recovers after a transaction abort (begin -> send -> abort -> begin/commit again)
+//! - committing consumer offsets inside a transaction (TxnOffsetCommit using the real consumer's generation)
 //!
-//! 单独运行:
+//! Run standalone:
 //!   cargo test --test transactions --features integration_tests -- --nocapture
 
 #![cfg(feature = "integration_tests")]

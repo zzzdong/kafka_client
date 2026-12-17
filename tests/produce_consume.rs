@@ -1,11 +1,12 @@
-//! 基础生产+消费测试
+//! Basic produce + consume tests
 //!
-//! 包括：消息分布到多个分区、Headers、显式分区路由、acks=-1 确认。
+//! Covers: message distribution across partitions, Headers, explicit partition
+//! routing, and acks=-1 acknowledgement.
 //!
-//! 单独运行:
+//! Run standalone:
 //!   cargo test --test produce_consume --features integration_tests -- --nocapture
 //!
-//! 通过 run-all-tests.sh 批量运行:
+//! Run in batch via run-all-tests.sh:
 //!   KAFKA_BOOTSTRAP=... ./run-all-tests.sh
 
 #![cfg(feature = "integration_tests")]

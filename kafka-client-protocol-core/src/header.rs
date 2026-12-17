@@ -1,5 +1,5 @@
 // src/header.rs
-//! Kafka 协议头定义
+//! Kafka protocol header definitions
 
 use crate::{
     ProtocolError, ProtocolResult, decode_nullable_string, decode_unsigned_varint_checked,
@@ -7,7 +7,7 @@ use crate::{
 };
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-/// 请求头 v1（传统格式）
+/// Request header v1 (legacy format)
 #[derive(Debug, Clone)]
 pub struct RequestHeaderV1 {
     pub api_key: i16,
@@ -39,7 +39,7 @@ impl RequestHeaderV1 {
     }
 }
 
-/// 请求头 v2（flexible format）
+/// Request header v2 (flexible format)
 #[derive(Debug, Clone)]
 pub struct RequestHeaderV2 {
     pub api_key: i16,
@@ -56,7 +56,7 @@ impl RequestHeaderV2 {
         buf.put_i32(self.correlation_id);
         encode_nullable_string(buf, &self.client_id);
 
-        // 编码 tagged fields
+        // Encode tagged fields
         encode_unsigned_varint(buf, self.tagged_fields.len() as u32);
         for field in &self.tagged_fields {
             field.encode(buf);
@@ -81,7 +81,7 @@ impl RequestHeaderV2 {
     }
 }
 
-/// 响应头 v0（传统格式）
+/// Response header v0 (legacy format)
 #[derive(Debug, Clone)]
 pub struct ResponseHeaderV0 {
     pub correlation_id: i32,
@@ -95,7 +95,7 @@ impl ResponseHeaderV0 {
     }
 }
 
-/// 响应头 v1（flexible format）
+/// Response header v1 (flexible format)
 #[derive(Debug, Clone)]
 pub struct ResponseHeaderV1 {
     pub correlation_id: i32,
@@ -114,7 +114,7 @@ impl ResponseHeaderV1 {
     }
 }
 
-/// 标签字段
+/// Tagged field
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaggedField {
     pub tag: u32,
@@ -144,7 +144,7 @@ impl TaggedField {
     }
 }
 
-/// 解码 tagged fields
+/// Decode tagged fields
 pub fn decode_tagged_fields(buf: &mut Bytes) -> ProtocolResult<Vec<TaggedField>> {
     let num_fields = decode_unsigned_varint_checked(buf)? as usize;
     if num_fields > buf.remaining() {
@@ -157,7 +157,7 @@ pub fn decode_tagged_fields(buf: &mut Bytes) -> ProtocolResult<Vec<TaggedField>>
     Ok(fields)
 }
 
-/// 跳过 tagged fields（用于解码时忽略未知字段）。
+/// Skip tagged fields (used to ignore unknown fields while decoding).
 ///
 /// Deprecated for untrusted input: errors are swallowed. Use
 /// [`try_skip_tagged_fields`] when the caller can propagate them.
@@ -165,7 +165,7 @@ pub fn skip_tagged_fields(buf: &mut Bytes) {
     let _ = try_skip_tagged_fields(buf);
 }
 
-/// 跳过 tagged fields，返回解析错误（用于不可信输入）。
+/// Skip tagged fields and return a parse error (for untrusted input).
 pub fn try_skip_tagged_fields(buf: &mut Bytes) -> ProtocolResult<()> {
     let num_fields = decode_unsigned_varint_checked(buf)?;
     for _ in 0..num_fields {
@@ -184,7 +184,7 @@ pub fn try_skip_tagged_fields(buf: &mut Bytes) -> ProtocolResult<()> {
     Ok(())
 }
 
-/// 请求头枚举
+/// Request header enum
 #[derive(Debug, Clone)]
 pub enum RequestHeader {
     V1(RequestHeaderV1),
@@ -250,7 +250,7 @@ impl RequestHeader {
     }
 }
 
-/// 响应头枚举
+/// Response header enum
 #[derive(Debug, Clone)]
 pub enum ResponseHeader {
     V0(ResponseHeaderV0),

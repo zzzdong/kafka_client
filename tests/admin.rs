@@ -1,14 +1,15 @@
-//! Admin API 集成测试。
+//! Admin API integration tests.
 //!
-//! 覆盖:
-//! - 主题: 创建(含手工副本分配) / 描述 / 列表 / 删除
-//! - 集群: describe_cluster / get_broker_config / describe_configs
-//! - 消费组: list_groups / describe_groups / fetch_group_offsets /
+//! Covers:
+//! - Topics: create (including manual replica assignment) / describe / list / delete
+//! - Cluster: describe_cluster / get_broker_config / describe_configs
+//! - Consumer groups: list_groups / describe_groups / fetch_group_offsets /
 //!   commit_offsets / reset_group_offsets / delete_group
-//! - 错误路径: 未知/缺失 topic、未知 group、部分提交失败、未知 topic 重置、
-//!   ListOffsets 失败时 lag=None、delete_records 未知分区
+//! - Error paths: unknown/missing topic, unknown group, partial commit failures,
+//!   resetting an unknown topic, lag=None when ListOffsets fails, delete_records
+//!   on an unknown partition
 //!
-//! 单独运行:
+//! Run standalone:
 //!   cargo test --test admin --features integration_tests -- --nocapture
 
 #![cfg(feature = "integration_tests")]

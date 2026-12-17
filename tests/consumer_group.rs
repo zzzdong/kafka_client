@@ -1,12 +1,13 @@
-//! 消费者组分配与 Rebalance 测试
+//! Consumer group assignment and rebalance tests
 //!
-//! 验证消费者组的分区分配和多消费者 Rebalance 行为。
-//! 需要 3-broker 集群（consumer group 需要 coordinator）。
+//! Verifies partition assignment for consumer groups and rebalance behavior with
+//! multiple consumers.
+//! Requires a 3-broker cluster (consumer groups need a coordinator).
 //!
-//! 单独运行:
+//! Run standalone:
 //!   cargo test --test consumer_group --features integration_tests -- --nocapture
 //!
-//! 通过 run-all-tests.sh 批量运行:
+//! Run in batch via run-all-tests.sh:
 //!   KAFKA_BOOTSTRAP=... ./run-all-tests.sh
 
 #![cfg(feature = "integration_tests")]
@@ -20,7 +21,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// 确保集群已就绪
+/// Ensure the cluster is ready
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
 }
@@ -55,14 +56,14 @@ async fn test_consumer_group_assignment() {
 
     common::create_topic(&client, "tc-group", 3).await;
 
-    // 消费者加入组，验证获得分区分配
+    // The consumer joins the group and verifies it receives a partition assignment
     let c1_client = build_test_client().await;
     let mut c1 = c1_client
         .consumer(consumer_config("cg-group-test", AutoOffsetReset::Earliest))
         .expect("Failed to create consumer");
     c1.subscribe(vec!["tc-group".to_string()]).await.unwrap();
 
-    // 等待组加入
+    // Wait for the group join
     let assignment = wait_for_assignment(&c1, Duration::from_secs(30)).await;
 
     println!("  Consumer assignment: {:?}", assignment);
@@ -76,12 +77,12 @@ async fn test_consumer_group_rebalance() {
     setup().await;
     let client = build_test_client().await;
 
-    // 创建 6 分区主题，便于两个消费者平均分配
+    // Create a 6-partition topic so two consumers can split it evenly
     common::create_topic(&client, "tc-rebalance", 6).await;
 
     let group_id = "cg-rebalance-test";
 
-    // 消费者 1 加入组
+    // Consumer 1 joins the group
     let c1_client = build_test_client().await;
     let mut c1 = c1_client
         .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
@@ -95,7 +96,7 @@ async fn test_consumer_group_rebalance() {
     println!("  Consumer 1 alone: {} partitions", total1);
     assert_eq!(total1, 6, "Single consumer should get all 6 partitions");
 
-    // 消费者 2 加入同一个组 → 触发 Rebalance
+    // Consumer 2 joins the same group → triggers a rebalance
     let c2_client = build_test_client().await;
     let mut c2 = c2_client
         .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
@@ -109,13 +110,13 @@ async fn test_consumer_group_rebalance() {
     println!("  Consumer 2 joined: {} partitions", total2);
     assert!(total2 > 0, "Consumer 2 should get at least 1 partition");
 
-    // 消费者 1 的分配应发生变化（rebalance 后减少）
+    // Consumer 1's assignment should change (decrease after the rebalance)
     sleep(Duration::from_secs(3)).await;
     let a1_after = c1.group().assignment().await.expect("group assignment");
     let total1_after: usize = a1_after.values().map(|v| v.len()).sum();
     println!("  Consumer 1 after rebalance: {} partitions", total1_after);
 
-    // 两个消费者的分区总和应为 6
+    // The two consumers' partition totals should be 6
     assert_eq!(
         total1_after + total2,
         6,
@@ -124,7 +125,7 @@ async fn test_consumer_group_rebalance() {
         total2
     );
 
-    // 验证两个消费者的分区没有重叠
+    // Verify the two consumers' partitions do not overlap
     let partitions_c1: std::collections::HashSet<i32> =
         a1_after.values().flat_map(|v| v.iter()).copied().collect();
     let partitions_c2: std::collections::HashSet<i32> =

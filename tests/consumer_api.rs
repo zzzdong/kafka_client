@@ -1,12 +1,12 @@
-//! Consumer API 集成测试。
+//! Consumer API integration tests.
 //!
-//! 覆盖:
-//! - direct 模式手动 assign 消费
-//! - direct 模式 seek 回到指定 offset 重放
-//! - max_poll_records 限制
-//! - try_poll 空缓冲立即返回 / poll_timeout 阻塞等待
+//! Covers:
+//! - direct-mode manual assign consumption
+//! - direct-mode seek back to a given offset for replay
+//! - max_poll_records limit
+//! - try_poll returns immediately on an empty buffer / poll_timeout blocks
 //!
-//! 单独运行:
+//! Run standalone:
 //!   cargo test --test consumer_api --features integration_tests -- --nocapture
 
 #![cfg(feature = "integration_tests")]

@@ -1,15 +1,17 @@
-//! 独立的 Kerberos Service Ticket 获取测试。
+//! Standalone Kerberos service-ticket acquisition test.
 //!
-//! 验证 `krb5-gss` crate 的 `KerberosClient::acquire_service_ticket`
-//! 能否通过 `TokioKdcTransport` 从真实 KDC 成功获取服务票据。
+//! Verifies that the `krb5-gss` crate's `KerberosClient::acquire_service_ticket`
+//! can successfully obtain a service ticket from a real KDC through
+//! `TokioKdcTransport`.
 //!
-//! 此测试**不依赖完整的 Kafka broker**，仅需要 KDC 容器运行即可。
+//! This test **does not require a full Kafka broker**; it only needs the KDC
+//! container running.
 //!
-//! 前提: docker-compose.kerberos.yml 正在运行（KDC 容器）
-//! 环境变量:
-//! - KERBEROS_KEYTAB (默认 tests/fixtures/kerberos/keytabs/client.keytab)
-//! - KERBEROS_KDC_HOST (默认 localhost)
-//! - KERBEROS_KDC_PORT (默认 8888)
+//! Prerequisites: docker-compose.kerberos.yml is running (KDC container)
+//! Environment variables:
+//! - KERBEROS_KEYTAB (default tests/fixtures/kerberos/keytabs/client.keytab)
+//! - KERBEROS_KDC_HOST (default localhost)
+//! - KERBEROS_KDC_PORT (default 8888)
 
 #![cfg(feature = "integration_tests")]
 
@@ -17,7 +19,7 @@ mod common;
 
 use krb5_gss::{KerberosClient, KerberosCredentials, TokioKdcTransport};
 
-/// 解析 env 或回退默认值
+/// Resolve an environment variable or fall back to the default
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
@@ -36,31 +38,31 @@ async fn test_kerberos_service_ticket() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8888);
 
-    // 验证 keytab 文件存在
+    // Verify the keytab file exists
     assert!(
         std::path::Path::new(&keytab_path).exists(),
         "Keytab not found at {keytab_path}. Is the KDC container running?"
     );
 
-    // 构建 Kerberos 凭证
+    // Build Kerberos credentials
     let creds = KerberosCredentials::new("client@EXAMPLE.COM")
         .with_keytab(&keytab_path)
         .with_realm("EXAMPLE.COM");
 
-    // 创建 KDC 传输层
+    // Create the KDC transport
     let transport = TokioKdcTransport::new(&kdc_host, kdc_port);
 
-    // 创建 KerberosClient
+    // Create the KerberosClient
     let client =
         KerberosClient::new(&creds).expect("Should create KerberosClient from valid keytab");
 
-    // 目标服务: kafka/localhost@EXAMPLE.COM (KDC 中已添加的 principal)
-    // 注意: KDC 中注册的是 kafka/localhost@EXAMPLE.COM, 所以 service sname = "kafka/localhost"
+    // Target service: kafka/localhost@EXAMPLE.COM (the principal registered in the KDC)
+    // Note: the KDC registers kafka/localhost@EXAMPLE.COM, so the service sname is "kafka/localhost"
     let service = "kafka/localhost";
 
     eprintln!("  [kerberos_service_ticket] acquiring service ticket for '{service}'...");
 
-    // 执行 service ticket 获取
+    // Acquire the service ticket
     let ticket = client
         .acquire_service_ticket(&transport, service)
         .await
@@ -68,7 +70,7 @@ async fn test_kerberos_service_ticket() {
 
     eprintln!("  [kerberos_service_ticket] ticket acquired successfully!");
 
-    // 验证票据内容
+    // Verify the ticket contents
     assert!(
         !ticket.ticket_der.is_empty(),
         "ticket_der should not be empty"
@@ -101,7 +103,7 @@ async fn test_kerberos_service_ticket_invalid_creds() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8888);
 
-    // 使用不存在的 keytab 路径
+    // Use a nonexistent keytab path
     let creds = KerberosCredentials::new("nonexistent@EXAMPLE.COM")
         .with_keytab("/dev/null")
         .with_realm("EXAMPLE.COM");

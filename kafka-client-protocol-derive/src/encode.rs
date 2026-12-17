@@ -5,10 +5,10 @@ use crate::version_range::VersionRange;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-/// 生成 encode 和 flexible_encode 方法
-pub fn generate_encode(fields: &[FieldInfo], flexible_version: Option<i16>) -> TokenStream {
-    let encode_method = generate_encode_single(fields, flexible_version, false);
-    let flexible_encode_method = generate_encode_single(fields, flexible_version, true);
+/// Generate the encode and flexible_encode methods
+pub fn generate_encode(fields: &[FieldInfo]) -> TokenStream {
+    let encode_method = generate_encode_single(fields, false);
+    let flexible_encode_method = generate_encode_single(fields, true);
 
     quote! {
         #encode_method
@@ -16,12 +16,8 @@ pub fn generate_encode(fields: &[FieldInfo], flexible_version: Option<i16>) -> T
     }
 }
 
-/// 生成单个编码方法（encode 或 flexible_encode）
-fn generate_encode_single(
-    fields: &[FieldInfo],
-    _flexible_version: Option<i16>,
-    flexible: bool,
-) -> TokenStream {
+/// Generate a single encoding method (encode or flexible_encode)
+fn generate_encode_single(fields: &[FieldInfo], flexible: bool) -> TokenStream {
     let method_name = if flexible {
         syn::Ident::new("flexible_encode", proc_macro2::Span::call_site())
     } else {
@@ -67,7 +63,9 @@ fn generate_encode_single(
         .map(|field| {
             let condition = field.versions.as_check_expr();
             let presence = tagged_presence_expr(field);
-            let tag = field.tag.expect("tagged field must have a tag");
+            let tag = field.tag.expect(
+                "tagged field must have a tag: fields with tagged_versions must declare tag = N",
+            );
             let encode_body = generate_tagged_field_encode_body(field);
 
             quote! {
@@ -89,7 +87,7 @@ fn generate_encode_single(
         })
         .collect();
 
-    // 灵活版本 tagged 字段处理
+    // Flexible-version tagged field handling
     let tagged_section = if flexible {
         quote! {
             let mut tagged_count = 0u32;
@@ -119,7 +117,7 @@ fn generate_encode_single(
     }
 }
 
-/// 生成内联字段（非 tagged）的编码代码
+/// Generate encoding code for an inline (non-tagged) field
 fn generate_encode_field_inline(field: &FieldInfo, flexible: bool) -> TokenStream {
     let condition = field.versions.as_check_expr();
     let encode_body = generate_encode_body(field, flexible);
@@ -135,13 +133,14 @@ fn generate_encode_field_inline(field: &FieldInfo, flexible: bool) -> TokenStrea
     }
 }
 
-/// 生成字段编码体
+/// Generate the field encoding body
 fn generate_encode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
     let field_name = &field.name;
 
-    // 非 Option 的 encoded_as_bytes 字段（如 FetchSnapshotResponse 的
-    // unaligned_records: RecordBatch）：线上是 records 字节块，需要 bytes 长度
-    // 前缀（flexible: varint(len+1)+payload；classic: i32 len+payload）。
+    // Non-Option encoded_as_bytes fields (for example FetchSnapshotResponse's
+    // unaligned_records: RecordBatch): on the wire these are records byte
+    // blocks and need a bytes length prefix (flexible: varint(len+1)+payload;
+    // classic: i32 len+payload).
     if field.encoded_as_bytes && !field.is_option() {
         let inner_ty = &field.ty;
         if flexible {
@@ -160,16 +159,16 @@ fn generate_encode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
         };
     }
 
-    // Option 类型特殊处理：按内层类型的 Kafka 线格式编码，必须与 decode/size
-    // 使用完全相同的分支。
+    // Special handling for Option types: encode using the inner type's Kafka
+    // wire format, and use exactly the same branches as decode/size.
     if field.is_option() {
         let inner = field
             .option_inner()
-            .expect("Option field must have an inner type");
+            .expect("Option field must have an inner type: derive invariant for Option<T>");
         return generate_option_encode(field, &inner, flexible);
     }
 
-    // 根据类型生成编码代码
+    // Generate encoding code based on the type
     if field.is_string() {
         let encode_fn = if flexible {
             "encode_compact_string"
@@ -225,7 +224,7 @@ fn generate_encode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
         };
         quote! { #encode_call }
     } else {
-        // 默认：使用 Message trait 的 encode
+        // Default: use the Message trait's encode
         let encode_call = if flexible {
             quote! { self.#field_name.flexible_encode(buf, version)?; }
         } else {
@@ -235,15 +234,16 @@ fn generate_encode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
     }
 }
 
-/// 生成 `Option<T>` 字段的编码体。
+/// Generate the encoding body for an `Option<T>` field.
 ///
-/// 线格式语义（与 decode/size 严格对应）：
-/// - 可空版本（`nullable_versions`，缺省视为所有版本可空）+ `None`：
-///   classic 写 -1/i16(-1)，flexible 写 varint(0)。
-/// - 可空版本 + `Some`：按内层类型的可空线格式（nullable string/bytes/array；
-///   flexible 可空 struct 用单字节 marker（-1 = null、1 = 存在）；标量用
-///   `Option<T>` 封套）。
-/// - 非可空版本：按普通字段线格式；`None` 编码为空/默认值而不是 null。
+/// Wire-format semantics (strictly mirrored by decode/size):
+/// - Nullable version (`nullable_versions`, defaulting to all versions
+///   nullable) + `None`: classic writes -1/i16(-1), flexible writes varint(0).
+/// - Nullable version + `Some`: use the inner type's nullable wire format
+///   (nullable string/bytes/array; flexible nullable struct uses a one-byte
+///   marker (-1 = null, 1 = present); scalars use the `Option<T>` envelope).
+/// - Non-nullable version: use the normal field wire format; `None` encodes as
+///   the empty/default value rather than null.
 fn generate_option_encode(field: &FieldInfo, inner: &OptionInner, flexible: bool) -> TokenStream {
     let field_name = &field.name;
     let may_be_null = field
@@ -265,7 +265,8 @@ fn generate_option_encode(field: &FieldInfo, inner: &OptionInner, flexible: bool
                 #nullable_some_encode
             }
         } else if self.#field_name.is_none() {
-            // 该版本下字段非可空：编码默认（空）值，而不是 null 标记。
+            // The field is not nullable in this version: encode the default
+            // (empty) value rather than a null marker.
             #default_encode
         } else {
             #raw_some_encode
@@ -273,7 +274,7 @@ fn generate_option_encode(field: &FieldInfo, inner: &OptionInner, flexible: bool
     }
 }
 
-/// `None` 在可空版本上的 null 标记。
+/// The null marker for `None` in nullable versions.
 fn generate_option_null_encode(inner: &OptionInner, flexible: bool) -> TokenStream {
     if flexible {
         return match inner {
@@ -289,7 +290,8 @@ fn generate_option_null_encode(inner: &OptionInner, flexible: bool) -> TokenStre
     }
 }
 
-/// `Some` 在可空版本上的编码（内层类型的可空线格式）。
+/// Encoding for `Some` in nullable versions (the inner type's nullable wire
+/// format).
 fn generate_option_some_nullable_encode(
     field_name: &syn::Ident,
     inner: &OptionInner,
@@ -350,7 +352,7 @@ fn generate_option_some_nullable_encode(
     }
 }
 
-/// `Some` 在非可空版本上的编码（普通字段线格式）。
+/// Encoding for `Some` in non-nullable versions (normal field wire format).
 fn generate_option_some_raw_encode(
     field_name: &syn::Ident,
     inner: &OptionInner,
@@ -404,7 +406,8 @@ fn generate_option_some_raw_encode(
     }
 }
 
-/// `None` 在非可空版本上的编码（空值/默认值，不是 null）。
+/// Encoding for `None` in non-nullable versions (empty/default value, not
+/// null).
 fn generate_option_default_encode(inner: &OptionInner, flexible: bool) -> TokenStream {
     match (inner, flexible) {
         (OptionInner::Vec(_) | OptionInner::String | OptionInner::Bytes, true)
@@ -424,26 +427,28 @@ fn generate_option_default_encode(inner: &OptionInner, flexible: bool) -> TokenS
     }
 }
 
-/// 生成 tagged 字段的 payload 编码（字段自身的 flexible 线格式）。
+/// Generate the payload encoding for a tagged field (the field's own flexible
+/// wire format).
 ///
-/// tag payload 是字段在原位置的 compact 线格式，而不是 `Option<T>` 的
-/// “可空消息体”封套：
-/// - `Option<String>` → compact nullable string（`uvint(len+1)+bytes`）；
-/// - `Option<Bytes>` → compact nullable bytes；
-/// - `Option<Vec<T>>` → compact array（`uvint(count+1)+items`）；
-/// - `Option<encoded_as_bytes>` → `uvint(len+1)+payload`；
-/// - `Option<Struct>` → Kafka 单字节 marker（1）+ 结构体字段；
-/// - 非 Option → 字段自身 `flexible_encode`（compact string/array、结构体字段、
-///   原始标量/Uuid 字节）。
+/// The tag payload is the field's compact wire format at its original
+/// position, not the `Option<T>` "nullable message body" envelope:
+/// - `Option<String>` -> compact nullable string (`uvint(len+1)+bytes`);
+/// - `Option<Bytes>` -> compact nullable bytes;
+/// - `Option<Vec<T>>` -> compact array (`uvint(count+1)+items`);
+/// - `Option<encoded_as_bytes>` -> `uvint(len+1)+payload`;
+/// - `Option<Struct>` -> Kafka single-byte marker (1) + struct fields;
+/// - non-Option -> the field's own `flexible_encode` (compact string/array,
+///   struct fields, raw scalar/Uuid bytes).
 ///
-/// 调用方只在字段存在（值不等于协议默认值）时调用，因此 `None` 分支不会执行。
+/// Callers only invoke this when the field is present (value differs from the
+/// protocol default), so the `None` branch never executes.
 fn generate_tagged_field_encode_body(field: &FieldInfo) -> TokenStream {
     let name = &field.name;
 
     if field.is_option() {
         let inner = field
             .option_inner()
-            .expect("Option field must have an inner type");
+            .expect("Option field must have an inner type: derive invariant for Option<T>");
         return match inner {
             OptionInner::Vec(_) => quote! {
                 encode_compact_array(&mut field_buf, self.#name.as_ref().unwrap(), |b, item| -> kafka_client_protocol_core::ProtocolResult<()> {

@@ -1,79 +1,85 @@
 // src/field.rs
 use crate::version_range::VersionRange;
-#[allow(unused_imports)]
-use proc_macro2::Span;
-#[allow(unused_imports)]
-use quote::ToTokens;
-#[allow(unused_imports)]
-use quote::format_ident;
 use syn::{Field, GenericArgument, Ident, PathArguments, Type};
 
-/// `Option<T>` 字段内层类型的线格式分类。
+/// Wire-format classification of the inner type of an `Option<T>` field.
 ///
-/// Kafka 的可空性线格式按字段类型区分：可空 string/bytes/array 有各自的长
-/// 度前缀约定；灵活版本里的可空 struct 用 presence marker；而 `Option<T>` 的
-/// `Message` impl 只是自描述的可空消息体封装。derive 生成 encode/decode/size
-/// 时必须按这里的分类选择同一种线格式，保证三者严格对称。
+/// Kafka's nullable wire formats differ by field type: nullable string/bytes/array
+/// each have their own length-prefix convention; nullable structs in flexible
+/// versions use a presence marker; and the `Message` impl for `Option<T>` is
+/// only a self-describing nullable message body wrapper. When derive generates
+/// encode/decode/size, it must pick the same wire format from this
+/// classification so the three stay strictly symmetric.
 #[derive(Debug, Clone)]
 pub enum OptionInner {
-    /// `Option<Vec<T>>`，元素类型为 `T`。
+    /// `Option<Vec<T>>`, where the element type is `T`.
     Vec(Type),
-    /// `Option<String>`。
+    /// `Option<String>`.
     String,
-    /// `Option<Bytes>`。
+    /// `Option<Bytes>`.
     Bytes,
-    /// `Option<T>` 且标记了 `encoded_as_bytes`（如 `Option<RecordBatch>`）。
+    /// `Option<T>` marked with `encoded_as_bytes` (e.g. `Option<RecordBatch>`).
     EncodedAsBytes(Type),
-    /// `Option<Struct>`：灵活版本用 Kafka compact nullable struct 的单字节
-    /// marker（负数 = null，非负 = 存在；Kafka 写 -1 / 1）。
+    /// `Option<Struct>`: flexible versions use a single-byte marker for Kafka
+    /// compact nullable structs (negative = null, non-negative = present; Kafka
+    /// writes -1 / 1).
     Struct(Type),
-    /// 其它（标量/Uuid 等）：使用 `Option<T>` 的“可空消息体”封套。
+    /// Other types (scalars, Uuid, etc.): use the `Option<T>` "nullable message
+    /// body" envelope.
     Scalar(Type),
 }
 
-/// 字段信息
+/// Field information
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct FieldInfo {
-    /// 字段名
+    /// Field name
     pub name: Ident,
-    /// Rust 类型
+    /// Rust type
     pub ty: Type,
-    /// 版本范围
+    /// Version range
     pub versions: VersionRange,
-    /// 可空版本范围
+    /// Nullable version range
     pub nullable_versions: Option<VersionRange>,
-    /// 标签字段的标签号
+    /// Tag number of a tagged field
     pub tag: Option<u32>,
-    /// 标签字段适用的版本范围
+    /// Version range in which the field is tagged
     pub tagged_versions: Option<VersionRange>,
-    /// 是否可忽略
+    /// Whether the field is ignorable. Parsed for Kafka JSON schema
+    /// compatibility; not consumed by the current generator.
+    #[allow(dead_code)]
     pub ignorable: bool,
-    /// 自定义默认值
+    /// Custom default value
     pub default: Option<String>,
-    /// 是否作为 map key
+    /// Whether the field is used as a map key. Parsed for Kafka JSON schema
+    /// compatibility; not consumed by the current generator.
+    #[allow(dead_code)]
     pub map_key: bool,
-    /// 字段说明
+    /// Field description. Parsed for Kafka JSON schema compatibility; not
+    /// consumed by the current generator.
+    #[allow(dead_code)]
     pub about: Option<String>,
-    /// 字段在线格式中是 bytes 类型但映射为结构体（如 records: Option<RecordBatch>）
+    /// The field is bytes on the wire but maps to a struct (e.g.
+    /// records: Option<RecordBatch>)
     pub encoded_as_bytes: bool,
 }
 
 impl FieldInfo {
-    /// 从 syn::Field 解析
-    pub fn from_field(field: &Field) -> Self {
-        let name = field.ident.clone().unwrap();
+    /// Parse from a syn::Field
+    pub fn from_field(field: &Field) -> syn::Result<Self> {
+        let name = field.ident.clone().expect(
+            "named field must have an ident: derive(KafkaMessage) only supports structs with named fields",
+        );
         let ty = field.ty.clone();
 
         let mut state = FieldParseState::default();
 
         for attr in &field.attrs {
             if attr.path().is_ident("kafka") {
-                parse_kafka_attr(attr, &mut state);
+                parse_kafka_attr(attr, &mut state)?;
             }
         }
 
-        Self {
+        Ok(Self {
             name,
             ty,
             versions: state.versions,
@@ -85,51 +91,35 @@ impl FieldInfo {
             map_key: state.map_key,
             about: state.about,
             encoded_as_bytes: state.encoded_as_bytes,
-        }
+        })
     }
 
-    /// 获取类型的字符串表示
-    pub fn type_str(&self) -> String {
-        let ty = &self.ty;
-        quote::quote! { #ty }.to_string()
-    }
-
-    /// 获取内部类型（如果是 Option<T>，返回 T 的类型字符串）
-    #[allow(dead_code)]
-    pub fn inner_type_str(&self) -> String {
-        if let Some(inner) = Self::extract_option_inner(&self.ty) {
-            quote::quote! { #inner }.to_string()
-        } else {
-            self.type_str()
-        }
-    }
-
-    /// 检查类型是否是 Option<T>
+    /// Check whether the type is Option<T>
     pub fn is_option(&self) -> bool {
         Self::is_option_type(&self.ty)
     }
 
-    /// 检查类型是否是 Vec<T>
+    /// Check whether the type is Vec<T>
     pub fn is_vec(&self) -> bool {
         Self::is_vec_type(&self.ty)
     }
 
-    /// 检查类型是否是 String
+    /// Check whether the type is String
     pub fn is_string(&self) -> bool {
         Self::wire_type_name(&self.ty) == "String"
     }
 
-    /// 检查类型是否是 Bytes
+    /// Check whether the type is Bytes
     pub fn is_bytes(&self) -> bool {
         Self::wire_type_name(&self.ty) == "Bytes"
     }
 
-    /// 检查类型是否是 bool
+    /// Check whether the type is bool
     pub fn is_bool(&self) -> bool {
         Self::wire_type_name(&self.ty) == "bool"
     }
 
-    /// 检查类型是否是整数类型
+    /// Check whether the type is an integer type
     pub fn is_integer(&self) -> bool {
         let s = Self::wire_type_name(&self.ty);
         matches!(
@@ -138,129 +128,17 @@ impl FieldInfo {
         )
     }
 
-    /// 检查类型是否是浮点类型
+    /// Check whether the type is a float type
     pub fn is_float(&self) -> bool {
         Self::wire_type_name(&self.ty) == "f64"
     }
 
-    /// 检查类型是否是数字类型
-    #[allow(dead_code)]
-    pub fn is_numeric(&self) -> bool {
-        self.is_integer() || self.is_float()
-    }
-
-    /// 检查类型是否是 UUID
+    /// Check whether the type is a UUID
     pub fn is_uuid(&self) -> bool {
         Self::wire_type_name(&self.ty) == "Uuid"
     }
 
-    /// 检查字段是否在指定版本存在
-    #[allow(dead_code)]
-    pub fn is_available(&self, version: i16) -> bool {
-        self.versions.contains(version)
-    }
-
-    /// 检查字段在指定版本是否可空
-    #[allow(dead_code)]
-    pub fn is_nullable(&self, version: i16) -> bool {
-        self.nullable_versions
-            .as_ref()
-            .map(|v| v.contains(version))
-            .unwrap_or(false)
-    }
-
-    /// 检查是否为标签字段
-    #[allow(dead_code)]
-    pub fn is_tagged(&self, version: i16) -> bool {
-        self.tagged_versions
-            .as_ref()
-            .map(|v| v.contains(version))
-            .unwrap_or(false)
-    }
-
-    /// 获取编码方法名
-    #[allow(dead_code)]
-    pub fn encode_method(&self, use_flexible: bool) -> String {
-        #[allow(unused_variables)]
-        let ty_str = self.type_str();
-
-        if self.is_option() {
-            return if use_flexible {
-                "encode_compact_nullable".to_string()
-            } else {
-                "encode_nullable".to_string()
-            };
-        }
-
-        if self.is_string() {
-            return if use_flexible {
-                "encode_compact_string".to_string()
-            } else {
-                "encode_string".to_string()
-            };
-        }
-
-        if self.is_bytes() {
-            return if use_flexible {
-                "encode_compact_bytes".to_string()
-            } else {
-                "encode_bytes".to_string()
-            };
-        }
-
-        if self.is_vec() {
-            return if use_flexible {
-                "encode_compact_array".to_string()
-            } else {
-                "encode_array".to_string()
-            };
-        }
-
-        "encode_primitive".to_string()
-    }
-
-    /// 获取解码方法名
-    #[allow(dead_code)]
-    pub fn decode_method(&self, use_flexible: bool) -> String {
-        #[allow(unused_variables)]
-        let ty_str = self.type_str();
-
-        if self.is_option() {
-            return if use_flexible {
-                "decode_compact_nullable".to_string()
-            } else {
-                "decode_nullable".to_string()
-            };
-        }
-
-        if self.is_string() {
-            return if use_flexible {
-                "decode_compact_string".to_string()
-            } else {
-                "decode_string".to_string()
-            };
-        }
-
-        if self.is_bytes() {
-            return if use_flexible {
-                "decode_compact_bytes".to_string()
-            } else {
-                "decode_bytes".to_string()
-            };
-        }
-
-        if self.is_vec() {
-            return if use_flexible {
-                "decode_compact_array".to_string()
-            } else {
-                "decode_array".to_string()
-            };
-        }
-
-        "decode_primitive".to_string()
-    }
-
-    // ============ 静态辅助方法 ============
+    // ============ Static helper methods ============
 
     /// Last path segment of a `Type::Path` (`Option<T>`, `std::option::Option<T>`
     /// and `core::option::Option<T>` all yield the `Option` segment).
@@ -285,17 +163,17 @@ impl FieldInfo {
             .replace(' ', "")
     }
 
-    /// 检查类型是否是 Option<T>
+    /// Check whether the type is Option<T>
     pub fn is_option_type(ty: &Type) -> bool {
         Self::last_segment(ty).is_some_and(|segment| segment.ident == "Option")
     }
 
-    /// 检查类型是否是 Vec<T>
+    /// Check whether the type is Vec<T>
     pub fn is_vec_type(ty: &Type) -> bool {
         Self::last_segment(ty).is_some_and(|segment| segment.ident == "Vec")
     }
 
-    /// 从 Option<T> 中提取内部类型
+    /// Extract the inner type from Option<T>
     pub fn extract_option_inner(ty: &Type) -> Option<Type> {
         if let Some(segment) = Self::last_segment(ty)
             && segment.ident == "Option"
@@ -307,7 +185,8 @@ impl FieldInfo {
         None
     }
 
-    /// 将 `Option<T>` 字段按线格式分类；非 `Option` 字段返回 `None`。
+    /// Classify an `Option<T>` field by wire format; returns `None` for
+    /// non-`Option` fields.
     pub fn option_inner(&self) -> Option<OptionInner> {
         let inner = Self::extract_option_inner(&self.ty)?;
         if self.encoded_as_bytes {
@@ -327,7 +206,7 @@ impl FieldInfo {
         }
     }
 
-    /// 从 Vec<T> 中提取内部类型
+    /// Extract the inner type from Vec<T>
     pub fn extract_vec_inner(ty: &Type) -> Option<Type> {
         if let Some(segment) = Self::last_segment(ty)
             && segment.ident == "Vec"
@@ -340,7 +219,7 @@ impl FieldInfo {
     }
 }
 
-/// 字段解析状态
+/// Field parse state
 struct FieldParseState {
     versions: VersionRange,
     nullable_versions: Option<VersionRange>,
@@ -369,8 +248,8 @@ impl Default for FieldParseState {
     }
 }
 
-/// 解析 kafka 属性
-fn parse_kafka_attr(attr: &syn::Attribute, state: &mut FieldParseState) {
+/// Parse kafka attributes
+fn parse_kafka_attr(attr: &syn::Attribute, state: &mut FieldParseState) -> syn::Result<()> {
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("versions") {
             let value: syn::LitStr = meta.value()?.parse()?;
@@ -399,10 +278,11 @@ fn parse_kafka_attr(attr: &syn::Attribute, state: &mut FieldParseState) {
             state.about = Some(value.value());
         } else if meta.path.is_ident("encoded_as_bytes") {
             state.encoded_as_bytes = true;
+        } else {
+            return Err(meta.error("unknown kafka field attribute"));
         }
         Ok(())
     })
-    .ok();
 }
 
 fn normalize_default_expr(expr: &syn::Expr) -> String {
@@ -433,5 +313,70 @@ fn normalize_default_expr(expr: &syn::Expr) -> String {
             }
         }
         other => quote::ToTokens::to_token_stream(other).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_field(item: syn::ItemStruct) -> syn::Field {
+        match item.fields {
+            syn::Fields::Named(fields) => fields.named.into_iter().next().expect("named field"),
+            _ => panic!("expected named fields"),
+        }
+    }
+
+    #[test]
+    fn parses_known_field_attributes() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            struct Probe {
+                #[kafka(versions = "0+", nullable_versions = "0+", default = "null")]
+                maybe: Option<String>,
+            }
+        };
+        let info = FieldInfo::from_field(&first_field(item)).expect("valid field attributes");
+        assert_eq!(info.name.to_string(), "maybe");
+        assert!(info.is_option());
+        assert_eq!(info.versions, VersionRange::All);
+        assert_eq!(info.nullable_versions, Some(VersionRange::All));
+        assert_eq!(info.default.as_deref(), Some("null"));
+        assert!(matches!(info.option_inner(), Some(OptionInner::String)));
+    }
+
+    #[test]
+    fn malformed_field_attribute_is_an_error_not_silently_ignored() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            struct Probe {
+                #[kafka(versions = 1)]
+                count: i32,
+            }
+        };
+        assert!(
+            FieldInfo::from_field(&first_field(item)).is_err(),
+            "a non-string `versions` attribute must fail to parse"
+        );
+
+        let item: syn::ItemStruct = syn::parse_quote! {
+            struct Probe {
+                #[kafka(tag = "zero")]
+                tagged: i32,
+            }
+        };
+        assert!(
+            FieldInfo::from_field(&first_field(item)).is_err(),
+            "a non-integer `tag` attribute must fail to parse"
+        );
+
+        let item: syn::ItemStruct = syn::parse_quote! {
+            struct Probe {
+                #[kafka(versons = "0+")]
+                count: i32,
+            }
+        };
+        assert!(
+            FieldInfo::from_field(&first_field(item)).is_err(),
+            "an unknown field attribute must fail to parse instead of being ignored"
+        );
     }
 }

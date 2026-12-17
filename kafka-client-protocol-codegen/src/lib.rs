@@ -1,5 +1,5 @@
 // src/lib.rs
-//! Kafka 协议代码生成库
+//! Kafka protocol code generation library
 
 mod downloader;
 mod generator;

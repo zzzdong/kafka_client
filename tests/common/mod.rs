@@ -1,9 +1,10 @@
 #![allow(dead_code)]
-//! Kafka 集成测试公共基础设施
+//! Shared infrastructure for Kafka integration tests
 //!
-//! # 集群管理
+//! # Cluster management
 //!
-//! 每个测试函数通过调用 `compose::ensure()` 声明需要的集群类型：
+//! Each test function declares the cluster type it needs by calling
+//! `compose::ensure()`:
 //!
 //! ```ignore
 //! use common::compose;
@@ -15,8 +16,9 @@
 //! }
 //! ```
 //!
-//! 如果环境变量 `KAFKA_BOOTSTRAP` 已设置（由 `run-all-tests.sh` 管理），
-//! 则跳过 compose 操作，直接使用已运行的集群。
+//! If the environment variable `KAFKA_BOOTSTRAP` is already set (managed by
+//! `run-all-tests.sh`), compose operations are skipped and the running cluster
+//! is used directly.
 
 pub mod compose;
 
@@ -29,7 +31,8 @@ use kafka_client::{
     RecordMetadata, admin::NewTopic,
 };
 
-/// 获取 bootstrap 地址。从环境变量读取，回退到默认值。
+/// Get the bootstrap addresses. Reads from environment variables, falling back
+/// to defaults.
 fn bootstrap_addrs() -> Vec<String> {
     let servers = std::env::var("KAFKA_BOOTSTRAP")
         .unwrap_or_else(|_| "127.0.0.1:29093,127.0.0.1:29095,127.0.0.1:29097".to_string());

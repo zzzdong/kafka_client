@@ -1,14 +1,14 @@
-//! 批量消息测试示例
+//! Batch message test example
 //!
-//! 验证 100 条消息的批量生产和消费。
+//! Verifies batch production and consumption of 100 messages.
 //!
 //! # Usage
 //!
 //! ```bash
-//! # 需要先启动 Kafka，然后运行：
+//! # Start Kafka first, then run:
 //! cargo run --example large_batch
 //!
-//! # 自定义 bootstrap 地址
+//! # Custom bootstrap address
 //! KAFKA_BOOTSTRAP=127.0.0.1:29092 cargo run --example large_batch
 //! ```
 

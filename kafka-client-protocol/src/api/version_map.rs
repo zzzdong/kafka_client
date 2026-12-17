@@ -1,7 +1,7 @@
 //! API version mapping
 //! DO NOT EDIT
 
-/// 客户端支持的 API 版本范围（静态数组）
+/// API version ranges supported by the client (static array)
 pub const CLIENT_SUPPORTED_VERSIONS: &[(i16, i16, i16)] = &[
     (0, 3, 13), // ProduceRequest
     (0, 3, 13), // ProduceResponse
@@ -191,7 +191,7 @@ pub const CLIENT_SUPPORTED_VERSIONS: &[(i16, i16, i16)] = &[
     (92, 0, 0), // DeleteShareGroupOffsetsResponse
 ];
 
-/// 获取指定 API 的支持版本范围
+/// Get the supported version range for the given API
 pub fn get_version_range(api_key: i16) -> Option<(i16, i16)> {
     CLIENT_SUPPORTED_VERSIONS
         .binary_search_by_key(&api_key, |&(key, _, _)| key)
@@ -202,7 +202,7 @@ pub fn get_version_range(api_key: i16) -> Option<(i16, i16)> {
         })
 }
 
-/// 检查是否支持指定版本
+/// Check whether the given version is supported
 pub fn supports_version(api_key: i16, version: i16) -> bool {
     CLIENT_SUPPORTED_VERSIONS
         .binary_search_by_key(&api_key, |&(key, _, _)| key)

@@ -1,10 +1,11 @@
-//! 分布式 Kafka 集群集成测试
+//! Distributed Kafka cluster integration tests
 //!
-//! 需要 3-broker 集群（验证副本分布、多 broker 元数据等）。
+//! Requires a 3-broker cluster (verifies replica distribution, multi-broker
+//! metadata, etc.).
 //!
-//! 单独运行:
+//! Run standalone:
 //!   cargo test --test cluster --features integration_tests -- --nocapture
-//! （会自动启动 docker-compose.yml 3-broker 集群）
+//! (automatically starts the docker-compose.yml 3-broker cluster)
 
 #![cfg(feature = "integration_tests")]
 

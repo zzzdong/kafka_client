@@ -5,10 +5,10 @@ use crate::version_range::VersionRange;
 use proc_macro2::TokenStream;
 use quote::quote;
 
-/// 生成 decode 和 flexible_decode 方法
-pub fn generate_decode(fields: &[FieldInfo], flexible_version: Option<i16>) -> TokenStream {
-    let decode_method = generate_decode_single(fields, flexible_version, false);
-    let flexible_decode_method = generate_decode_single(fields, flexible_version, true);
+/// Generate the decode and flexible_decode methods
+pub fn generate_decode(fields: &[FieldInfo]) -> TokenStream {
+    let decode_method = generate_decode_single(fields, false);
+    let flexible_decode_method = generate_decode_single(fields, true);
 
     quote! {
         #decode_method
@@ -16,12 +16,8 @@ pub fn generate_decode(fields: &[FieldInfo], flexible_version: Option<i16>) -> T
     }
 }
 
-/// 生成单个解码方法（decode 或 flexible_decode）
-fn generate_decode_single(
-    fields: &[FieldInfo],
-    _flexible_version: Option<i16>,
-    flexible: bool,
-) -> TokenStream {
+/// Generate a single decoding method (decode or flexible_decode)
+fn generate_decode_single(fields: &[FieldInfo], flexible: bool) -> TokenStream {
     let method_name = if flexible {
         syn::Ident::new("flexible_decode", proc_macro2::Span::call_site())
     } else {
@@ -49,7 +45,7 @@ fn generate_decode_single(
             .iter()
             .map(|field| {
                 let field_name = &field.name;
-                let tag = field.tag.expect("tagged field must have a tag");
+                let tag = field.tag.expect("tagged field must have a tag: fields with tagged_versions must declare tag = N");
                 let condition = field.versions.as_check_expr();
                 let decode_body = generate_decode_body(field, true);
                 let assign = quote! {
@@ -91,8 +87,9 @@ fn generate_decode_single(
             .collect();
 
         quote! {
-            // Flexible 版本：读取 tagged fields，并把已知 tag 还原到对应字段；
-            // 未知 tag 被跳过，未出现的已知 tag 保留协议默认值。
+            // Flexible versions: read tagged fields and restore known tags into
+            // the corresponding fields; unknown tags are skipped and absent
+            // known tags keep their protocol default.
             let __kafka_tagged_fields =
                 ::kafka_client_protocol_core::header::decode_tagged_fields(buf)?;
             #(#tagged_assignments)*
@@ -135,7 +132,7 @@ fn scalar_reader(ty: &str) -> Option<&'static str> {
     })
 }
 
-/// 生成字段解码体
+/// Generate the field decoding body
 fn generate_decode_field(field: &FieldInfo, flexible: bool) -> TokenStream {
     let field_name = &field.name;
     let condition = field.versions.as_check_expr();
@@ -175,18 +172,20 @@ fn generate_decode_field(field: &FieldInfo, flexible: bool) -> TokenStream {
     }
 }
 
-/// 生成字段解码体
+/// Generate the field decoding body
 fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
-    // encoded_as_bytes 字段：线上是 bytes（需读取长度前缀），但映射为结构化类型。
-    // 可空 `Option<T>` 变体由下面的可空路径处理；非 Option 变体走普通
-    // records 字节（flexible: varint(len+1)+payload；classic: i32 len+payload）。
+    // encoded_as_bytes fields: on the wire they are bytes (with a length
+    // prefix), but mapped to a structured type. The nullable `Option<T>`
+    // variant is handled by the nullable path below; the non-Option variant
+    // uses plain records bytes (flexible: varint(len+1)+payload; classic:
+    // i32 len+payload).
     if field.encoded_as_bytes
         && field.is_option()
         && let Some(nullable_versions) = &field.nullable_versions
     {
         let null_condition = nullable_versions.as_check_expr();
         let inner_ty = FieldInfo::extract_option_inner(&field.ty)
-            .expect("encoded_as_bytes field must be Option<T>");
+            .expect("encoded_as_bytes field must be Option<T>: derive invariant for nullable encoded_as_bytes fields");
         let decode_method = if flexible {
             "flexible_decode"
         } else {
@@ -264,21 +263,21 @@ fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
         return generate_non_option_encoded_as_bytes_decode(field, flexible);
     }
 
-    // Option 类型特殊处理：按内层类型的 Kafka 线格式解码，必须与 encode/size
-    // 使用完全相同的分支。
+    // Special handling for Option types: decode using the inner type's Kafka
+    // wire format, and use exactly the same branches as encode/size.
     if field.is_option() {
         let inner = field
             .option_inner()
-            .expect("Option field must have an inner type");
+            .expect("Option field must have an inner type: derive invariant for Option<T>");
         return generate_option_decode(field, &inner, flexible);
     }
 
     generate_decode_body_inner(field, flexible)
 }
 
-/// 非 `Option` 的 `encoded_as_bytes` 字段（如 `FetchSnapshotResponse` 的
-/// `unaligned_records: RecordBatch`）：线上是 records 字节块，而不是裸
-/// `RecordBatch` 编码。
+/// Non-`Option` `encoded_as_bytes` fields (for example `FetchSnapshotResponse`'s
+/// `unaligned_records: RecordBatch`): on the wire these are records byte blocks,
+/// not a bare `RecordBatch` encoding.
 fn generate_non_option_encoded_as_bytes_decode(field: &FieldInfo, flexible: bool) -> TokenStream {
     let inner_ty = &field.ty;
     if flexible {
@@ -322,12 +321,14 @@ fn generate_non_option_encoded_as_bytes_decode(field: &FieldInfo, flexible: bool
     }
 }
 
-/// 生成 `Option<T>` 字段的解码体（返回 `Option<Inner>`）。
+/// Generate the decoding body for an `Option<T>` field (returns
+/// `Option<Inner>`).
 ///
-/// 可空版本上读取该类型的 null 标记：classic string 用 INT16 长度 -1，
-/// classic 其它类型用 INT32 长度 -1，compact 用 varint 0；compact 可空 struct
-/// 用单字节 marker（负数 = null，非负 = 存在，Kafka 写 -1/1）。非可空版本按
-/// 普通字段解码并包成 `Some`。
+/// On nullable versions, read that type's null marker: classic string uses
+/// INT16 length -1, other classic types use INT32 length -1, compact uses
+/// varint 0; compact nullable struct uses a one-byte marker (negative = null,
+/// non-negative = present; Kafka writes -1/1). On non-nullable versions, decode
+/// as a normal field and wrap in `Some`.
 fn generate_option_decode(field: &FieldInfo, inner: &OptionInner, flexible: bool) -> TokenStream {
     let may_be_null = field
         .nullable_versions
@@ -347,7 +348,7 @@ fn generate_option_decode(field: &FieldInfo, inner: &OptionInner, flexible: bool
     }
 }
 
-/// 可空版本上读取 `Option<Inner>`。
+/// Read `Option<Inner>` on nullable versions.
 fn generate_option_nullable_decode(inner: &OptionInner, flexible: bool) -> TokenStream {
     match (inner, flexible) {
         (OptionInner::Vec(item), true) => quote! {
@@ -422,7 +423,7 @@ fn generate_option_nullable_decode(inner: &OptionInner, flexible: bool) -> Token
     }
 }
 
-/// 非可空版本上按普通字段线格式读取 `Inner`。
+/// Read `Inner` on non-nullable versions using the normal field wire format.
 fn generate_option_raw_decode(inner: &OptionInner, flexible: bool) -> TokenStream {
     match (inner, flexible) {
         (OptionInner::Vec(item), true) => quote! {
@@ -480,18 +481,18 @@ fn generate_option_raw_decode(inner: &OptionInner, flexible: bool) -> TokenStrea
     }
 }
 
-/// 生成内部类型的解码体
+/// Generate the decoding body for the inner type
 fn generate_decode_body_inner(field: &FieldInfo, flexible: bool) -> TokenStream {
     let ty = &field.ty;
 
-    // 移除可能的 Option 包装
+    // Strip a possible Option wrapper
     let inner_ty = if let Some(inner) = FieldInfo::extract_option_inner(ty) {
         inner
     } else {
         ty.clone()
     };
 
-    // 检查是否是 Vec 类型
+    // Check whether this is a Vec type
     if let Some(vec_inner_ty) = FieldInfo::extract_vec_inner(&inner_ty) {
         let decode_fn = if flexible {
             "decode_compact_array"
@@ -508,10 +509,11 @@ fn generate_decode_body_inner(field: &FieldInfo, flexible: bool) -> TokenStream 
             #decode_ident(buf, |b| <#vec_inner_ty as ::kafka_client_protocol_core::Message>::#item_decode_method(b, version))?
         }
     } else {
-        // 对于非 Vec 类型，按线格式类型名（忽略路径限定）比较
+        // For non-Vec types, compare by wire type name (ignoring path
+        // qualification)
         let inner_ty_str = FieldInfo::wire_type_name(&inner_ty);
 
-        // 根据类型生成解码代码
+        // Generate decoding code based on the type
         if inner_ty_str == "String" {
             let decode_fn = if flexible {
                 "decode_compact_string"

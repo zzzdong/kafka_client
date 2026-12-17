@@ -1,11 +1,11 @@
 // kafka-client-protocol-core/src/codec.rs
-//! 基础编解码辅助函数
+//! Basic encoding and decoding helpers
 
 use crate::error::{ProtocolError, ProtocolResult};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 // ============================================================================
-// 带边界检查的标量读取
+// Bounds-checked scalar reads
 // ============================================================================
 
 /// Ensure `buf` has at least `needed` bytes, otherwise return the standard
@@ -68,10 +68,10 @@ pub fn read_f64(buf: &mut Bytes) -> ProtocolResult<f64> {
 }
 
 // ============================================================================
-// 变长整数
+// Variable-length integers
 // ============================================================================
 
-/// 编码无符号变长整数
+/// Encode an unsigned varint
 pub fn encode_unsigned_varint(buf: &mut BytesMut, mut value: u32) {
     while value >= 0x80 {
         buf.put_u8((value & 0x7F) as u8 | 0x80);
@@ -80,7 +80,7 @@ pub fn encode_unsigned_varint(buf: &mut BytesMut, mut value: u32) {
     buf.put_u8(value as u8);
 }
 
-/// 解码无符号变长整数。
+/// Decode an unsigned varint.
 ///
 /// **Deprecated for untrusted input**: this panics on a truncated or
 /// malformed varint (it is kept for source compatibility). New code should
@@ -89,7 +89,7 @@ pub fn decode_unsigned_varint(buf: &mut Bytes) -> u32 {
     decode_unsigned_varint_checked(buf).expect("invalid unsigned varint")
 }
 
-/// 解码无符号变长整数，失败返回错误而不是 panic。
+/// Decode an unsigned varint, returning an error instead of panicking on failure.
 ///
 /// Kafka's unsigned varint is at most 5 bytes (32-bit value).
 pub fn decode_unsigned_varint_checked(buf: &mut Bytes) -> ProtocolResult<u32> {
@@ -115,7 +115,7 @@ pub fn decode_unsigned_varint_checked(buf: &mut Bytes) -> ProtocolResult<u32> {
     ))
 }
 
-/// 计算无符号变长整数编码长度
+/// Compute the encoded length of an unsigned varint
 pub fn varint_len(mut value: u32) -> usize {
     let mut len = 1;
     while value >= 0x80 {
@@ -125,10 +125,12 @@ pub fn varint_len(mut value: u32) -> usize {
     len
 }
 
-/// 计算 `value` 编码为 unsigned varint 所需的字节数（面向 `usize`，不截断）。
+/// Compute the number of bytes needed to encode `value` as an unsigned varint
+/// (operating on `usize`, without truncation).
 ///
-/// 用于 size 计算中可能出现的大 payload 长度，避免先转 `u32` 再 `+1` 时
-/// 发生截断或溢出；实际编码仍会拒绝超过协议上限的长度。
+/// Used for size calculations with potentially large payload lengths, avoiding
+/// truncation or overflow when converting to `u32` and adding 1 first; actual
+/// encoding still rejects lengths above the protocol limit.
 pub fn varint_len_usize(mut value: usize) -> usize {
     let mut len = 1;
     while value >= 0x80 {
@@ -139,16 +141,16 @@ pub fn varint_len_usize(mut value: usize) -> usize {
 }
 
 // ============================================================================
-// 字符串
+// Strings
 // ============================================================================
 
-/// 传统字符串编码（长度 INT16 + UTF-8）
+/// Legacy string encoding (INT16 length + UTF-8)
 pub fn encode_string(buf: &mut BytesMut, s: &str) {
     buf.put_i16(s.len() as i16);
     buf.put_slice(s.as_bytes());
 }
 
-/// 传统字符串解码
+/// Legacy string decoding
 pub fn decode_string(buf: &mut Bytes) -> ProtocolResult<String> {
     if buf.remaining() < 2 {
         return Err(ProtocolError::insufficient_data(2, buf.remaining()));
@@ -169,7 +171,7 @@ pub fn decode_string(buf: &mut Bytes) -> ProtocolResult<String> {
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// 传统可空字符串编码（-1 表示 null）
+/// Legacy nullable string encoding (-1 means null)
 pub fn encode_nullable_string(buf: &mut BytesMut, s: &Option<String>) {
     match s {
         Some(s) => {
@@ -182,7 +184,7 @@ pub fn encode_nullable_string(buf: &mut BytesMut, s: &Option<String>) {
     }
 }
 
-/// 传统可空字符串解码
+/// Legacy nullable string decoding
 pub fn decode_nullable_string(buf: &mut Bytes) -> ProtocolResult<Option<String>> {
     if buf.remaining() < 2 {
         return Err(ProtocolError::insufficient_data(2, buf.remaining()));
@@ -201,13 +203,13 @@ pub fn decode_nullable_string(buf: &mut Bytes) -> ProtocolResult<Option<String>>
     Ok(Some(String::from_utf8_lossy(&bytes).to_string()))
 }
 
-/// Compact 字符串编码（长度 VARINT+1 + UTF-8）
+/// Compact string encoding (VARINT length + 1 + UTF-8)
 pub fn encode_compact_string(buf: &mut BytesMut, s: &str) {
     encode_unsigned_varint(buf, s.len() as u32 + 1);
     buf.put_slice(s.as_bytes());
 }
 
-/// Compact 字符串解码
+/// Compact string decoding
 pub fn decode_compact_string(buf: &mut Bytes) -> ProtocolResult<String> {
     let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
@@ -222,7 +224,7 @@ pub fn decode_compact_string(buf: &mut Bytes) -> ProtocolResult<String> {
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Compact 可空字符串编码（0 表示 null）
+/// Compact nullable string encoding (0 means null)
 pub fn encode_compact_nullable_string(buf: &mut BytesMut, s: &Option<String>) {
     match s {
         Some(s) => {
@@ -235,7 +237,7 @@ pub fn encode_compact_nullable_string(buf: &mut BytesMut, s: &Option<String>) {
     }
 }
 
-/// Compact 可空字符串解码
+/// Compact nullable string decoding
 pub fn decode_compact_nullable_string(buf: &mut Bytes) -> ProtocolResult<Option<String>> {
     let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
@@ -248,17 +250,17 @@ pub fn decode_compact_nullable_string(buf: &mut Bytes) -> ProtocolResult<Option<
     Ok(Some(String::from_utf8_lossy(&bytes).to_string()))
 }
 
-/// 传统字符串大小
+/// Legacy string size
 pub fn string_size(s: &str) -> usize {
     2 + s.len()
 }
 
-/// Compact 字符串大小
+/// Compact string size
 pub fn compact_string_size(s: &str) -> usize {
     varint_len(s.len() as u32 + 1) + s.len()
 }
 
-/// 可空字符串大小（传统格式）
+/// Nullable string size (legacy format)
 pub fn nullable_string_size(s: &Option<String>) -> usize {
     match s {
         Some(s) => 2 + s.len(),
@@ -266,7 +268,7 @@ pub fn nullable_string_size(s: &Option<String>) -> usize {
     }
 }
 
-/// 可空字符串大小（Compact 格式）
+/// Nullable string size (compact format)
 pub fn compact_nullable_string_size(s: &Option<String>) -> usize {
     match s {
         Some(s) => varint_len(s.len() as u32 + 1) + s.len(),
@@ -275,16 +277,16 @@ pub fn compact_nullable_string_size(s: &Option<String>) -> usize {
 }
 
 // ============================================================================
-// 字节数组
+// Byte arrays
 // ============================================================================
 
-/// 传统字节数组编码（长度 INT32 + 数据）
+/// Legacy byte array encoding (INT32 length + data)
 pub fn encode_bytes(buf: &mut BytesMut, data: &[u8]) {
     buf.put_i32(data.len() as i32);
     buf.extend_from_slice(data);
 }
 
-/// 传统字节数组解码
+/// Legacy byte array decoding
 pub fn decode_bytes(buf: &mut Bytes) -> ProtocolResult<Bytes> {
     if buf.remaining() < 4 {
         return Err(ProtocolError::insufficient_data(4, buf.remaining()));
@@ -304,13 +306,13 @@ pub fn decode_bytes(buf: &mut Bytes) -> ProtocolResult<Bytes> {
     Ok(buf.copy_to_bytes(len as usize))
 }
 
-/// Compact 字节数组编码（长度 VARINT+1 + 数据）
+/// Compact byte array encoding (VARINT length + 1 + data)
 pub fn encode_compact_bytes(buf: &mut BytesMut, data: &[u8]) {
     encode_unsigned_varint(buf, data.len() as u32 + 1);
     buf.extend_from_slice(data);
 }
 
-/// Compact 字节数组解码
+/// Compact byte array decoding
 pub fn decode_compact_bytes(buf: &mut Bytes) -> ProtocolResult<Bytes> {
     let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
@@ -324,19 +326,20 @@ pub fn decode_compact_bytes(buf: &mut Bytes) -> ProtocolResult<Bytes> {
     Ok(buf.copy_to_bytes(len - 1))
 }
 
-/// 传统字节数组大小
+/// Legacy byte array size
 pub fn bytes_size(data: &[u8]) -> usize {
     4 + data.len()
 }
 
-/// Compact 字节数组大小
+/// Compact byte array size
 pub fn compact_bytes_size(data: &[u8]) -> usize {
     varint_len(data.len() as u32 + 1) + data.len()
 }
 
-/// 传统可空字节数组编码（INT32 长度，-1 表示 null）
+/// Legacy nullable byte array encoding (INT32 length, -1 means null)
 ///
-/// 与 [`encode_bytes`] 的区别：`None` 编码为 `-1`，而空数组编码为长度 0。
+/// Unlike [`encode_bytes`]: `None` encodes as `-1`, while an empty array
+/// encodes with length 0.
 pub fn encode_nullable_bytes(buf: &mut BytesMut, data: &Option<Bytes>) {
     match data {
         Some(data) => encode_bytes(buf, data),
@@ -344,9 +347,10 @@ pub fn encode_nullable_bytes(buf: &mut BytesMut, data: &Option<Bytes>) {
     }
 }
 
-/// 传统可空字节数组解码（INT32 长度，负数表示 null）
+/// Legacy nullable byte array decoding (INT32 length, negative means null)
 ///
-/// 与 Kafka 客户端一致：任何负数长度都解码为 `null`（编码端固定写 -1）。
+/// Matches the Kafka client: any negative length decodes as `null` (the encoder
+/// always writes -1).
 pub fn decode_nullable_bytes(buf: &mut Bytes) -> ProtocolResult<Option<Bytes>> {
     if buf.remaining() < 4 {
         return Err(ProtocolError::insufficient_data(4, buf.remaining()));
@@ -364,7 +368,7 @@ pub fn decode_nullable_bytes(buf: &mut Bytes) -> ProtocolResult<Option<Bytes>> {
     Ok(Some(buf.copy_to_bytes(len as usize)))
 }
 
-/// Compact 可空字节数组编码（VARINT 长度 + 1，0 表示 null）
+/// Compact nullable byte array encoding (VARINT length + 1, 0 means null)
 pub fn encode_compact_nullable_bytes(buf: &mut BytesMut, data: &Option<Bytes>) {
     match data {
         Some(data) => encode_compact_bytes(buf, data),
@@ -372,7 +376,7 @@ pub fn encode_compact_nullable_bytes(buf: &mut BytesMut, data: &Option<Bytes>) {
     }
 }
 
-/// Compact 可空字节数组解码（VARINT 长度 + 1，0 表示 null）
+/// Compact nullable byte array decoding (VARINT length + 1, 0 means null)
 pub fn decode_compact_nullable_bytes(buf: &mut Bytes) -> ProtocolResult<Option<Bytes>> {
     let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
@@ -384,12 +388,12 @@ pub fn decode_compact_nullable_bytes(buf: &mut Bytes) -> ProtocolResult<Option<B
     Ok(Some(buf.copy_to_bytes(len - 1)))
 }
 
-/// 可空字节数组大小（传统格式）：`None` 为 4 字节 null 标记
+/// Nullable byte array size (legacy format): `None` is a 4-byte null marker
 pub fn nullable_bytes_size(data: &Option<Bytes>) -> usize {
     4 + data.as_ref().map(|d| d.len()).unwrap_or(0)
 }
 
-/// Compact 可空字节数组大小：`None` 为 1 字节 varint(0)
+/// Compact nullable byte array size: `None` is a 1-byte varint(0)
 pub fn compact_nullable_bytes_size(data: &Option<Bytes>) -> usize {
     match data {
         Some(data) => varint_len(data.len() as u32 + 1) + data.len(),
@@ -398,10 +402,10 @@ pub fn compact_nullable_bytes_size(data: &Option<Bytes>) -> usize {
 }
 
 // ============================================================================
-// 数组
+// Arrays
 // ============================================================================
 
-/// 传统数组编码（长度 INT32 + 元素）
+/// Legacy array encoding (INT32 length + elements)
 pub fn encode_array<T, F, E>(buf: &mut BytesMut, items: &[T], mut encode_item: F) -> Result<(), E>
 where
     F: FnMut(&mut BytesMut, &T) -> Result<(), E>,
@@ -413,7 +417,7 @@ where
     Ok(())
 }
 
-/// 传统数组解码
+/// Legacy array decoding
 pub fn decode_array<T, F>(buf: &mut Bytes, decode_item: F) -> ProtocolResult<Vec<T>>
 where
     F: Fn(&mut Bytes) -> ProtocolResult<T>,
@@ -426,7 +430,8 @@ where
         return Ok(Vec::new());
     }
     let count = len as usize;
-    // 每元素至少 1 字节，数量不应超过剩余数据
+    // Each element takes at least 1 byte, so the count cannot exceed the
+    // remaining data.
     if count > buf.remaining() {
         return Err(ProtocolError::insufficient_data(count, buf.remaining()));
     }
@@ -437,7 +442,7 @@ where
     Ok(items)
 }
 
-/// Compact 数组编码（长度 VARINT+1 + 元素）
+/// Compact array encoding (VARINT length + 1 + elements)
 pub fn encode_compact_array<T, F, E>(
     buf: &mut BytesMut,
     items: &[T],
@@ -453,7 +458,7 @@ where
     Ok(())
 }
 
-/// Compact 数组解码
+/// Compact array decoding
 pub fn decode_compact_array<T, F>(buf: &mut Bytes, decode_item: F) -> ProtocolResult<Vec<T>>
 where
     F: Fn(&mut Bytes) -> ProtocolResult<T>,
@@ -463,7 +468,8 @@ where
         return Ok(Vec::new());
     }
     let count = len - 1;
-    // 每元素至少 1 字节，数量不应超过剩余数据
+    // Each element takes at least 1 byte, so the count cannot exceed the
+    // remaining data.
     if count > buf.remaining() {
         return Err(ProtocolError::insufficient_data(count, buf.remaining()));
     }
@@ -474,7 +480,7 @@ where
     Ok(items)
 }
 
-/// 传统数组大小
+/// Legacy array size
 pub fn array_size<T, F>(items: &[T], size_item: F) -> usize
 where
     F: Fn(&T) -> usize,
@@ -486,7 +492,7 @@ where
     total
 }
 
-/// Compact 数组大小
+/// Compact array size
 pub fn compact_array_size<T, F>(items: &[T], size_item: F) -> usize
 where
     F: Fn(&T) -> usize,
@@ -498,7 +504,7 @@ where
     total
 }
 
-/// 传统可空数组编码（INT32 元素个数，-1 表示 null）
+/// Legacy nullable array encoding (INT32 element count, -1 means null)
 pub fn encode_nullable_array<T, F, E>(
     buf: &mut BytesMut,
     items: &Option<Vec<T>>,
@@ -516,9 +522,10 @@ where
     }
 }
 
-/// 传统可空数组解码（INT32 元素个数，负数表示 null）
+/// Legacy nullable array decoding (INT32 element count, negative means null)
 ///
-/// 与 Kafka 客户端一致：任何负数长度都解码为 `null`（编码端固定写 -1）。
+/// Matches the Kafka client: any negative length decodes as `null` (the encoder
+/// always writes -1).
 pub fn decode_nullable_array<T, F>(
     buf: &mut Bytes,
     decode_item: F,
@@ -544,7 +551,7 @@ where
     Ok(Some(items))
 }
 
-/// Compact 可空数组编码（VARINT 元素个数 + 1，0 表示 null）
+/// Compact nullable array encoding (VARINT element count + 1, 0 means null)
 pub fn encode_compact_nullable_array<T, F, E>(
     buf: &mut BytesMut,
     items: &Option<Vec<T>>,
@@ -562,7 +569,7 @@ where
     }
 }
 
-/// Compact 可空数组解码（VARINT 元素个数 + 1，0 表示 null）
+/// Compact nullable array decoding (VARINT element count + 1, 0 means null)
 pub fn decode_compact_nullable_array<T, F>(
     buf: &mut Bytes,
     decode_item: F,
@@ -585,7 +592,7 @@ where
     Ok(Some(items))
 }
 
-/// 可空数组大小（传统格式）：`None` 与空数组均为 4 字节
+/// Nullable array size (legacy format): `None` and an empty array are both 4 bytes
 pub fn nullable_array_size<T, F>(items: &Option<Vec<T>>, size_item: F) -> usize
 where
     F: Fn(&T) -> usize,
@@ -593,7 +600,7 @@ where
     array_size(items.as_deref().unwrap_or(&[]), size_item)
 }
 
-/// Compact 可空数组大小：`None` 与空数组均为 1 字节 varint(1)
+/// Compact nullable array size: `None` and an empty array are both a 1-byte varint(1)
 pub fn compact_nullable_array_size<T, F>(items: &Option<Vec<T>>, size_item: F) -> usize
 where
     F: Fn(&T) -> usize,
@@ -626,6 +633,15 @@ mod tests {
             assert_eq!(decode_unsigned_varint_checked(&mut bytes).unwrap(), value);
             assert!(bytes.is_empty());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid unsigned varint")]
+    fn legacy_varint_wrapper_panics_on_malformed_input() {
+        // Kept for source compatibility only; parsing untrusted input must go
+        // through `decode_unsigned_varint_checked`.
+        let mut buf = Bytes::from_static(&[0x80]);
+        let _ = decode_unsigned_varint(&mut buf);
     }
 
     #[test]

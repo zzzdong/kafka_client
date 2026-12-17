@@ -1,13 +1,14 @@
-//! 生产-消费压力测试
+//! Produce-consume stress test
 //!
-//! 验证大量消息的生产和消费性能与准确性。
+//! Verifies the performance and accuracy of producing and consuming a large
+//! number of messages.
 //!
 //! # Usage
 //!
 //! ```bash
 //! cargo run --example stress_test
 //!
-//! # 自定义参数
+//! # Custom parameters
 //! KAFKA_BOOTSTRAP=127.0.0.1:9092 \
 //!   KAFKA_TOPIC=stress-topic \
 //!   MESSAGE_COUNT=50000 \
@@ -57,19 +58,19 @@ async fn main() {
     let batch_size = get_batch_size();
 
     println!("============================================");
-    println!("  Kafka 生产-消费压力测试");
+    println!("  Kafka produce-consume stress test");
     println!("============================================");
     println!("  Bootstrap:   {:?}", addrs);
     println!("  Topic:       {}", topic);
     println!("  Partitions:  3");
-    println!("  Message 数:  {}", msg_count);
-    println!("  Batch 大小:   {}", batch_size);
+    println!("  Messages:    {}", msg_count);
+    println!("  Batch size:  {}", batch_size);
     println!("============================================\n");
 
     // =====================================================================
-    // 1. 连接 Kafka
+    // 1. Connect to Kafka
     // =====================================================================
-    print!("[1/5] 连接 Kafka...");
+    print!("[1/5] Connecting to Kafka...");
     std::io::Write::flush(&mut std::io::stdout()).ok();
     let client = match Client::builder(addrs)
         .with_client_id("stress-test")
@@ -79,18 +80,21 @@ async fn main() {
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(" 失败: {}", e);
+            eprintln!(" failed: {}", e);
             std::process::exit(1);
         }
     };
     println!(" ✓");
 
     // =====================================================================
-    // 2. 创建 Topic (3 partitions, 自适应 replication factor)
+    // 2. Create the topic (3 partitions, adaptive replication factor)
     // =====================================================================
     let cluster_info = client.admin().describe_cluster().await.unwrap();
     let rf = (3).min(cluster_info.brokers.len()).max(1) as i16;
-    print!("[2/5] 创建 Topic '{}' (3 partitions, rf={})...", topic, rf);
+    print!(
+        "[2/5] Creating topic '{}' (3 partitions, rf={})...",
+        topic, rf
+    );
     std::io::Write::flush(&mut std::io::stdout()).ok();
     let result = client
         .admin()
@@ -99,19 +103,22 @@ async fn main() {
         .unwrap();
     use kafka_client::KafkaErrorCode;
     if !result.error_code.is_ok() && result.error_code != KafkaErrorCode::TOPIC_ALREADY_EXISTS {
-        eprintln!(" 失败: {}", result.error_code);
+        eprintln!(" failed: {}", result.error_code);
         std::process::exit(1);
     }
     println!(" ✓");
 
-    // 等待 metadata 传播
+    // Wait for metadata propagation
     tokio::time::sleep(Duration::from_secs(2)).await;
-    client.refresh_metadata().await.expect("刷新 metadata 失败");
+    client
+        .refresh_metadata()
+        .await
+        .expect("failed to refresh metadata");
 
     // =====================================================================
-    // 3. 批量生产消息
+    // 3. Produce messages in batches
     // =====================================================================
-    println!("\n[3/5] 开始生产 {} 条消息...", msg_count);
+    println!("\n[3/5] Producing {} messages...", msg_count);
 
     let producer_config = ProducerConfig::new()
         .with_timeout(15000)
@@ -123,7 +130,7 @@ async fn main() {
         .await
         .expect("Failed to create producer");
 
-    // Warm-up: 先发送少量消息让连接建立
+    // Warm-up: send a few messages first so the connection is established
     let warmup: Vec<ProducerRecord> = (0..100)
         .map(|i| {
             ProducerRecord::new(&topic, Bytes::from(format!("warmup-{}", i)))
@@ -131,22 +138,24 @@ async fn main() {
         })
         .collect();
     let warmup_deliveries = producer.send_batch(warmup).await.unwrap_or_else(|e| {
-        eprintln!("  Warmup 入缓冲失败: {}", e);
+        eprintln!("  Warmup enqueue failed: {}", e);
         Vec::new()
     });
     producer.flush().await.unwrap();
-    // send_batch 现在为每条记录返回交付句柄；逐条确认 warmup 不丢消息。
+    // send_batch now returns a delivery handle per record; await each one to
+    // confirm no warmup message is lost.
     for delivery in warmup_deliveries {
         if let Err(e) = delivery.await {
-            eprintln!("  Warmup 投递失败: {}", e);
+            eprintln!("  Warmup delivery failed: {}", e);
         }
     }
 
-    // 正式生产
+    // Main production
     let produce_start = Instant::now();
     let mut total_produced = 0usize;
     let mut batch_num = 0usize;
-    // 所有 batch 的逐条交付句柄；flush 之后统一等待，统计真实投递失败。
+    // Per-record delivery handles for all batches; awaited together after flush
+    // to count real delivery failures.
     let mut deliveries = Vec::new();
 
     while total_produced < msg_count {
@@ -166,34 +175,35 @@ async fn main() {
                 total_produced += handles.len();
                 deliveries.extend(handles);
             }
-            Err(e) => eprintln!("  Batch {} 入缓冲失败: {}", batch_num, e),
+            Err(e) => eprintln!("  Batch {} enqueue failed: {}", batch_num, e),
         }
 
         batch_num += 1;
         if batch_num.is_multiple_of(20) {
             print!(
-                "\r  已发送: {}/{} (batch #{})",
+                "\r  Sent: {}/{} (batch #{})",
                 total_produced, msg_count, batch_num
             );
             std::io::Write::flush(&mut std::io::stdout()).ok();
         }
     }
 
-    // 确保所有消息 flush 到 broker
-    producer.flush().await.expect("Flush 失败");
+    // Ensure all messages are flushed to the broker
+    producer.flush().await.expect("flush failed");
 
-    // flush 已把每条记录的结果写入交付句柄；这里逐条读取，失败可见。
+    // flush has recorded each record's result in its delivery handle; read them
+    // one by one here so failures are visible.
     let mut delivery_failures = 0usize;
     for delivery in deliveries {
         if let Err(e) = delivery.await {
             delivery_failures += 1;
             if delivery_failures <= 3 {
-                eprintln!("  投递失败: {}", e);
+                eprintln!("  Delivery failed: {}", e);
             }
         }
     }
     if delivery_failures > 0 {
-        eprintln!("  WARNING: {} 条消息投递失败", delivery_failures);
+        eprintln!("  WARNING: {} message deliveries failed", delivery_failures);
     }
 
     let produce_elapsed = produce_start.elapsed();
@@ -203,14 +213,14 @@ async fn main() {
         0.0
     };
 
-    print!("\r  已发送: {}/{} ✓\n", total_produced, msg_count);
-    println!("  生产耗时:  {:.2?}", produce_elapsed);
-    println!("  生产吞吐:  {:.0} msgs/sec", produce_throughput);
+    print!("\r  Sent: {}/{} ✓\n", total_produced, msg_count);
+    println!("  Produce time:  {:.2?}", produce_elapsed);
+    println!("  Produce rate:  {:.0} msgs/sec", produce_throughput);
 
     // =====================================================================
-    // 4. 消费所有消息
+    // 4. Consume all messages
     // =====================================================================
-    println!("\n[4/5] 开始消费所有消息...");
+    println!("\n[4/5] Consuming all messages...");
 
     let consumer_config = ConsumerConfig::new()
         .with_group_id("stress-test-group")
@@ -226,7 +236,7 @@ async fn main() {
         .expect("Failed to create consumer");
     consumer.subscribe(vec![topic.clone()]).await.unwrap();
 
-    // 使用 ConsumerStream 消费
+    // Consume using ConsumerStream
     let mut stream = consumer.into_stream();
 
     let consume_start = Instant::now();
@@ -255,13 +265,13 @@ async fn main() {
                     consumed_ids.insert(seq);
                 }
 
-                // 每秒打印吞吐量
+                // Print throughput once per second
                 let now = Instant::now();
                 if now - last_progress_time >= Duration::from_secs(1) {
                     let elapsed_secs = now - consume_start;
                     let throughput = total_consumed as f64 / elapsed_secs.as_secs_f64();
                     print!(
-                        "\r  已消费: {} 条 (去重: {}) | {:.0} msgs/sec",
+                        "\r  Consumed: {} (unique: {}) | {:.0} msgs/sec",
                         total_consumed,
                         consumed_ids.len(),
                         throughput,
@@ -272,7 +282,7 @@ async fn main() {
             }
             Ok(None) => break,
             Err(_) => {
-                empty_polls += 1; // 超时无新数据
+                empty_polls += 1; // no new data before timeout
             }
         }
     }
@@ -285,30 +295,31 @@ async fn main() {
     };
 
     print!(
-        "\r  已消费: {} 条消息 (去重后: {}) ✓\n",
+        "\r  Consumed: {} messages (unique: {}) ✓\n",
         total_consumed,
         consumed_ids.len()
     );
-    println!("  消费耗时:  {:.2?}", consume_elapsed);
-    println!("  消费吞吐:  {:.0} msgs/sec", consume_throughput);
+    println!("  Consume time:  {:.2?}", consume_elapsed);
+    println!("  Consume rate:  {:.0} msgs/sec", consume_throughput);
 
     // =====================================================================
-    // 5. 验证准确性
+    // 5. Verify accuracy
     // =====================================================================
-    println!("\n[5/5] 验证准确性...");
+    println!("\n[5/5] Verifying accuracy...");
 
     let expected_count = msg_count;
     let mut errors = Vec::new();
 
-    // 投递失败的消息不会出现在 broker 上，先作为明确错误报告。
+    // Messages whose delivery failed never reach the broker; report them as
+    // explicit errors first.
     if delivery_failures > 0 {
-        errors.push(format!("{} 条消息投递失败", delivery_failures));
+        errors.push(format!("{} message deliveries failed", delivery_failures));
     }
 
-    // 检查消息数量
+    // Check the message count
     if consumed_ids.len() != expected_count {
         errors.push(format!(
-            "消息数量不匹配: 预期 {}，实际 {} (差值: {})",
+            "message count mismatch: expected {}, got {} (diff: {})",
             expected_count,
             consumed_ids.len(),
             if consumed_ids.len() > expected_count {
@@ -319,7 +330,7 @@ async fn main() {
         ));
     }
 
-    // 检查缺失消息
+    // Check for missing messages
     let mut missing = Vec::new();
     for seq in 0..expected_count {
         if !consumed_ids.contains(&seq) {
@@ -330,10 +341,10 @@ async fn main() {
         }
     }
     if !missing.is_empty() {
-        errors.push(format!("缺失消息 (前10): {:?}", missing));
+        errors.push(format!("missing messages (first 10): {:?}", missing));
     }
 
-    // 检查是否有非预期消息
+    // Check for unexpected messages
     let mut unexpected: Vec<usize> = consumed_ids
         .iter()
         .filter(|&&seq| seq >= expected_count)
@@ -342,40 +353,43 @@ async fn main() {
     unexpected.sort();
     if !unexpected.is_empty() {
         errors.push(format!(
-            "非预期消息 (前10): {:?}",
+            "unexpected messages (first 10): {:?}",
             &unexpected[..unexpected.len().min(10)]
         ));
     }
 
     // =====================================================================
-    // 输出报告
+    // Output the report
     // =====================================================================
     println!("\n============================================");
-    println!("  压力测试报告");
+    println!("  Stress test report");
     println!("============================================");
-    println!("  消息总数:    {}", msg_count);
-    println!("  生产耗时:    {:.2?}", produce_elapsed);
+    println!("  Total messages:    {}", msg_count);
+    println!("  Produce time:      {:.2?}", produce_elapsed);
     println!(
-        "  生产吞吐:    {:.0} msgs/sec ({:.1} MB/s)",
+        "  Produce rate:      {:.0} msgs/sec ({:.1} MB/s)",
         produce_throughput,
         produce_throughput * 64.0 / 1024.0 / 1024.0
     );
-    println!("  消费耗时:    {:.2?}", consume_elapsed);
+    println!("  Consume time:      {:.2?}", consume_elapsed);
     println!(
-        "  消费吞吐:    {:.0} msgs/sec ({:.1} MB/s)",
+        "  Consume rate:      {:.0} msgs/sec ({:.1} MB/s)",
         consume_throughput,
         consume_throughput * 64.0 / 1024.0 / 1024.0
     );
-    println!("  总耗时:      {:.2?}", produce_elapsed + consume_elapsed);
-    println!("  有效消息:    {} (去重)", consumed_ids.len());
-    println!("  总接收:      {} (含 warmup)", total_consumed);
-    println!("  Warmup:      100 条");
+    println!(
+        "  Total time:        {:.2?}",
+        produce_elapsed + consume_elapsed
+    );
+    println!("  Valid messages:    {} (unique)", consumed_ids.len());
+    println!("  Total received:    {} (incl. warmup)", total_consumed);
+    println!("  Warmup:            100 messages");
     println!("--------------------------------------------");
 
     if errors.is_empty() {
-        println!("  ✅ 准确性: 完全正确，零丢失、零重复！");
+        println!("  ✅ Accuracy: fully correct, zero loss, zero duplicates!");
     } else {
-        println!("  ❌ 准确性: 发现 {} 个问题:", errors.len());
+        println!("  ❌ Accuracy: found {} issue(s):", errors.len());
         for e in &errors {
             println!("    - {}", e);
         }
@@ -383,11 +397,11 @@ async fn main() {
     println!("============================================");
 
     // Cleanup — ConsumerStream drop sends Shutdown automatically
-    print!("\n  关闭连接...");
+    print!("\n  Closing connection...");
     std::io::Write::flush(&mut std::io::stdout()).ok();
     drop(stream);
     if let Err(e) = client.close().await {
-        eprintln!(" Client 关闭失败: {}", e);
+        eprintln!(" Failed to close client: {}", e);
     }
     println!(" ✓");
 }

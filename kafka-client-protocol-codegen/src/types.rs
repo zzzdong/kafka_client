@@ -2,7 +2,7 @@
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-/// 消息定义（有 apiKey 或 type = request/response）
+/// Message definition (has an apiKey or type = request/response)
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageDef {
     #[serde(default, rename = "apiKey")]
@@ -22,7 +22,7 @@ pub struct MessageDef {
     #[serde(default)]
     pub fields: Vec<FieldDef>,
 
-    /// 公共结构体定义（如 AddPartitionsToTxnTopic）
+    /// Common struct definitions (e.g. AddPartitionsToTxnTopic)
     #[serde(default, rename = "commonStructs")]
     pub common_structs: Vec<StructDef>,
 
@@ -30,7 +30,7 @@ pub struct MessageDef {
     pub about: Option<String>,
 }
 
-/// 共享结构体定义
+/// Shared struct definition
 #[derive(Debug, Clone, Deserialize)]
 pub struct StructDef {
     #[serde(rename = "type")]
@@ -52,7 +52,7 @@ pub struct StructDef {
     pub about: Option<String>,
 }
 
-/// 字段定义
+/// Field definition
 #[derive(Debug, Clone, Deserialize)]
 pub struct FieldDef {
     pub name: String,
@@ -75,7 +75,8 @@ pub struct FieldDef {
     #[serde(default, deserialize_with = "deserialize_default_value")]
     pub default: Option<DefaultValue>,
 
-    /// 是否可忽略（支持布尔值或字符串 "true"/"false"）
+    /// Whether the field is ignorable (accepts a boolean or the strings
+    /// "true"/"false")
     #[serde(default, deserialize_with = "deserialize_bool_or_string")]
     pub ignorable: bool,
 
@@ -88,12 +89,12 @@ pub struct FieldDef {
     #[serde(default)]
     pub about: Option<String>,
 
-    /// 内联字段（如果字段是结构体类型）
+    /// Inline fields (if the field is a struct type)
     #[serde(default)]
     pub fields: Option<Vec<FieldDef>>,
 }
 
-/// 解析布尔值或字符串 "true"/"false"
+/// Parse a boolean or the strings "true"/"false"
 fn deserialize_bool_or_string<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
@@ -112,7 +113,7 @@ where
     }
 }
 
-/// 解析默认值
+/// Parse a default value
 fn deserialize_default_value<'de, D>(deserializer: D) -> Result<Option<DefaultValue>, D::Error>
 where
     D: Deserializer<'de>,
@@ -121,12 +122,12 @@ where
     Ok(value)
 }
 
-/// 默认版本
+/// Default versions
 fn default_versions() -> String {
     "0+".to_string()
 }
 
-/// 默认值类型
+/// Default value type
 #[derive(Debug, Clone)]
 pub enum DefaultValue {
     Bool(bool),
@@ -159,7 +160,7 @@ impl<'de> Deserialize<'de> for DefaultValue {
     }
 }
 
-/// 解析后的字段（用于代码生成）
+/// Parsed field (used for code generation)
 #[derive(Debug, Clone)]
 pub struct ParsedField {
     pub name: String,
@@ -175,7 +176,7 @@ pub struct ParsedField {
     pub about: Option<String>,
 }
 
-/// 解析后的共享结构体
+/// Parsed shared struct
 #[derive(Debug, Clone)]
 pub struct ParsedStruct {
     pub name: String,
@@ -187,7 +188,7 @@ pub struct ParsedStruct {
     pub about: Option<String>,
 }
 
-/// 解析后的消息
+/// Parsed message
 #[derive(Debug, Clone)]
 pub struct ParsedMessage {
     pub name: String,
@@ -202,7 +203,7 @@ pub struct ParsedMessage {
     pub about: Option<String>,
 }
 
-/// 内联结构体信息
+/// Inline struct information
 #[derive(Debug, Clone)]
 pub struct InlineStructInfo {
     pub name: String,

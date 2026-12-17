@@ -1,16 +1,16 @@
-//! Producer accumulator / dispatcher 集成测试（D-01）。
+//! Producer accumulator / dispatcher integration tests (D-01).
 //!
-//! 覆盖：
-//! - 多 topic、多分区合并：一次 flush 按 broker 聚合多个 topic-partition 的请求
-//! - 压缩 produce/consume roundtrip（依赖 protocol-core P-05 编码修复）
-//! - `acks=0` 不等待 broker 响应
-//! - 有界缓冲：超限 `send_batch` 快速失败；并发发送触发背压但全部完成
-//! - `send_batch` 达到 `batch_size` 自动 flush（不再只能等 linger/flush）
-//! - `max_in_flight_requests` 下的多分区投递与顺序
-//! - `send_direct`：单次直连、不重试、与缓冲发送保持提交顺序
-//! - `delivery_timeout_ms` 从入队计时
+//! Covers:
+//! - Multi-topic, multi-partition batching: one flush aggregates requests for multiple topic-partitions per broker
+//! - Compressed produce/consume roundtrip (depends on the protocol-core P-05 encoding fix)
+//! - `acks=0` does not wait for a broker response
+//! - Bounded buffering: oversized `send_batch` fails fast; concurrent sends trigger backpressure but all complete
+//! - `send_batch` auto-flushes when it reaches `batch_size` (no longer only on linger/flush)
+//! - Multi-partition delivery and ordering under `max_in_flight_requests`
+//! - `send_direct`: single direct send, no retries, preserves commit order with buffered sends
+//! - `delivery_timeout_ms` is measured from enqueue time
 //!
-//! 单独运行:
+//! Run standalone:
 //!   KAFKA_BOOTSTRAP=127.0.0.1:9092 KAFKA_CLUSTER_SIZE=1 RUST_TEST_THREADS=1 \
 //!     cargo test --test producer_accumulator --features integration_tests -- --nocapture
 
