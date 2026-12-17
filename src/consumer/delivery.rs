@@ -485,7 +485,7 @@ mod tests {
     fn error_queue_is_capped_and_clearable() {
         let mut queue = ErrorQueue::new();
         for i in 0..(MAX_PENDING_ERRORS + 5) {
-            queue.push(KafkaError::Protocol(format!("error-{i}")));
+            queue.push(KafkaError::protocol(format!("error-{i}")));
         }
         assert_eq!(queue.len(), MAX_PENDING_ERRORS, "queue is bounded");
         // The oldest errors are kept, the excess was dropped.

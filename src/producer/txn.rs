@@ -58,7 +58,7 @@ use kafka_client_protocol::txn_offset_commit_request::{
 
 use super::accumulator::PartitionKey;
 use super::config::ProducerConfig;
-use super::retry::{is_retryable_error, remaining_until, retry_delay};
+use super::retry::{remaining_until, retry_delay};
 
 /// Per-partition idempotent sequence numbers, shared with broker tasks.
 pub(crate) type SequenceNumbers = Arc<Mutex<HashMap<PartitionKey, i32>>>;
@@ -450,7 +450,9 @@ impl TxnManager {
                         attempt + 1
                     );
                     last_error = Some(err);
-                    if !code.is_retriable() || attempt + 1 >= self.config.retries.max(1) {
+                    if !KafkaError::broker_code_is_retryable(code)
+                        || attempt + 1 >= self.config.retries.max(1)
+                    {
                         break;
                     }
                 }
@@ -460,7 +462,7 @@ impl TxnManager {
                         attempt + 1,
                         e
                     );
-                    let retryable = is_retryable_error(&e);
+                    let retryable = e.is_retryable();
                     last_error = Some(e);
                     if !retryable || attempt + 1 >= self.config.retries.max(1) {
                         break;
@@ -621,7 +623,7 @@ impl TxnManager {
                         return Ok(());
                     }
                     let err = KafkaError::TransactionError(code);
-                    if code.is_retriable() {
+                    if KafkaError::broker_code_is_retryable(code) {
                         if code == KafkaErrorCode::NOT_COORDINATOR
                             && remaining_until(deadline).is_some()
                             && let Ok(addr) =
@@ -646,7 +648,7 @@ impl TxnManager {
                     return Err(err);
                 }
                 Err(e) => {
-                    let retryable = is_retryable_error(&e);
+                    let retryable = e.is_retryable();
                     last_error = Some(e.clone());
                     if !retryable {
                         self.handle_fatal_error(
@@ -773,7 +775,7 @@ impl TxnManager {
                         }
                         Some(code) => {
                             let err = KafkaError::TransactionError(code);
-                            if code.is_retriable() {
+                            if KafkaError::broker_code_is_retryable(code) {
                                 if code == KafkaErrorCode::NOT_COORDINATOR
                                     && remaining_until(deadline).is_some()
                                     && let Ok(addr) =
@@ -805,7 +807,7 @@ impl TxnManager {
                     }
                 }
                 Err(e) => {
-                    let retryable = is_retryable_error(&e);
+                    let retryable = e.is_retryable();
                     last_error = Some(e.clone());
                     if !retryable {
                         self.mark_txn_failed(e.clone());
@@ -874,7 +876,7 @@ impl TxnManager {
                         return Ok(());
                     }
                     let err = KafkaError::TransactionError(code);
-                    if code.is_retriable() {
+                    if KafkaError::broker_code_is_retryable(code) {
                         if code == KafkaErrorCode::NOT_COORDINATOR
                             && remaining_until(deadline).is_some()
                             && let Ok(addr) =
@@ -898,7 +900,7 @@ impl TxnManager {
                 }
                 Err(e) => {
                     last_error = Some(e.clone());
-                    if !is_retryable_error(&e) {
+                    if !e.is_retryable() {
                         self.mark_txn_failed(e.clone());
                         return Err(e);
                     }
@@ -1004,7 +1006,7 @@ impl TxnManager {
                         }
                         Some(code) => {
                             let err = KafkaError::OffsetCommitError(code);
-                            if code.is_retriable() {
+                            if KafkaError::broker_code_is_retryable(code) {
                                 if code == KafkaErrorCode::NOT_COORDINATOR
                                     && remaining_until(deadline).is_some()
                                     && let Ok(addr) =
@@ -1024,7 +1026,7 @@ impl TxnManager {
                     }
                 }
                 Err(e) => {
-                    let retryable = is_retryable_error(&e);
+                    let retryable = e.is_retryable();
                     last_error = Some(e.clone());
                     if !retryable {
                         self.mark_txn_failed(e.clone());
@@ -1086,40 +1088,49 @@ pub(crate) async fn find_coordinator(
                 Err(_) => return Err(KafkaError::RequestTimeout),
             };
 
-        // error_code 15 = COORDINATOR_NOT_AVAILABLE (retryable), e.g. while
-        // __consumer_offsets / __transaction_state is being created.
-        let retryable = response.error_code == 15
-            || response
-                .coordinators
-                .first()
-                .map(|c| c.error_code == 15)
-                .unwrap_or(false);
-        if retryable && attempt < MAX_ATTEMPTS {
-            if let Some(remaining) = remaining_until(deadline) {
-                tokio::time::sleep(Duration::from_millis(500).min(remaining)).await;
+        // Broker-reported coordinator errors follow the central broker-code
+        // retry policy (COORDINATOR_NOT_AVAILABLE / COORDINATOR_LOAD_IN_PROGRESS,
+        // UNKNOWN_SERVER_ERROR, ...), e.g. while __consumer_offsets /
+        // __transaction_state is being created. The top-level code wins; a v4+
+        // response may carry the error on the single coordinator entry instead.
+        let top_code = KafkaErrorCode::from_i16(response.error_code);
+        let coordinator_code = response
+            .coordinators
+            .first()
+            .map(|c| KafkaErrorCode::from_i16(c.error_code));
+        let error_code = if !top_code.is_ok() {
+            top_code
+        } else {
+            coordinator_code.unwrap_or(KafkaErrorCode::NONE)
+        };
+        if !error_code.is_ok() {
+            if KafkaError::broker_code_is_retryable(error_code) {
+                if attempt < MAX_ATTEMPTS {
+                    if let Some(remaining) = remaining_until(deadline) {
+                        tokio::time::sleep(Duration::from_millis(500).min(remaining)).await;
+                    }
+                    continue;
+                }
+                return Err(KafkaError::RequestTimeout);
             }
-            continue;
-        }
-        if retryable {
-            return Err(KafkaError::RequestTimeout);
-        }
-
-        if response.error_code != 0 {
-            return Err(KafkaError::NoCoordinator);
+            return Err(KafkaError::broker(
+                format!("find_coordinator({key})"),
+                error_code,
+                "broker rejected the coordinator lookup",
+            ));
         }
         let (host, port) = if !response.host.is_empty() {
             (response.host.clone(), response.port)
         } else if let Some(coord) = response.coordinators.first() {
-            if coord.error_code != 0 {
-                return Err(KafkaError::NoCoordinator);
-            }
             (coord.host.clone(), coord.port)
         } else {
             return Err(KafkaError::NoCoordinator);
         };
         return tokio::net::lookup_host(format!("{}:{}", host, port))
             .await
-            .map_err(|_| KafkaError::NoCoordinator)?
+            .map_err(|e| {
+                KafkaError::io_context(format!("failed to resolve coordinator {host}:{port}"), e)
+            })?
             .next()
             .ok_or(KafkaError::NoCoordinator);
     }
@@ -1262,11 +1273,14 @@ mod tests {
     fn ambiguous_failure_in_transaction_marks_fatal() {
         let (shared, sequences) = state(true, true);
         let generation = install_identity(&shared, &sequences, 7, 1);
-        let error = KafkaError::Io("connection reset".into());
+        let error = KafkaError::io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ));
         record_identity_failure(&shared, &sequences, generation, &error);
         let sh = lock_shared(&shared);
         assert!(sh.needs_reinit);
-        assert!(matches!(sh.txn_fatal, Some(KafkaError::Io(_))));
+        assert!(matches!(sh.txn_fatal, Some(KafkaError::Io { .. })));
     }
 
     #[test]

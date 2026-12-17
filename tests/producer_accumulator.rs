@@ -326,7 +326,7 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
         common::create_topic(&client, &topic, 2).await;
 
         // 1) A single send_batch that can never fit in the buffer fails fast
-        //    with DataTooLarge and buffers nothing.
+        //    with BufferLimitExceeded and buffers nothing.
         let bounded = client
             .producer(
                 ProducerConfig::new()
@@ -350,8 +350,8 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
             .await
             .expect_err("batch larger than buffer_memory must be rejected");
         assert!(
-            matches!(error, KafkaError::DataTooLarge { max: 4096, .. }),
-            "expected DataTooLarge, got {error:?}"
+            matches!(error, KafkaError::BufferLimitExceeded { limit: 4096, .. }),
+            "expected BufferLimitExceeded, got {error:?}"
         );
 
         // Record-count limit is enforced independently of bytes.
@@ -363,8 +363,8 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
             .await
             .expect_err("batch larger than buffer_records must be rejected");
         assert!(
-            matches!(error, KafkaError::DataTooLarge { max: 8, .. }),
-            "expected DataTooLarge, got {error:?}"
+            matches!(error, KafkaError::BufferLimitExceeded { limit: 8, .. }),
+            "expected BufferLimitExceeded, got {error:?}"
         );
         bounded.close().await.expect("close bounded producer");
 

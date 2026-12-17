@@ -501,15 +501,28 @@ impl Fetcher {
             Ok(response) => response,
             Err(e) => {
                 if current_generation {
-                    debug!(
-                        "Fetch request to {} failed: {}; retrying with backoff",
-                        in_flight.broker, e
-                    );
                     // We cannot know whether the broker applied the request, so
                     // the session is abandoned and recreated on the next attempt.
                     self.sessions.abort(in_flight.broker);
-                    self.backoff.fail(Instant::now());
-                    self.request_retry(UNAVAILABLE_RETRY);
+                    if e.is_retryable() {
+                        debug!(
+                            "Fetch request to {} failed: {}; retrying with backoff",
+                            in_flight.broker, e
+                        );
+                        self.backoff.fail(Instant::now());
+                        self.request_retry(UNAVAILABLE_RETRY);
+                    } else {
+                        // Terminal transport/protocol failure (for example a TLS
+                        // or authentication failure, invalid configuration or a
+                        // protocol decode error): retrying the same request
+                        // cannot succeed, so surface it to the next poll instead
+                        // of looping forever.
+                        warn!(
+                            "Terminal fetch request failure to {}: {}; reporting to poll",
+                            in_flight.broker, e
+                        );
+                        self.report_error(e);
+                    }
                 } else {
                     debug!(
                         "Ignoring stale fetch failure from {} (generation {}); reconciling session",
@@ -556,7 +569,10 @@ impl Fetcher {
         );
 
         if top_code != KafkaErrorCode::NONE {
-            if is_terminal_fetch_error(top_code) {
+            // Central broker-code policy decides terminal vs retryable
+            // (REBALANCE_IN_PROGRESS is retryable under that policy: the group
+            // coordinator drives the rejoin, so the fetch pipeline waits).
+            if !KafkaError::broker_code_is_retryable(top_code) {
                 // Authorization/version/topic errors will not fix themselves:
                 // surface them to the next poll instead of retrying forever.
                 warn!(
@@ -749,12 +765,14 @@ impl Fetcher {
         let partition = partition_data.partition_index;
         let code = KafkaErrorCode::from_i16(partition_data.error_code);
 
-        if is_terminal_fetch_error(code) {
-            warn!("Terminal fetch error {code} for {topic}/{partition}; reporting to poll");
-            self.report_error(fetch_error(topic, partition, code));
-            return PartitionErrorAction::Terminal;
-        }
-
+        // Two consumer-context cases are handled explicitly before the generic
+        // central-policy branch:
+        // * OFFSET_OUT_OF_RANGE is *not* retryable under the central policy; it
+        //   follows auto.offset.reset (or stalls the partition when no reset
+        //   policy applies);
+        // * REBALANCE_IN_PROGRESS is retryable centrally (the group coordinator
+        //   drives the rejoin); handling it here keeps the rejoin-wait
+        //   semantics and logging explicit.
         match code {
             KafkaErrorCode::OFFSET_OUT_OF_RANGE => {
                 warn!("OFFSET_OUT_OF_RANGE for {topic}/{partition}; applying auto.offset.reset");
@@ -784,25 +802,26 @@ impl Fetcher {
                 // The group coordinator drives the rejoin; retry later.
                 PartitionErrorAction::Retry
             }
-            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
-            | KafkaErrorCode::LEADER_NOT_AVAILABLE
-            | KafkaErrorCode::NOT_LEADER_OR_FOLLOWER
-            | KafkaErrorCode::REPLICA_NOT_AVAILABLE
-            | KafkaErrorCode::FENCED_LEADER_EPOCH
-            | KafkaErrorCode::UNKNOWN_LEADER_EPOCH
-            | KafkaErrorCode::UNKNOWN_TOPIC_ID
-            | KafkaErrorCode::INCONSISTENT_TOPIC_ID
-            | KafkaErrorCode::KAFKA_STORAGE_ERROR
-            | KafkaErrorCode::REQUEST_TIMED_OUT
-            | KafkaErrorCode::NETWORK_EXCEPTION => {
-                debug!(
-                    "Recoverable fetch error {code} for {topic}/{partition}; refreshing metadata"
-                );
-                let _ = self.refresh_metadata_debounced().await;
-                PartitionErrorAction::Retry
+            _ if !KafkaError::broker_code_is_retryable(code) => {
+                // Authorization, invalid/unsupported requests and other
+                // terminal broker codes: surface the structured broker error
+                // to the next poll instead of retrying forever.
+                warn!("Terminal fetch error {code} for {topic}/{partition}; reporting to poll");
+                self.report_error(fetch_error(topic, partition, code));
+                PartitionErrorAction::Terminal
             }
-            other => {
-                warn!("Fetch error for {topic}/{partition}: {other}; retrying after backoff");
+            _ => {
+                // The code is retryable under the central policy. A metadata
+                // refresh is a context-specific supplement for stale-leader
+                // codes only.
+                if KafkaError::broker_code_needs_metadata_refresh(code) {
+                    debug!(
+                        "Recoverable fetch error {code} for {topic}/{partition}; refreshing metadata"
+                    );
+                    let _ = self.refresh_metadata_debounced().await;
+                } else {
+                    warn!("Fetch error for {topic}/{partition}: {code}; retrying after backoff");
+                }
                 PartitionErrorAction::Retry
             }
         }
@@ -983,42 +1002,30 @@ fn fetch_partition(partition: i32, offset: i64, partition_max_bytes: i32) -> Fet
 // Fetch error classification
 // ===========================================================================
 
-/// Whether a fetch error code will not fix itself by retrying.
-///
-/// These are authorization failures, malformed/unsupported requests and
-/// invalid topics/versions: retrying in a loop only burns broker resources, so
-/// the error is surfaced to the next `poll()` instead.
-pub(crate) fn is_terminal_fetch_error(code: KafkaErrorCode) -> bool {
-    matches!(
+// Fetch error classification lives in the central policy
+// [`KafkaError::broker_code_is_retryable`]: a fetch error code is retryable iff
+// that policy says so (protocol-retriable codes, UNKNOWN_SERVER_ERROR, and the
+// consumer-context REBALANCE_IN_PROGRESS exception handled in
+// `handle_partition_error`). Terminal codes are therefore not listed here.
+
+/// Build the structured broker error surfaced to `poll()` for a terminal
+/// partition-level fetch error.
+fn fetch_error(topic: &str, partition: i32, code: KafkaErrorCode) -> KafkaError {
+    KafkaError::broker(
+        format!("fetch({topic}/{partition})"),
         code,
-        KafkaErrorCode::INVALID_FETCH_SIZE
-            | KafkaErrorCode::INVALID_TOPIC_EXCEPTION
-            | KafkaErrorCode::TOPIC_AUTHORIZATION_FAILED
-            | KafkaErrorCode::GROUP_AUTHORIZATION_FAILED
-            | KafkaErrorCode::CLUSTER_AUTHORIZATION_FAILED
-            | KafkaErrorCode::UNSUPPORTED_VERSION
-            | KafkaErrorCode::INVALID_REQUEST
-            | KafkaErrorCode::UNSUPPORTED_FOR_MESSAGE_FORMAT
-            | KafkaErrorCode::TRANSACTIONAL_ID_AUTHORIZATION_FAILED
-            | KafkaErrorCode::SECURITY_DISABLED
-            | KafkaErrorCode::SASL_AUTHENTICATION_FAILED
-            | KafkaErrorCode::DELEGATION_TOKEN_AUTHORIZATION_FAILED
-            | KafkaErrorCode::UNSUPPORTED_COMPRESSION_TYPE
+        "terminal fetch error; not retried",
     )
 }
 
-/// Build the error surfaced to `poll()` for a terminal partition-level error.
-fn fetch_error(topic: &str, partition: i32, code: KafkaErrorCode) -> KafkaError {
-    KafkaError::Protocol(format!(
-        "Fetch failed for {topic}/{partition}: {code} (terminal, not retried)"
-    ))
-}
-
-/// Build the error surfaced to `poll()` for a terminal top-level error.
+/// Build the structured broker error surfaced to `poll()` for a terminal
+/// top-level fetch error.
 fn top_level_fetch_error(code: KafkaErrorCode) -> KafkaError {
-    KafkaError::Protocol(format!(
-        "Fetch failed at broker level: {code} (terminal, not retried)"
-    ))
+    KafkaError::broker(
+        "fetch",
+        code,
+        "terminal broker-level fetch error; not retried",
+    )
 }
 
 // ===========================================================================
@@ -1170,29 +1177,39 @@ mod tests {
     }
 
     #[test]
-    fn terminal_fetch_errors_are_classified() {
-        assert!(is_terminal_fetch_error(
-            KafkaErrorCode::TOPIC_AUTHORIZATION_FAILED
-        ));
-        assert!(is_terminal_fetch_error(
-            KafkaErrorCode::GROUP_AUTHORIZATION_FAILED
-        ));
-        assert!(is_terminal_fetch_error(
-            KafkaErrorCode::INVALID_TOPIC_EXCEPTION
-        ));
-        assert!(is_terminal_fetch_error(KafkaErrorCode::UNSUPPORTED_VERSION));
-        assert!(is_terminal_fetch_error(KafkaErrorCode::INVALID_REQUEST));
-        assert!(is_terminal_fetch_error(KafkaErrorCode::INVALID_FETCH_SIZE));
-        assert!(is_terminal_fetch_error(
-            KafkaErrorCode::UNSUPPORTED_COMPRESSION_TYPE
-        ));
+    fn terminal_fetch_errors_follow_the_central_policy() {
+        // Authorization, malformed/unsupported requests and invalid
+        // topics/versions are terminal under the central broker-code policy
+        // and are surfaced to the next poll as structured broker errors.
+        for code in [
+            KafkaErrorCode::INVALID_FETCH_SIZE,
+            KafkaErrorCode::INVALID_TOPIC_EXCEPTION,
+            KafkaErrorCode::TOPIC_AUTHORIZATION_FAILED,
+            KafkaErrorCode::GROUP_AUTHORIZATION_FAILED,
+            KafkaErrorCode::CLUSTER_AUTHORIZATION_FAILED,
+            KafkaErrorCode::UNSUPPORTED_VERSION,
+            KafkaErrorCode::INVALID_REQUEST,
+            KafkaErrorCode::UNSUPPORTED_FOR_MESSAGE_FORMAT,
+            KafkaErrorCode::TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
+            KafkaErrorCode::SECURITY_DISABLED,
+            KafkaErrorCode::SASL_AUTHENTICATION_FAILED,
+            KafkaErrorCode::DELEGATION_TOKEN_AUTHORIZATION_FAILED,
+            KafkaErrorCode::UNSUPPORTED_COMPRESSION_TYPE,
+        ] {
+            assert!(
+                !KafkaError::broker_code_is_retryable(code),
+                "{code} must be terminal under the central policy"
+            );
+            let error = fetch_error("t", 3, code);
+            assert_eq!(error.broker_code(), Some(code));
+            assert!(error.is_terminal(), "{error:?}");
+            assert_eq!(error.layer(), crate::error::ErrorLayer::Broker);
+        }
     }
 
     #[test]
-    fn transient_fetch_errors_are_not_terminal() {
+    fn transient_fetch_errors_use_the_central_policy() {
         for code in [
-            KafkaErrorCode::NONE,
-            KafkaErrorCode::OFFSET_OUT_OF_RANGE,
             KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
             KafkaErrorCode::LEADER_NOT_AVAILABLE,
             KafkaErrorCode::NOT_LEADER_OR_FOLLOWER,
@@ -1200,18 +1217,34 @@ mod tests {
             KafkaErrorCode::REQUEST_TIMED_OUT,
             KafkaErrorCode::NETWORK_EXCEPTION,
             KafkaErrorCode::KAFKA_STORAGE_ERROR,
-            KafkaErrorCode::REBALANCE_IN_PROGRESS,
             KafkaErrorCode::UNKNOWN_TOPIC_ID,
             KafkaErrorCode::INCONSISTENT_TOPIC_ID,
             KafkaErrorCode::FETCH_SESSION_ID_NOT_FOUND,
             KafkaErrorCode::INVALID_FETCH_SESSION_EPOCH,
             KafkaErrorCode::CORRUPT_MESSAGE,
+            KafkaErrorCode::from_i16(-1),
         ] {
             assert!(
-                !is_terminal_fetch_error(code),
+                KafkaError::broker_code_is_retryable(code),
                 "{code} should be retried, not reported as terminal"
             );
         }
+    }
+
+    #[test]
+    fn fetch_consumer_context_cases_are_explicit() {
+        // OFFSET_OUT_OF_RANGE is not retryable under the central policy: the
+        // fetch pipeline performs the auto.offset.reset handling instead of
+        // surfacing a terminal error.
+        assert!(!KafkaError::broker_code_is_retryable(
+            KafkaErrorCode::OFFSET_OUT_OF_RANGE
+        ));
+        // REBALANCE_IN_PROGRESS is retryable under the central policy (the
+        // client must rejoin, after which polling can make progress); the
+        // explicit fetcher arm keeps the rejoin-wait semantics visible.
+        assert!(KafkaError::broker_code_is_retryable(
+            KafkaErrorCode::REBALANCE_IN_PROGRESS
+        ));
     }
 
     #[test]
@@ -1220,7 +1253,9 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("t/3"), "topic/partition in error: {text}");
         assert!(text.contains("TOPIC_AUTHORIZATION_FAILED"), "{text}");
+        assert!(text.contains("fetch(t/3)"), "{text}");
         let error = top_level_fetch_error(KafkaErrorCode::UNSUPPORTED_VERSION);
         assert!(error.to_string().contains("UNSUPPORTED_VERSION"));
+        assert!(error.to_string().contains("'fetch'"));
     }
 }

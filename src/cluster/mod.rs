@@ -161,9 +161,11 @@ impl ClusterClient {
 
     /// Send request to specific broker
     ///
-    /// On `CorrelationIdMismatch` or `Protocol` decode errors, force-closes
-    /// the broken connection and retries once. Marks broker as unhealthy on
-    /// other failures.
+    /// On connection-corruption errors ([`KafkaError::is_connection_corrupted`]:
+    /// correlation-id mismatch or protocol framing corruption), force-closes
+    /// the broken connection and retries once on a fresh connection. Marks the
+    /// broker as unhealthy on other failures. Decode/validation failures are
+    /// terminal and are not retried here.
     pub(crate) async fn send_to_broker<Req, Resp>(
         &self,
         broker_addr: SocketAddr,
@@ -178,10 +180,9 @@ impl ClusterClient {
 
         match result {
             Ok(resp) => Ok(resp),
-            Err(e @ KafkaError::CorrelationIdMismatch { .. })
-            | Err(e @ KafkaError::Protocol(_)) => {
+            Err(e) if e.is_connection_corrupted() => {
                 warn!(
-                    "Broker {} returned protocol error ({}), force-closing connection",
+                    "Broker {} returned protocol-corruption error ({}), force-closing connection",
                     broker_addr, e
                 );
                 self.broker_manager.mark_unhealthy(broker_addr);
@@ -276,9 +277,11 @@ impl ClusterClient {
         if let Some((addr, handle)) = self.broker_manager.get_any_healthy_broker() {
             match handle.send_request(request).await {
                 Ok(resp) => return Ok(resp),
-                Err(e @ KafkaError::CorrelationIdMismatch { .. })
-                | Err(e @ KafkaError::Protocol(_)) => {
-                    warn!("Broker {} protocol error ({}), force-closing", addr, e);
+                Err(e) if e.is_connection_corrupted() => {
+                    warn!(
+                        "Broker {} protocol-corruption error ({}), force-closing",
+                        addr, e
+                    );
                     self.broker_manager.mark_unhealthy(addr);
                     self.broker_manager.force_close_connection(addr).await;
                     errors.push(crate::error::BrokerConnError {
@@ -321,10 +324,9 @@ impl ClusterClient {
             };
             match handle.send_request(request).await {
                 Ok(resp) => return Ok(resp),
-                Err(e @ KafkaError::CorrelationIdMismatch { .. })
-                | Err(e @ KafkaError::Protocol(_)) => {
+                Err(e) if e.is_connection_corrupted() => {
                     warn!(
-                        "Broker {} api_key {} protocol error ({}), force-closing",
+                        "Broker {} api_key {} protocol-corruption error ({}), force-closing",
                         addr,
                         request.api_key(),
                         e
@@ -352,9 +354,9 @@ impl ClusterClient {
             }
         }
 
-        Err(KafkaError::NoBrokerAvailable(crate::error::BrokerErrors(
-            errors,
-        )))
+        Err(KafkaError::NoBrokerAvailable(
+            crate::error::BrokerConnErrors(errors),
+        ))
     }
 
     /// Query a broker configuration value (e.g. "max.message.bytes").

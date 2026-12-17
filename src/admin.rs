@@ -16,7 +16,7 @@
 //! others. Those methods do not convert a per-resource broker error into an
 //! `Err`; inspect each item's `error_code` (or, for group offsets, the
 //! [`GroupOffsets::errors`] list). Single-resource operations return the
-//! broker error as `Err` ([`KafkaError::AdminError`] or a dedicated variant).
+//! broker error as `Err` ([`KafkaError::BrokerError`] or a dedicated variant).
 //! Cluster-wide listings whose per-broker failures are expected return an
 //! error list alongside the partial result ([`GroupList::errors`]).
 //!
@@ -110,6 +110,19 @@
 //!   (`COORDINATOR_LOAD_IN_PROGRESS`, `COORDINATOR_NOT_AVAILABLE`,
 //!   `NOT_COORDINATOR`, ...) are retried with backoff.
 //!
+//! # Breaking changes in 0.11
+//!
+//! - `KafkaError::AdminError` was unified into the generic broker-layer
+//!   [`KafkaError::BrokerError`] `{ operation, code, message }`; the fields and
+//!   semantics are unchanged (see [`KafkaError`] for the layered error model
+//!   and the central retryability policy).
+//! - A malformed `OffsetFetch` response (missing group/topic) is now a
+//!   structured [`KafkaError::Protocol`] failure carrying
+//!   [`crate::ProtocolFailureKind::InvalidData`] instead of a bare string.
+//! - Transport failures keep their structured I/O kind and source chain
+//!   ([`KafkaError::Io`] / [`KafkaError::TlsError`]); coordinator DNS failures
+//!   are [`KafkaError::Io`] with context rather than a string-formatted error.
+//!
 //! # Example
 //!
 //! ```ignore
@@ -141,7 +154,10 @@ use futures::future::join_all;
 use tokio::net;
 
 use crate::cluster::ClusterClient;
-use crate::error::{BrokerConnError, BrokerErrors, KafkaError, KafkaErrorCode, Result};
+use crate::error::{
+    BrokerConnError, BrokerConnErrors, KafkaError, KafkaErrorCode, ProtocolFailureKind, Result,
+    UNKNOWN_SERVER_ERROR,
+};
 
 use crate::protocol::alter_configs_request::{
     AlterConfigsRequest, AlterConfigsResource, AlterableConfig,
@@ -332,7 +348,7 @@ pub struct AdminGroupMember {
 /// A broker that failed to answer a cluster-wide admin query.
 ///
 /// Used by [`GroupList::errors`]; the original error (transport error or
-/// broker-reported [`KafkaError::AdminError`]) is preserved together with the
+/// broker-reported [`KafkaError::BrokerError`]) is preserved together with the
 /// broker address.
 #[derive(Debug, Clone)]
 pub struct AdminBrokerError {
@@ -1136,7 +1152,7 @@ impl AdminClient {
 
         let addrs: Vec<SocketAddr> = self.cluster.all_broker_addresses();
         if addrs.is_empty() {
-            return Err(KafkaError::AdminError {
+            return Err(KafkaError::BrokerError {
                 operation: "list_groups".to_string(),
                 code: KafkaErrorCode::BROKER_NOT_AVAILABLE,
                 message: "cluster metadata contains no broker addresses".to_string(),
@@ -1168,7 +1184,7 @@ impl AdminClient {
                         tracing::warn!(%addr, %code, "ListGroups failed on broker");
                         errors.push(AdminBrokerError {
                             addr: addr.to_string(),
-                            error: KafkaError::AdminError {
+                            error: KafkaError::BrokerError {
                                 operation: "list_groups".to_string(),
                                 code,
                                 message: format!("broker {addr} rejected ListGroups"),
@@ -1198,7 +1214,7 @@ impl AdminClient {
 
         // If every broker failed there is no trustworthy listing at all.
         if errors.len() == addrs.len() && groups.is_empty() {
-            return Err(KafkaError::NoBrokerAvailable(BrokerErrors(
+            return Err(KafkaError::NoBrokerAvailable(BrokerConnErrors(
                 errors
                     .into_iter()
                     .map(|failure| BrokerConnError {
@@ -1384,7 +1400,7 @@ impl AdminClient {
     /// `NON_EMPTY_GROUP`) is returned as [`KafkaError::GroupError`] with the
     /// original code; a transport error is returned unchanged after a
     /// best-effort metadata refresh. If the response omits the group,
-    /// [`KafkaError::AdminError`] with `UNKNOWN_SERVER_ERROR` is returned.
+    /// [`KafkaError::BrokerError`] with `UNKNOWN_SERVER_ERROR` is returned.
     ///
     /// # Example
     ///
@@ -1413,7 +1429,7 @@ impl AdminClient {
         if matched {
             Ok(())
         } else {
-            Err(KafkaError::AdminError {
+            Err(KafkaError::BrokerError {
                 operation: format!("delete_group({group_id})"),
                 code: UNKNOWN_SERVER_ERROR,
                 message: "DeleteGroups response omitted the requested group".to_string(),
@@ -1557,12 +1573,14 @@ impl AdminClient {
 
     /// Resolve the socket address of a consumer group's coordinator.
     ///
-    /// `FindCoordinator` is retried for broker-reported retryable codes
-    /// (`COORDINATOR_NOT_AVAILABLE`, `COORDINATOR_LOAD_IN_PROGRESS`, ...),
-    /// which is common while `__consumer_offsets` is being created or
-    /// reassigned. A non-retryable broker error is returned as
-    /// [`KafkaError::GroupError`] with its original error code; transport
-    /// errors are propagated unchanged.
+    /// `FindCoordinator` is retried for broker-reported retryable codes per the
+    /// central policy ([`KafkaError::broker_code_is_retryable`]:
+    /// `COORDINATOR_NOT_AVAILABLE`, `COORDINATOR_LOAD_IN_PROGRESS`,
+    /// `UNKNOWN_SERVER_ERROR`, ...), which is common while
+    /// `__consumer_offsets` is being created or reassigned. A non-retryable
+    /// broker error is returned as [`KafkaError::GroupError`] with its original
+    /// error code; transport errors are propagated unchanged (with their
+    /// structured I/O kind/source, e.g. from coordinator DNS resolution).
     async fn find_group_coordinator(&self, group_id: &str) -> Result<SocketAddr> {
         let request = FindCoordinatorRequest {
             key: group_id.to_string(),
@@ -1587,9 +1605,10 @@ impl AdminClient {
                 return net::lookup_host(format!("{host}:{port}"))
                     .await
                     .map_err(|e| {
-                        KafkaError::Io(format!(
-                            "failed to resolve group coordinator {host}:{port}: {e}"
-                        ))
+                        KafkaError::io_context(
+                            format!("failed to resolve group coordinator {host}:{port}"),
+                            e,
+                        )
                     })?
                     .next()
                     .ok_or_else(|| KafkaError::GroupError {
@@ -1599,7 +1618,9 @@ impl AdminClient {
             }
 
             last_code = error;
-            if !error.is_retriable() || attempt == MAX_ATTEMPTS {
+            // Central broker-code retry policy: protocol-retriable coordinator
+            // codes, UNKNOWN_SERVER_ERROR(-1) and REBALANCE_IN_PROGRESS.
+            if !KafkaError::broker_code_is_retryable(error) || attempt == MAX_ATTEMPTS {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1631,7 +1652,7 @@ impl AdminClient {
             Ok(()) => self
                 .cached_controller_addr()
                 .await
-                .ok_or_else(|| KafkaError::AdminError {
+                .ok_or_else(|| KafkaError::BrokerError {
                     operation: "find_controller".to_string(),
                     code: KafkaErrorCode::UNKNOWN_CONTROLLER_ID,
                     message: "controller broker is missing from refreshed cluster metadata"
@@ -1735,7 +1756,7 @@ impl AdminClient {
     /// Resolve the high-watermark (log-end offset) of a single partition via a
     /// `ListOffsets` request (timestamp `-1`, meaning latest).
     ///
-    /// Returns the leader's broker error (as [`KafkaError::AdminError`]) or
+    /// Returns the leader's broker error (as [`KafkaError::BrokerError`]) or
     /// [`KafkaError::PartitionNotFound`] when the leader is unknown, so the
     /// caller can surface why the high-watermark is unavailable.
     async fn fetch_log_end_offset(&self, topic: &str, partition: i32) -> Result<i64> {
@@ -1768,7 +1789,7 @@ impl AdminClient {
                 && let Some(p) = t.partitions.iter().find(|p| p.partition_index == partition)
             {
                 if p.error_code != 0 {
-                    return Err(KafkaError::AdminError {
+                    return Err(KafkaError::BrokerError {
                         operation: format!("list_offsets({topic})"),
                         code: KafkaErrorCode::from_i16(p.error_code),
                         message: format!(
@@ -1957,8 +1978,8 @@ impl AdminClient {
     ///     be queried (transport error) or returned an unusable response
     ///     (non-zero resource error code / empty `results`), and no broker
     ///     exposed a value; each failure is listed in
-    ///     [`KafkaError::NoBrokerAvailable`]'s `BrokerErrors` with its address;
-    ///   - [`KafkaError::AdminError`] when no broker is known at all;
+    ///     [`KafkaError::NoBrokerAvailable`]'s `BrokerConnErrors` with its address;
+    ///   - [`KafkaError::BrokerError`] when no broker is known at all;
     ///   - [`KafkaError::InvalidConfiguration`] when the key is present with a
     ///     value that is not a valid `usize` (e.g. a non-numeric config).
     ///
@@ -1976,7 +1997,7 @@ impl AdminClient {
             self.cluster.refresh_metadata().await?;
             brokers = self.cluster.metadata().get_all_brokers().await;
             if brokers.is_empty() {
-                return Err(KafkaError::AdminError {
+                return Err(KafkaError::BrokerError {
                     operation: format!("get_broker_config({key})"),
                     code: KafkaErrorCode::BROKER_NOT_AVAILABLE,
                     message: "cluster metadata contains no brokers".to_string(),
@@ -1996,7 +2017,7 @@ impl AdminClient {
             else {
                 outcomes.push(BrokerConfigOutcome::Failed(BrokerConnError {
                     addr: format!("broker-{}", broker.node_id),
-                    error: KafkaError::AdminError {
+                    error: KafkaError::BrokerError {
                         operation: operation.clone(),
                         code: KafkaErrorCode::BROKER_NOT_AVAILABLE,
                         message: format!(
@@ -2014,7 +2035,7 @@ impl AdminClient {
             // so try the broker ID first and fall back to the empty name.
             let mut outcome = BrokerConfigOutcome::Failed(BrokerConnError {
                 addr: addr.to_string(),
-                error: KafkaError::AdminError {
+                error: KafkaError::BrokerError {
                     operation: operation.clone(),
                     code: UNKNOWN_SERVER_ERROR,
                     message: format!(
@@ -2064,7 +2085,7 @@ impl AdminClient {
                         // try the empty-name fallback once.
                         outcome = BrokerConfigOutcome::Failed(BrokerConnError {
                             addr: addr.to_string(),
-                            error: KafkaError::AdminError {
+                            error: KafkaError::BrokerError {
                                 operation: operation.clone(),
                                 code,
                                 message: format!("broker {}: {message}", broker.node_id),
@@ -2149,7 +2170,7 @@ impl AdminClient {
         };
         let response: DescribeAclsResponse = self.cluster.send_to_any_broker(&request).await?;
         if response.error_code != 0 {
-            return Err(KafkaError::AdminError {
+            return Err(KafkaError::BrokerError {
                 operation: "describe_acls".into(),
                 code: KafkaErrorCode::from_i16(response.error_code),
                 message: response.error_message.unwrap_or_default(),
@@ -2242,7 +2263,7 @@ impl AdminClient {
     /// controller is unknown) and retried once after refreshing metadata only
     /// when **every** resource result reported `NOT_CONTROLLER`. A transport
     /// failure is returned without replaying the request. A broker error for
-    /// the resource is returned as [`KafkaError::AdminError`]; an empty
+    /// the resource is returned as [`KafkaError::BrokerError`]; an empty
     /// response (resource omitted) is reported as `UNKNOWN_SERVER_ERROR`.
     pub async fn alter_configs(
         &self,
@@ -2276,7 +2297,7 @@ impl AdminClient {
         )
         .await?;
         if response.responses.is_empty() {
-            return Err(KafkaError::AdminError {
+            return Err(KafkaError::BrokerError {
                 operation: format!("alter_configs({resource_name})"),
                 code: UNKNOWN_SERVER_ERROR,
                 message: "AlterConfigs response omitted the resource".to_string(),
@@ -2284,7 +2305,7 @@ impl AdminClient {
         }
         for r in response.responses {
             if r.error_code != 0 {
-                return Err(KafkaError::AdminError {
+                return Err(KafkaError::BrokerError {
                     operation: format!("alter_configs({resource_name})"),
                     code: KafkaErrorCode::from_i16(r.error_code),
                     message: r.error_message.unwrap_or_default(),
@@ -2323,7 +2344,7 @@ impl AdminClient {
         };
         let response: DescribeConfigsResponse = self.cluster.send_to_any_broker(&request).await?;
         if response.results.is_empty() {
-            return Err(KafkaError::AdminError {
+            return Err(KafkaError::BrokerError {
                 operation: format!("describe_configs({resource_name})"),
                 code: UNKNOWN_SERVER_ERROR,
                 message: "DescribeConfigs response omitted the resource".to_string(),
@@ -2332,7 +2353,7 @@ impl AdminClient {
         let mut entries = Vec::new();
         for r in response.results {
             if r.error_code != 0 {
-                return Err(KafkaError::AdminError {
+                return Err(KafkaError::BrokerError {
                     operation: format!("describe_configs({resource_name})"),
                     code: KafkaErrorCode::from_i16(r.error_code),
                     message: r.error_message.unwrap_or_default(),
@@ -2543,10 +2564,6 @@ const CONTROLLER_SINGLE_RETRY_MAX_ATTEMPTS: u32 = 2;
 /// Base backoff between `NOT_CONTROLLER` retries; multiplied by the attempt
 /// number (100ms, 200ms, 300ms, ...).
 const CONTROLLER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
-/// Kafka's generic `UNKNOWN_SERVER_ERROR` (`-1`), used for locally detected
-/// anomalies such as a response that omits a requested resource.
-const UNKNOWN_SERVER_ERROR: KafkaErrorCode = KafkaErrorCode::from_i16(-1);
-
 /// Drive a controller-routed mutation with bounded, safe retries.
 ///
 /// `send` performs exactly one attempt against the target broker current for
@@ -2564,7 +2581,9 @@ const UNKNOWN_SERVER_ERROR: KafkaErrorCode = KafkaErrorCode::from_i16(-1);
 /// That is the only case in which a retry is safe: the addressed broker was
 /// not the controller and rejected the whole request without applying any
 /// item. Mixed responses are never retried because some items may have been
-/// applied. Before each retry, `refresh_metadata` updates routing state; a
+/// applied. This is a deliberate admin-specific refinement of the central
+/// policy (which classifies `NOT_CONTROLLER` as retryable): replaying a
+/// mutation must also prove that *no* item was applied. Before each retry, `refresh_metadata` updates routing state; a
 /// refresh failure is returned to the caller (the operation is known not to
 /// have been applied, and the routing error explains why it could not be
 /// retried).
@@ -2908,9 +2927,10 @@ fn extract_group_offset_entries(
         // it as "no committed offsets" would silently reset the group's
         // positions.
         if !matched_group {
-            return Err(KafkaError::Protocol(format!(
-                "OffsetFetch v8+ response did not contain group '{group_id}'"
-            )));
+            return Err(KafkaError::protocol_kind(
+                ProtocolFailureKind::InvalidData,
+                format!("OffsetFetch v8+ response did not contain group '{group_id}'"),
+            ));
         }
     } else {
         // Protocol version 0-7 — flat topic list. An empty list is a valid
@@ -2999,17 +3019,22 @@ fn map_offset_commit_response(
 
 /// Kafka error code used in per-partition/per-group results when an operation
 /// failed before a broker could report an error code.
+///
+/// Uses the central classification: a broker-reported code is forwarded
+/// as-is ([`KafkaError::broker_code`]); timeouts map to `REQUEST_TIMED_OUT`,
+/// other connection errors ([`KafkaError::is_connection_error`]) map to
+/// `NETWORK_EXCEPTION`, and anything else to `UNKNOWN_SERVER_ERROR`.
 fn transport_failure_code(error: &KafkaError) -> KafkaErrorCode {
-    match error {
-        KafkaError::RequestTimeout => KafkaErrorCode::REQUEST_TIMED_OUT,
-        KafkaError::ConnectionClosed
-        | KafkaError::Io(_)
-        | KafkaError::NoBrokerAvailable(_)
-        | KafkaError::NoBootstrapBrokerAvailable(_) => KafkaErrorCode::NETWORK_EXCEPTION,
-        KafkaError::AdminError { code, .. } => *code,
-        KafkaError::GroupError { error, .. } => *error,
-        _ => UNKNOWN_SERVER_ERROR,
+    if let Some(code) = error.broker_code() {
+        return code;
     }
+    if matches!(error, KafkaError::RequestTimeout) {
+        return KafkaErrorCode::REQUEST_TIMED_OUT;
+    }
+    if error.is_connection_error() {
+        return KafkaErrorCode::NETWORK_EXCEPTION;
+    }
+    UNKNOWN_SERVER_ERROR
 }
 
 /// Topic ID carried by a successfully fetched offset entry, if any.
@@ -3465,13 +3490,13 @@ fn merge_broker_config_outcomes(
     }
 
     if !failures.is_empty() {
-        return Err(KafkaError::NoBrokerAvailable(BrokerErrors(failures)));
+        return Err(KafkaError::NoBrokerAvailable(BrokerConnErrors(failures)));
     }
 
     if absent > 0 {
         Ok(None)
     } else {
-        Err(KafkaError::AdminError {
+        Err(KafkaError::BrokerError {
             operation: operation.to_string(),
             code: KafkaErrorCode::BROKER_NOT_AVAILABLE,
             message: "no broker answered the DescribeConfigs query".to_string(),
@@ -3554,7 +3579,7 @@ mod tests {
             |response: &FakeResponse| response.not_controller,
             async || {
                 refreshes.set(refreshes.get() + 1);
-                Err::<(), KafkaError>(KafkaError::NoBrokerAvailable(BrokerErrors(Vec::new())))
+                Err::<(), KafkaError>(KafkaError::NoBrokerAvailable(BrokerConnErrors(Vec::new())))
             },
         )
         .await;
@@ -3839,8 +3864,13 @@ mod tests {
 
         let result = extract_group_offset_entries(&response, "group-a", true);
         match result {
-            Err(KafkaError::Protocol(message)) => {
-                assert!(message.contains("group-a"), "unexpected message: {message}");
+            Err(KafkaError::Protocol(failure)) => {
+                assert_eq!(failure.kind, ProtocolFailureKind::InvalidData);
+                assert!(
+                    failure.message.contains("group-a"),
+                    "unexpected message: {}",
+                    failure.message
+                );
             }
             other => panic!("expected Protocol error, got {other:?}"),
         }
@@ -4009,7 +4039,7 @@ mod tests {
             match partition {
                 0 => Ok(25),
                 1 => Ok(5),
-                _ => Err(KafkaError::AdminError {
+                _ => Err(KafkaError::BrokerError {
                     operation: "list_offsets(orders)".to_string(),
                     code: KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
                     message: "leader unavailable".to_string(),
@@ -4046,7 +4076,7 @@ mod tests {
                 assert_eq!(*partition, 2);
                 assert!(matches!(
                     error,
-                    KafkaError::AdminError { code, .. }
+                    KafkaError::BrokerError { code, .. }
                         if *code == KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
                 ));
             }
@@ -4410,7 +4440,7 @@ mod tests {
         // No outcomes at all is an error, never Ok(None).
         assert!(matches!(
             merge_broker_config_outcomes(Vec::new(), operation),
-            Err(KafkaError::AdminError { .. })
+            Err(KafkaError::BrokerError { .. })
         ));
     }
 
@@ -4432,7 +4462,7 @@ mod tests {
             KafkaErrorCode::GROUP_ID_NOT_FOUND
         );
         assert_eq!(
-            transport_failure_code(&KafkaError::AdminError {
+            transport_failure_code(&KafkaError::BrokerError {
                 operation: "op".to_string(),
                 code: KafkaErrorCode::TOPIC_AUTHORIZATION_FAILED,
                 message: String::new(),

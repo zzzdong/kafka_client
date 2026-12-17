@@ -36,7 +36,7 @@
 //! budget becomes available while continuing to process completions and timer
 //! deadlines, so a full buffer never blocks the actor's own progress. The
 //! budget (`buffer_memory`/`buffer_records`) covers admitted records; a single
-//! send that can never fit fails fast with `KafkaError::DataTooLarge`.
+//! send that can never fit fails fast with `KafkaError::BufferLimitExceeded`.
 //!
 //! # Delivery timeout
 //!
@@ -1918,7 +1918,7 @@ impl Producer {
     ///
     /// The whole batch reserves buffer budget at once: a batch larger than
     /// `buffer_memory` or with more than `buffer_records` records fails with
-    /// [`KafkaError::DataTooLarge`]; otherwise the call waits for space
+    /// [`KafkaError::BufferLimitExceeded`]; otherwise the call waits for space
     /// (backpressure) but does not wait for delivery. The delivery timeout
     /// starts at submission (before buffer-space waiting).
     ///

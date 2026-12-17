@@ -92,9 +92,9 @@ pub struct ProducerConfig {
     ///
     /// `send`/`send_batch` block once this many bytes are outstanding
     /// (backpressure), and a single send whose records do not fit in the
-    /// whole buffer fails with [`KafkaError::DataTooLarge`]. Default: 32 MiB.
+    /// whole buffer fails with [`KafkaError::BufferLimitExceeded`]. Default: 32 MiB.
     ///
-    /// [`KafkaError::DataTooLarge`]: crate::KafkaError::DataTooLarge
+    /// [`KafkaError::BufferLimitExceeded`]: crate::KafkaError::BufferLimitExceeded
     pub buffer_memory: usize,
     /// Hard cap on the number of records buffered *and* in flight.
     ///
@@ -271,9 +271,9 @@ impl ProducerConfig {
     /// Set the hard buffer limit in bytes (default 32 MiB).
     ///
     /// A value of `0` is clamped to `1`; a single `send` whose record does not
-    /// fit in the whole buffer fails with [`KafkaError::DataTooLarge`].
+    /// fit in the whole buffer fails with [`KafkaError::BufferLimitExceeded`].
     ///
-    /// [`KafkaError::DataTooLarge`]: crate::KafkaError::DataTooLarge
+    /// [`KafkaError::BufferLimitExceeded`]: crate::KafkaError::BufferLimitExceeded
     pub fn with_buffer_memory(mut self, buffer_memory: usize) -> Self {
         self.buffer_memory = buffer_memory.max(1);
         self

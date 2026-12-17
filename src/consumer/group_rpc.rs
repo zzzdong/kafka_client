@@ -151,12 +151,15 @@ impl GroupSession {
                         self.coordinator = Some(addr);
                         addr
                     }
-                    Err(_) if attempt + 1 < max_attempts => {
+                    // Coordinator lookup is retried only for retryable
+                    // failures (central classification); a terminal cause
+                    // (authorization, configuration) fails fast.
+                    Err(e) if e.is_retryable() && attempt + 1 < max_attempts => {
                         tokio::time::sleep(backoff).await;
                         backoff = backoff.mul_f32(2.0);
                         continue;
                     }
-                    Err(_) => return Err(KafkaError::NoCoordinator),
+                    Err(e) => return Err(e),
                 },
             };
 
@@ -165,10 +168,15 @@ impl GroupSession {
 
             match response {
                 Ok(resp) => {
+                    // Retryable partition codes come from the central
+                    // broker-code policy. NOT_COORDINATOR additionally
+                    // refreshes the cached coordinator address before the
+                    // retry (context-specific supplement).
                     let has_retriable_error =
                         resp.topics.iter().flat_map(|t| &t.partitions).any(|p| {
-                            let code = KafkaErrorCode::from_i16(p.error_code);
-                            code.is_retriable() || code == KafkaErrorCode::NOT_COORDINATOR
+                            KafkaError::broker_code_is_retryable(KafkaErrorCode::from_i16(
+                                p.error_code,
+                            ))
                         });
                     let not_coordinator = resp
                         .topics
@@ -203,13 +211,16 @@ impl GroupSession {
                     }
                     return Ok(());
                 }
-                Err(KafkaError::ConnectionClosed | KafkaError::Io(_))
-                    if attempt + 1 < max_attempts =>
-                {
+                // Offset commits are value-idempotent, so any retryable
+                // transport/protocol failure (central classification: I/O,
+                // closed connection, timeout, correlation/framing corruption,
+                // ...) is retried within the attempt bound.
+                Err(e) if e.is_retryable() && attempt + 1 < max_attempts => {
                     debug!(
-                        "Commit connection failed (attempt {}/{}), retrying...",
+                        "Commit failed with retryable error (attempt {}/{}): {}; retrying...",
                         attempt + 1,
-                        max_attempts
+                        max_attempts,
+                        e
                     );
                     if let Ok(addr) = find_coordinator_raw(cluster, group_id).await {
                         self.coordinator = Some(addr);
@@ -282,7 +293,12 @@ impl GroupSession {
         };
         let response: crate::protocol::HeartbeatResponse =
             cluster.send_to_broker(coord, &request).await?;
-        map_heartbeat_error(response.error_code, self.generation_id, &self.member_id)
+        map_heartbeat_error(
+            group_id,
+            response.error_code,
+            self.generation_id,
+            &self.member_id,
+        )
     }
 }
 

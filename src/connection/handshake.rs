@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::SequentialConnection;
 use super::versions::NegotiatedVersions;
-use crate::error::{KafkaError, Result};
+use crate::error::{KafkaError, KafkaErrorCode, Result};
 use crate::sasl::scram::{ScramChannelBinding, ScramMechanism};
 use crate::sasl::{SaslCredentials, SaslMechanismType};
 use kafka_client_protocol as protocol;
@@ -32,10 +32,13 @@ impl Handshake {
         let response: protocol::ApiVersionsResponse = conn.send_request(&request).await?;
 
         if response.error_code != 0 {
-            return Err(KafkaError::Protocol(format!(
-                "ApiVersions failed: error {}",
-                response.error_code
-            )));
+            // A broker-reported rejection of the negotiation: broker layer,
+            // preserving the original error code.
+            return Err(KafkaError::broker(
+                "api_versions",
+                KafkaErrorCode::from_i16(response.error_code),
+                "broker rejected the ApiVersions handshake",
+            ));
         }
 
         let mut negotiated = NegotiatedVersions::new();

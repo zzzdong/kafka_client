@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::cluster::ClusterClient;
 use crate::consumer::config::PartitionAssignmentStrategy;
-use crate::error::{KafkaError, Result};
+use crate::error::{KafkaError, ProtocolFailureKind, Result};
 use crate::protocol::{
     ConsumerProtocolAssignment, FindCoordinatorRequest, FindCoordinatorResponse, JoinGroupResponse,
     ListOffsetsPartition, ListOffsetsRequest, ListOffsetsTopic, OffsetFetchRequest,
@@ -26,22 +26,40 @@ pub(crate) async fn find_coordinator_raw(
         coordinator_keys: vec![group_id.to_string()],
     };
     let response: FindCoordinatorResponse = cluster.send_to_any_broker(&request).await?;
-    if response.error_code != 0 {
-        return Err(KafkaError::NoCoordinator);
+    // A broker-reported rejection keeps its error code (and therefore its
+    // central retry classification) in a `GroupError`; only address-resolution
+    // failures map to the transport-level `NoCoordinator`.
+    let top_code = KafkaErrorCode::from_i16(response.error_code);
+    let coordinator_code = response
+        .coordinators
+        .first()
+        .map(|c| KafkaErrorCode::from_i16(c.error_code));
+    let error_code = if !top_code.is_ok() {
+        top_code
+    } else {
+        coordinator_code.unwrap_or(KafkaErrorCode::NONE)
+    };
+    if !error_code.is_ok() {
+        return Err(KafkaError::GroupError {
+            group_id: group_id.to_string(),
+            error: error_code,
+        });
     }
     let (host, port) = if !response.host.is_empty() {
         (response.host.clone(), response.port)
     } else if let Some(coord) = response.coordinators.first() {
-        if coord.error_code != 0 {
-            return Err(KafkaError::NoCoordinator);
-        }
         (coord.host.clone(), coord.port)
     } else {
         return Err(KafkaError::NoCoordinator);
     };
     format!("{}:{}", host, port)
         .to_socket_addrs()
-        .map_err(|_| KafkaError::NoCoordinator)?
+        .map_err(|e| {
+            KafkaError::io_context(
+                format!("failed to resolve group coordinator {host}:{port}"),
+                e,
+            )
+        })?
         .next()
         .ok_or(KafkaError::NoCoordinator)
 }
@@ -431,9 +449,10 @@ pub(crate) async fn fetch_committed_offsets_raw(
     // A v8+ response that does not mention the requested group is malformed;
     // treating it as "no offsets" would reset the whole assignment.
     if !response.groups.is_empty() {
-        return Err(KafkaError::Protocol(format!(
-            "OffsetFetch response did not contain group '{group_id}'"
-        )));
+        return Err(KafkaError::protocol_kind(
+            ProtocolFailureKind::InvalidData,
+            format!("OffsetFetch response did not contain group '{group_id}'"),
+        ));
     }
 
     // Legacy (OffsetFetch < v8) response.
@@ -445,8 +464,9 @@ pub(crate) async fn fetch_committed_offsets_raw(
     }
     for t in &response.topics {
         if t.name.is_empty() {
-            return Err(KafkaError::Protocol(
-                "OffsetFetch response contained an empty topic name".to_string(),
+            return Err(KafkaError::protocol_kind(
+                ProtocolFailureKind::InvalidData,
+                "OffsetFetch response contained an empty topic name",
             ));
         }
         let entry = result.entry(t.name.clone()).or_default();
@@ -570,8 +590,9 @@ async fn resolve_offset_topic_name(
         return Ok(topic.name.clone());
     }
     if topic.topic_id.is_nil() {
-        return Err(KafkaError::Protocol(
-            "OffsetFetch response topic has neither a name nor a topic id".to_string(),
+        return Err(KafkaError::protocol_kind(
+            ProtocolFailureKind::InvalidData,
+            "OffsetFetch response topic has neither a name nor a topic id",
         ));
     }
     if let Some(name) = cluster
@@ -588,14 +609,24 @@ async fn resolve_offset_topic_name(
         .get_topic_name_by_id(topic.topic_id)
         .await
         .ok_or_else(|| {
-            KafkaError::Protocol(format!(
-                "OffsetFetch response referenced unknown topic id {}",
-                topic.topic_id
-            ))
+            KafkaError::protocol_kind(
+                ProtocolFailureKind::InvalidData,
+                format!(
+                    "OffsetFetch response referenced unknown topic id {}",
+                    topic.topic_id
+                ),
+            )
         })
 }
 
+/// Map a `Heartbeat` broker error code to the consumer's typed group state
+/// signal or a structured broker-layer group error.
+///
+/// `REBALANCE_IN_PROGRESS`, `ILLEGAL_GENERATION` and `UNKNOWN_MEMBER_ID` have
+/// dedicated client-state variants; any other non-zero code keeps its original
+/// broker code in [`KafkaError::GroupError`] with the targeted `group_id`.
 pub(crate) fn map_heartbeat_error(
+    group_id: &str,
     error_code: i16,
     generation_id: i32,
     member_id: &str,
@@ -607,7 +638,10 @@ pub(crate) fn map_heartbeat_error(
         KafkaErrorCode::UNKNOWN_MEMBER_ID => {
             Err(KafkaError::UnknownMemberId(member_id.to_string()))
         }
-        code => Err(KafkaError::Protocol(format!("Heartbeat failed: {}", code))),
+        code => Err(KafkaError::GroupError {
+            group_id: group_id.to_string(),
+            error: code,
+        }),
     }
 }
 
@@ -635,7 +669,14 @@ pub(crate) async fn list_offset_for(
             for pr in tr.partitions {
                 if pr.partition_index == partition {
                     if pr.error_code != 0 {
-                        break;
+                        // Keep the broker-reported code (and its central
+                        // retryability) instead of collapsing it into a
+                        // generic "offset not found".
+                        return Err(KafkaError::broker(
+                            format!("list_offsets({topic})"),
+                            KafkaErrorCode::from_i16(pr.error_code),
+                            format!("partition {partition} offset lookup was rejected"),
+                        ));
                     }
                     return Ok(pr.offset);
                 }

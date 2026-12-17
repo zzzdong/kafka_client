@@ -448,8 +448,9 @@ impl GroupCoordinator {
                     .get(&m.member_id)
                     .map(|a| {
                         let mut buf = BytesMut::new();
-                        a.encode(&mut buf, 0)
-                            .map_err(|e| KafkaError::Protocol(e.to_string()))?;
+                        a.encode(&mut buf, 0).map_err(|e| {
+                            KafkaError::protocol_error("encoding ConsumerProtocolAssignment", e)
+                        })?;
                         Ok::<_, KafkaError>(buf.freeze())
                     })
                     .unwrap_or(Ok(Bytes::new()))?;
@@ -473,15 +474,17 @@ impl GroupCoordinator {
             self.cluster.send_to_broker(coord, &sync_request).await?;
 
         if sync_response.error_code != 0 {
-            return Err(KafkaError::Protocol(format!(
-                "SyncGroup error: {}",
-                sync_response.error_code
-            )));
+            // Broker-reported rejection: keep the original code and the
+            // targeted group id in the broker-layer error.
+            return Err(KafkaError::GroupError {
+                group_id: group_id.to_string(),
+                error: KafkaErrorCode::from_i16(sync_response.error_code),
+            });
         }
 
         let mut buf_data = sync_response.assignment;
         let assignment_result = ConsumerProtocolAssignment::decode(&mut buf_data, 0)
-            .map_err(|e| KafkaError::Protocol(e.to_string()))?;
+            .map_err(|e| KafkaError::protocol_error("decoding ConsumerProtocolAssignment", e))?;
         let mut partitions: HashMap<String, Vec<i32>> = HashMap::new();
         for tp in assignment_result.assigned_partitions {
             partitions
@@ -516,7 +519,7 @@ impl GroupCoordinator {
         match response {
             Ok(r) => {
                 if let Err(e) =
-                    map_heartbeat_error(r.error_code, self.generation_id, &self.member_id)
+                    map_heartbeat_error(group_id, r.error_code, self.generation_id, &self.member_id)
                 {
                     match &e {
                         KafkaError::RebalanceRequired => {

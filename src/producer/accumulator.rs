@@ -26,7 +26,7 @@ use tokio::time::Instant;
 use tokio::sync::oneshot;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::error::{KafkaError, Result};
+use crate::error::{BufferResource, KafkaError, Result};
 
 use super::retry::delivery_deadline;
 use super::{ProducerRecord, RecordMetadata};
@@ -116,7 +116,7 @@ impl BufferBudget {
     /// Check whether a group can ever fit in the budget.
     ///
     /// Used at command submission so an oversized `send`/`send_batch` fails
-    /// fast with [`KafkaError::DataTooLarge`] instead of being queued as a
+    /// fast with [`KafkaError::BufferLimitExceeded`] instead of being queued as a
     /// pending admission that can never be admitted.
     pub(crate) fn check_fits(&self, bytes: usize, records: usize) -> Result<()> {
         self.validate(bytes, records)
@@ -124,7 +124,7 @@ impl BufferBudget {
 
     /// Try to reserve `bytes` and `records` without waiting.
     ///
-    /// Returns [`KafkaError::DataTooLarge`] when the group can never fit in
+    /// Returns [`KafkaError::BufferLimitExceeded`] when the group can never fit in
     /// the budget (so callers fail fast instead of blocking forever), and
     /// [`ReserveOutcome::Full`] when it would fit but the buffer is currently
     /// occupied by other records.
@@ -180,15 +180,17 @@ impl BufferBudget {
 
     fn validate(&self, bytes: usize, records: usize) -> Result<()> {
         if bytes > self.max_bytes {
-            return Err(KafkaError::DataTooLarge {
-                max: self.max_bytes,
-                actual: bytes,
+            return Err(KafkaError::BufferLimitExceeded {
+                resource: BufferResource::Memory,
+                limit: self.max_bytes,
+                requested: bytes,
             });
         }
         if records > self.max_records {
-            return Err(KafkaError::DataTooLarge {
-                max: self.max_records,
-                actual: records,
+            return Err(KafkaError::BufferLimitExceeded {
+                resource: BufferResource::Records,
+                limit: self.max_records,
+                requested: records,
             });
         }
         Ok(())
@@ -524,14 +526,19 @@ mod tests {
         let budget = BufferBudget::new(100, 5);
         assert!(matches!(
             budget.try_reserve(101, 1),
-            Err(KafkaError::DataTooLarge {
-                max: 100,
-                actual: 101
+            Err(KafkaError::BufferLimitExceeded {
+                resource: BufferResource::Memory,
+                limit: 100,
+                requested: 101
             })
         ));
         assert!(matches!(
             budget.try_reserve(10, 6),
-            Err(KafkaError::DataTooLarge { max: 5, actual: 6 })
+            Err(KafkaError::BufferLimitExceeded {
+                resource: BufferResource::Records,
+                limit: 5,
+                requested: 6
+            })
         ));
         assert!(matches!(
             budget.try_reserve(100, 5).unwrap(),

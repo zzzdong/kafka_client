@@ -83,7 +83,10 @@ impl KafkaFramed {
     ///
     /// # Errors
     ///
-    /// - [`KafkaError::Io`] — the underlying write/flush failed.
+    /// - [`KafkaError::Io`] — the underlying write/flush or frame encoding
+    ///   failed; the [`std::io::ErrorKind`], message and source chain are
+    ///   preserved (an oversized frame is `InvalidData` and terminal, a socket
+    ///   reset is retryable).
     pub async fn send_frame(&mut self, data: Bytes) -> Result<()> {
         self.inner.send(KafkaFrame::new(data)).await?;
         self.inner.flush().await?;
@@ -113,6 +116,10 @@ impl KafkaFramed {
     ///
     /// - [`KafkaError::ConnectionClosed`](KafkaError#variant.ConnectionClosed) —
     ///   the stream is gone.
+    /// - [`KafkaError::Io`] — the socket read failed, or the codec rejected the
+    ///   frame (for example a negative/oversized length prefix, which is
+    ///   `InvalidData` and terminal); the structured I/O kind and source chain
+    ///   are preserved.
     pub async fn recv_frame(&mut self) -> Result<Bytes> {
         let frame = self
             .inner

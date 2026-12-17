@@ -85,16 +85,27 @@ enum StreamAction {
 
 /// Classify a poll error for `ConsumerStream`.
 ///
-/// Recoverable conditions keep the stream alive: an empty/reset poll is not
-/// EOF, and a `RebalanceRequired` or `NoOffsetStored` error must not silently
-/// terminate the stream. Only unrecoverable errors end it.
+/// The stream follows the central [`KafkaError::is_retryable`] policy:
+/// retryable errors back off briefly and keep the stream alive; terminal errors
+/// (authentication/authorization, invalid configuration, protocol decode,
+/// non-retriable broker rejections, ...) end it. Two documented
+/// context-specific refinements apply on top of the central policy:
+///
+/// * [`KafkaError::RebalanceRequired`] retries immediately (the coordinator is
+///   already rejoining; a rebalance is not an error for the stream);
+/// * [`KafkaError::NoOffsetStored`] waits briefly instead of ending the stream,
+///   because `auto.offset.reset = none` must not look like EOF (a concurrent
+///   seek/commit can still give the partition a position);
+/// * [`KafkaError::ConnectionClosed`] ends the stream: at the consumer facade
+///   this variant means the background consumer task has terminated, not that
+///   a broker socket dropped (broker disconnects surface as retryable
+///   fetch/group errors inside the task).
 fn stream_error_action(error: &KafkaError) -> StreamAction {
     match error {
         KafkaError::RebalanceRequired => StreamAction::Retry,
         KafkaError::NoOffsetStored => StreamAction::RetryAfter(Duration::from_millis(200)),
-        KafkaError::RequestTimeout | KafkaError::GroupError { .. } => {
-            StreamAction::RetryAfter(Duration::from_millis(50))
-        }
+        KafkaError::ConnectionClosed => StreamAction::End,
+        _ if error.is_retryable() => StreamAction::RetryAfter(Duration::from_millis(50)),
         _ => StreamAction::End,
     }
 }
@@ -105,9 +116,10 @@ fn stream_error_action(error: &KafkaError) -> StreamAction {
 ///
 /// Each record is fetched from the background task individually, so the
 /// committed position advances only for records that were actually yielded.
-/// Transient conditions (`RebalanceRequired`, `NoOffsetStored`, an empty poll)
-/// are retried instead of ending the stream; only unrecoverable errors or a
-/// terminated background task make [`recv`](Self::recv) return `None`.
+/// Retryable errors ([`KafkaError::is_retryable`]), plus the documented
+/// `RebalanceRequired` / `NoOffsetStored` refinements, are retried instead of
+/// ending the stream; terminal errors or a terminated background task make
+/// [`recv`](Self::recv) return `None`.
 pub struct ConsumerStream {
     cmd_tx: mpsc::UnboundedSender<types::ConsumerCommand>,
 }
@@ -471,7 +483,8 @@ impl Consumer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::KafkaErrorCode;
+    use crate::error::{KafkaErrorCode, ProtocolFailureKind};
+    use std::io;
 
     #[test]
     fn stream_keeps_waiting_on_recoverable_errors() {
@@ -488,6 +501,7 @@ mod tests {
             stream_error_action(&KafkaError::RequestTimeout),
             StreamAction::RetryAfter(_)
         ));
+        // Retriable broker codes follow the central policy.
         assert!(matches!(
             stream_error_action(&KafkaError::GroupError {
                 group_id: "g".into(),
@@ -495,19 +509,79 @@ mod tests {
             }),
             StreamAction::RetryAfter(_)
         ));
+        assert!(matches!(
+            stream_error_action(&KafkaError::GroupError {
+                group_id: "g".into(),
+                error: KafkaErrorCode::NOT_COORDINATOR,
+            }),
+            StreamAction::RetryAfter(_)
+        ));
+        // Transient transport failures (connection reset, timeout) keep the
+        // stream alive instead of terminating it.
+        assert!(matches!(
+            stream_error_action(&KafkaError::io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "reset"
+            ))),
+            StreamAction::RetryAfter(_)
+        ));
+        assert!(matches!(
+            stream_error_action(&KafkaError::protocol_kind(
+                ProtocolFailureKind::Framing,
+                "short frame"
+            )),
+            StreamAction::RetryAfter(_)
+        ));
     }
 
     #[test]
     fn stream_ends_on_unrecoverable_errors() {
+        // Context-specific exception: at the consumer facade `ConnectionClosed`
+        // means the background task terminated.
         assert_eq!(
             stream_error_action(&KafkaError::ConnectionClosed),
             StreamAction::End
         );
+        // A terminal fetch error is a structured broker-layer error whose code
+        // is not retryable.
         assert_eq!(
-            stream_error_action(&KafkaError::Protocol(
-                "Fetch failed for t/0: TOPIC_AUTHORIZATION_FAILED (terminal, not retried)".into()
+            stream_error_action(&KafkaError::broker(
+                "fetch(t/0)",
+                KafkaErrorCode::TOPIC_AUTHORIZATION_FAILED,
+                "terminal fetch error; not retried",
             )),
             StreamAction::End
+        );
+        // Non-retriable group errors end the stream instead of retrying
+        // forever.
+        assert_eq!(
+            stream_error_action(&KafkaError::GroupError {
+                group_id: "g".into(),
+                error: KafkaErrorCode::GROUP_AUTHORIZATION_FAILED,
+            }),
+            StreamAction::End
+        );
+        // Authentication, configuration and protocol decode errors are
+        // terminal under the central policy.
+        assert_eq!(
+            stream_error_action(&KafkaError::AuthenticationFailed("bad".into())),
+            StreamAction::End
+        );
+        assert_eq!(
+            stream_error_action(&KafkaError::InvalidConfiguration("bad".into())),
+            StreamAction::End
+        );
+        assert_eq!(
+            stream_error_action(&KafkaError::protocol_kind(
+                ProtocolFailureKind::Decode,
+                "bad response"
+            )),
+            StreamAction::End
+        );
+        assert_eq!(
+            stream_error_action(&KafkaError::NoOffsetStored),
+            StreamAction::RetryAfter(Duration::from_millis(200)),
+            "NoOffsetStored keeps waiting rather than ending as EOF"
         );
     }
 }

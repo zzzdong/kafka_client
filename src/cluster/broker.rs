@@ -257,7 +257,7 @@ impl BrokerManager {
             }
         }
         Err(KafkaError::NoBootstrapBrokerAvailable(
-            crate::error::BrokerErrors(errors),
+            crate::error::BrokerConnErrors(errors),
         ))
     }
 

@@ -62,7 +62,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::cluster::ClusterClient;
-use crate::error::{KafkaError, Result};
+use crate::error::{KafkaError, Result, UNKNOWN_SERVER_ERROR};
 use crate::protocol::{
     PartitionProduceData, ProduceRequest, ProduceResponse, Record, RecordBatch, TopicProduceData,
 };
@@ -71,9 +71,7 @@ use kafka_client_protocol_core::record_batch::attributes;
 
 use super::accumulator::{PartitionChunk, PartitionKey, split_chunk};
 use super::config::ProducerConfig;
-use super::retry::{
-    delivery_deadline, is_retryable_error, now_millis, remaining_until, retry_delay,
-};
+use super::retry::{delivery_deadline, now_millis, remaining_until, retry_delay};
 use super::txn::{
     ProducerIdentity, SequenceNumbers, SharedProducer, is_identity_error_code, lock_shared,
     mark_txn_failed, record_identity_failure, rollback_sequence_if_generation,
@@ -471,9 +469,10 @@ pub(crate) fn classify_broker_error(
             message_too_large: true,
         };
     }
-    // Unknown server error is commonly transient (leader movement); retry it
-    // and treat exhaustion as ambiguous.
-    if code.is_retriable() || code == KafkaErrorCode::from_i16(-1) {
+    // Central broker-code retry policy: protocol-retriable codes, unknown
+    // server error (-1) and rebalance-in-progress. Exhaustion is treated as
+    // ambiguous by the caller.
+    if KafkaError::broker_code_is_retryable(code) {
         return ErrorDisposition::Retryable;
     }
     ErrorDisposition::Rejected {
@@ -578,20 +577,13 @@ pub(crate) struct ChunkOutcome {
 // Metadata help
 // ===========================================================================
 
-fn is_leader_error_code(code: KafkaErrorCode) -> bool {
-    matches!(
-        code,
-        KafkaErrorCode::NOT_LEADER_OR_FOLLOWER
-            | KafkaErrorCode::LEADER_NOT_AVAILABLE
-            | KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
-            | KafkaErrorCode::FENCED_LEADER_EPOCH
-            | KafkaErrorCode::UNKNOWN_LEADER_EPOCH
-    )
-}
-
+/// Whether a produce failure indicates stale metadata. Producer-specific
+/// supplement on top of the central classification: the code set lives in
+/// [`KafkaError::broker_code_needs_metadata_refresh`], and metadata misses
+/// (`TopicNotFound`/`PartitionNotFound`) always count.
 fn is_leader_error(error: &KafkaError) -> bool {
     match error {
-        KafkaError::ProduceError(code) => is_leader_error_code(*code),
+        KafkaError::ProduceError(code) => KafkaError::broker_code_needs_metadata_refresh(*code),
         KafkaError::PartitionNotFound(_, _) | KafkaError::TopicNotFound(_) => true,
         _ => false,
     }
@@ -755,7 +747,7 @@ impl ChunkTransport for KafkaChunkTransport {
                             message_too_large: false,
                         }
                     }
-                    _ if is_retryable_error(&error) => {
+                    _ if error.is_retryable() => {
                         let _ = timeout_at(deadline, self.cluster.refresh_metadata()).await;
                         AttemptOutcome::Retryable {
                             error,
@@ -769,7 +761,7 @@ impl ChunkTransport for KafkaChunkTransport {
                     match results.get(&key).copied() {
                         // Missing partition entry: outcome unknown.
                         None => AttemptOutcome::Retryable {
-                            error: KafkaError::ProduceError(KafkaErrorCode::from_i16(-1)),
+                            error: KafkaError::ProduceError(UNKNOWN_SERVER_ERROR),
                             maybe_accepted: true,
                         },
                         Some(result) if result.error_code == 0 => AttemptOutcome::Delivered {
@@ -1224,7 +1216,7 @@ pub(crate) async fn run_broker_batch(
                     | KafkaError::UnsupportedApi(_)
                     | KafkaError::InvalidConfiguration(_)
             );
-            if is_retryable_error(&error) || matches!(error, KafkaError::RequestTimeout) {
+            if error.is_retryable() {
                 for mut task in tasks {
                     task.maybe_accepted = !not_sent;
                     retry_tasks.push(task);
@@ -1562,13 +1554,17 @@ pub(crate) async fn run_direct(
                             ErrorDisposition::Duplicate | ErrorDisposition::IdentityBroken => {
                                 (FailureClass::IdentityBroken, false)
                             }
-                            ErrorDisposition::Rejected { .. } => {
-                                (FailureClass::NotAccepted, is_leader_error_code(code))
-                            }
+                            ErrorDisposition::Rejected { .. } => (
+                                FailureClass::NotAccepted,
+                                KafkaError::broker_code_needs_metadata_refresh(code),
+                            ),
                             ErrorDisposition::Retryable => {
                                 // No retry for send_direct: an explicit broker
                                 // rejection did not append the batch.
-                                (FailureClass::NotAccepted, is_leader_error_code(code))
+                                (
+                                    FailureClass::NotAccepted,
+                                    KafkaError::broker_code_needs_metadata_refresh(code),
+                                )
                             }
                         };
                         if refresh {
@@ -1578,7 +1574,7 @@ pub(crate) async fn run_direct(
                     }
                     None => {
                         fail(
-                            KafkaError::ProduceError(KafkaErrorCode::from_i16(-1)),
+                            KafkaError::ProduceError(UNKNOWN_SERVER_ERROR),
                             FailureClass::Ambiguous,
                             &mut reply,
                             &mut errors,
@@ -2088,7 +2084,10 @@ mod tests {
 
         let transport = MockTransport::new(vec![
             AttemptOutcome::Retryable {
-                error: KafkaError::Io("connection reset".into()),
+                error: KafkaError::io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset",
+                )),
                 maybe_accepted: true,
             },
             AttemptOutcome::Duplicate { timestamp: 5 },
@@ -2120,11 +2119,17 @@ mod tests {
 
         let transport = MockTransport::new(vec![
             AttemptOutcome::Retryable {
-                error: KafkaError::Io("reset".into()),
+                error: KafkaError::io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                )),
                 maybe_accepted: true,
             },
             AttemptOutcome::Retryable {
-                error: KafkaError::Io("reset".into()),
+                error: KafkaError::io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                )),
                 maybe_accepted: true,
             },
         ]);
@@ -2142,7 +2147,7 @@ mod tests {
         assert!(!sh.initialized);
         drop(sh);
         let offsets = collect_offsets(receivers);
-        assert!(matches!(&offsets[0], Err(KafkaError::Io(_))));
+        assert!(matches!(&offsets[0], Err(KafkaError::Io { .. })));
     }
 
     #[tokio::test]
@@ -2457,7 +2462,10 @@ mod tests {
             KafkaErrorCode::INVALID_RECORD
         )));
         assert!(!is_leader_error(&KafkaError::RequestTimeout));
-        assert!(!is_leader_error(&KafkaError::Io("reset".into())));
+        assert!(!is_leader_error(&KafkaError::io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        ))));
     }
 
     #[tokio::test]

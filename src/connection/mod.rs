@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::Framed;
 use tracing::{debug, warn};
 
-use crate::error::{KafkaError, Result};
+use crate::error::{KafkaError, ProtocolFailureKind, Result};
 use crate::wire::{KafkaCodec, KafkaFramed};
 use kafka_client_protocol::{self as protocol, Request, Response};
 
@@ -180,18 +180,22 @@ impl ConnectionHandle {
     /// # Errors
     ///
     /// - [`KafkaError::Protocol`] — `data` is shorter than the 8 bytes needed
-    ///   to contain a correlation ID
+    ///   to contain a correlation ID (kind
+    ///   [`ProtocolFailureKind::InvalidData`])
     /// - [`KafkaError::ConnectionClosed`](KafkaError#variant.ConnectionClosed) —
     ///   the reactor is gone
     /// - [`KafkaError::RequestTimeout`](KafkaError#variant.RequestTimeout) —
     ///   no response within the configured request timeout
     pub async fn send_raw_frame(&self, data: Bytes) -> Result<Bytes> {
         let correlation_id = request_correlation_id(&data).ok_or_else(|| {
-            KafkaError::Protocol(format!(
-                "raw frame too short ({} bytes; need >= 8 for \
-                 api_key + api_version + correlation_id)",
-                data.len()
-            ))
+            KafkaError::protocol_kind(
+                ProtocolFailureKind::InvalidData,
+                format!(
+                    "raw frame too short ({} bytes; need >= 8 for \
+                     api_key + api_version + correlation_id)",
+                    data.len()
+                ),
+            )
         })?;
 
         debug!(
@@ -417,8 +421,9 @@ impl ConnectionReactor {
                                     "Received response frame too short to contain a correlation id ({} bytes), closing connection",
                                     data.len()
                                 );
-                                self.fail_pending(KafkaError::Protocol(
-                                    "Response frame too short to contain a correlation id".into(),
+                                self.fail_pending(KafkaError::protocol_kind(
+                                    ProtocolFailureKind::Framing,
+                                    "response frame too short to contain a correlation id",
                                 ));
                                 return;
                             };
@@ -688,8 +693,9 @@ impl Builder {
     /// Set the maximum accepted frame size, in bytes.
     ///
     /// Defaults to 100 MiB. Frames larger than this are rejected by the codec
-    /// with [`KafkaError::Protocol`], in both directions. Raise this when
-    /// relaying unusually large record batches (see [`Builder::build_framed`]).
+    /// with a transport [`KafkaError::Io`] of kind `InvalidData`, in both
+    /// directions. Raise this when relaying unusually large record batches
+    /// (see [`Builder::build_framed`]).
     pub fn with_max_frame_size(mut self, max_frame_size: usize) -> Self {
         self.max_frame_size = max_frame_size;
         self
@@ -728,12 +734,9 @@ impl Builder {
                 .await
                 .map_err(|e| {
                     if uses_tls {
-                        KafkaError::TlsError {
-                            addr: self.addr.to_string(),
-                            details: e.to_string(),
-                        }
+                        KafkaError::tls(self.addr.to_string(), e)
                     } else {
-                        KafkaError::Io(format!("Failed to connect to {}: {}", self.addr, e))
+                        KafkaError::io_context(format!("failed to connect to {}", self.addr), e)
                     }
                 })?;
 
@@ -795,12 +798,9 @@ impl Builder {
                 self.kdc_host.as_deref(),
                 self.kdc_port,
             )
-            .await
-            .map_err(auth_err)?;
+            .await?;
         } else if let Some((mechanism, credentials)) = self.sasl_config {
-            Handshake::sasl_authenticate(&mut seq_conn, mechanism, credentials)
-                .await
-                .map_err(auth_err)?;
+            Handshake::sasl_authenticate(&mut seq_conn, mechanism, credentials).await?;
         }
 
         Ok(seq_conn)
@@ -813,11 +813,21 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// Returns distinct error types for each stage:
-    /// - [`KafkaError::Io`] — TCP connection failure (address unreachable, port not listening, etc.)
-    /// - [`KafkaError::TlsError`] — TLS handshake failure (certificate error, domain mismatch, etc.)
-    /// - [`KafkaError::Protocol`] — Kafka protocol handshake failure (ApiVersions negotiation)
-    /// - [`KafkaError::AuthenticationFailed`] — SASL authentication failure (wrong credentials, etc.)
+    /// Errors are structured and keep their layer (see [`KafkaError`]):
+    /// - [`KafkaError::Io`] — TCP connection failure (address unreachable, port
+    ///   not listening, etc.); retryable only for transient I/O kinds;
+    /// - [`KafkaError::TlsError`] — TLS handshake/certificate failure
+    ///   (terminal: security/configuration problem);
+    /// - [`KafkaError::Protocol`] — wire/protocol failure during the handshake
+    ///   (for example a malformed `ApiVersions` response);
+    /// - [`KafkaError::BrokerError`] — the broker rejected `ApiVersions`
+    ///   negotiation with a Kafka error code;
+    /// - [`KafkaError::AuthenticationFailed`] /
+    ///   [`KafkaError::MechanismNotSupported`] — SASL authentication or
+    ///   mechanism failure (wrong credentials, unsupported mechanism, missing
+    ///   credentials for a SASL-required broker);
+    /// - [`KafkaError::SaslError`] — SASL mechanism exchange failure (for
+    ///   example a malformed SCRAM challenge).
     pub async fn build(self) -> Result<ConnectionHandle> {
         Ok(self.establish().await?.into_pipeline())
     }
@@ -898,19 +908,6 @@ impl Builder {
     /// Same as [`build`](Self::build).
     pub async fn build_framed(self) -> Result<(KafkaFramed, NegotiatedVersions)> {
         Ok(self.establish().await?.into_framed_parts())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Map handshake/SASL errors to [`KafkaError::AuthenticationFailed`].
-fn auth_err(e: KafkaError) -> KafkaError {
-    match &e {
-        KafkaError::Protocol(msg) => KafkaError::AuthenticationFailed(msg.clone()),
-        KafkaError::SaslError(sasl_err) => KafkaError::AuthenticationFailed(sasl_err.to_string()),
-        _ => e,
     }
 }
 
@@ -1074,7 +1071,7 @@ mod tests {
         // The gate is passed; the connection then fails at the TCP layer.
         let err = builder.build().await.err().expect("expected TCP error");
         assert!(
-            matches!(err, KafkaError::Io(_)),
+            matches!(err, KafkaError::Io { .. }),
             "unexpected error: {err:?}"
         );
     }

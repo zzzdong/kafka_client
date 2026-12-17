@@ -81,7 +81,10 @@ pub mod wire;
 pub use tokio_util;
 
 // Public re-exports
-pub use error::{KafkaError, KafkaErrorCode, Result};
+pub use error::{
+    BrokerConnError, BrokerConnErrors, BufferResource, ErrorLayer, ErrorSource, KafkaError,
+    KafkaErrorCode, ProtocolFailure, ProtocolFailureKind, Result, SaslError,
+};
 pub use kafka_client_protocol as protocol;
 pub use kafka_client_protocol_core as protocol_core;
 pub use krb5_gss::gss::GssContext;
@@ -651,17 +654,17 @@ impl Client {
                     if let Some(addr) = addrs.next() {
                         resolved.push(addr);
                     } else {
-                        return Err(KafkaError::Io(format!(
-                            "Failed to resolve bootstrap server: {}",
-                            server
-                        )));
+                        return Err(KafkaError::io_message(
+                            std::io::ErrorKind::AddrNotAvailable,
+                            format!("bootstrap server '{server}' resolved to no addresses"),
+                        ));
                     }
                 }
                 Err(e) => {
-                    return Err(KafkaError::Io(format!(
-                        "Failed to resolve bootstrap server '{}': {}",
-                        server, e
-                    )));
+                    return Err(KafkaError::io_context(
+                        format!("failed to resolve bootstrap server '{server}'"),
+                        e,
+                    ));
                 }
             }
         }
