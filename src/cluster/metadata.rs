@@ -1,10 +1,10 @@
 //! Metadata cache - cluster topology information
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use kafka_client_protocol::{MetadataResponse, MetadataResponseBroker, MetadataResponseTopic};
 
@@ -58,11 +58,19 @@ impl CachedMetadata {
 
     /// Pre-resolve broker addresses (DNS outside any lock).
     /// Takes a reference so the caller can still use `response` afterwards.
-    fn resolve_brokers(brokers: &[MetadataResponseBroker]) -> Vec<ResolvedBroker> {
+    async fn resolve_brokers(brokers: &[MetadataResponseBroker]) -> Vec<ResolvedBroker> {
         let mut resolved = Vec::with_capacity(brokers.len());
         for broker in brokers {
-            let addr_str = format!("{}:{}", broker.host, broker.port);
-            let socket = addr_str.to_socket_addrs().ok().and_then(|mut a| a.next());
+            let socket = match crate::cluster::address::resolve(&broker.host, broker.port).await {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    warn!(
+                        "Failed to resolve broker {} ({}:{}): {}",
+                        broker.node_id, broker.host, broker.port, error
+                    );
+                    None
+                }
+            };
             resolved.push(ResolvedBroker {
                 node_id: broker.node_id,
                 broker: broker.clone(),
@@ -180,7 +188,7 @@ impl MetadataCache {
     /// DNS resolution for broker addresses is performed **before** acquiring
     /// the write lock, so readers are never blocked by network I/O.
     pub(crate) async fn update(&self, response: MetadataResponse) {
-        let resolved = CachedMetadata::resolve_brokers(&response.brokers);
+        let resolved = CachedMetadata::resolve_brokers(&response.brokers).await;
         let mut inner = self.inner.write().await;
         inner.update(&response, &resolved);
     }

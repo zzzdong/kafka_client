@@ -1,5 +1,6 @@
 //! Cluster layer - broker management and metadata caching
 
+mod address;
 mod broker;
 mod metadata;
 
@@ -209,33 +210,6 @@ impl ClusterClient {
         }
     }
 
-    /// Send a request whose response is not awaited (`acks=0`).
-    ///
-    /// The frame is written through the broker's reactor; no response is
-    /// registered and no retry is performed, because a duplicate fire-and-
-    /// forget produce would be indistinguishable from the original.
-    pub(crate) async fn send_to_partition_no_response<Req>(
-        &self,
-        topic: &str,
-        partition: i32,
-        request: &Req,
-    ) -> Result<()>
-    where
-        Req: Request,
-    {
-        if self.metadata.is_expired().await
-            && let Err(e) = self.refresh_metadata().await
-        {
-            warn!("Failed to refresh expired metadata: {}", e);
-        }
-        let leader_addr = self
-            .metadata
-            .get_partition_leader(topic, partition)
-            .await
-            .ok_or_else(|| KafkaError::PartitionNotFound(topic.to_string(), partition))?;
-        self.send_to_broker_no_response(leader_addr, request).await
-    }
-
     /// Send a request to a broker without waiting for a response.
     pub(crate) async fn send_to_broker_no_response<Req>(
         &self,
@@ -250,6 +224,41 @@ impl ClusterClient {
             .send_no_response(request)
             .await
             .inspect_err(|_| self.broker_manager.mark_unhealthy(broker_addr))
+    }
+
+    /// Send a request to a specific broker **exactly once**.
+    ///
+    /// Unlike [`send_to_broker`](Self::send_to_broker), protocol/correlation
+    /// errors are never retried and the request is not replayed on another
+    /// connection: this entry point is for non-idempotent admin mutations
+    /// where an ambiguous failure must be reported to the caller instead of
+    /// being applied twice. The connection is still marked unhealthy so later
+    /// requests transparently reconnect to a fresh socket.
+    pub(crate) async fn send_to_broker_once<Req, Resp>(
+        &self,
+        broker_addr: SocketAddr,
+        request: &Req,
+    ) -> Result<Resp>
+    where
+        Req: Request,
+        Resp: Response,
+    {
+        let handle = self.broker_manager.get_connection(broker_addr).await?;
+        let result = handle.send_request(request).await;
+        if result.is_err() {
+            self.broker_manager.mark_unhealthy(broker_addr);
+        }
+        result
+    }
+
+    /// Negotiated API version for `api_key` on the connection to `broker_addr`.
+    ///
+    /// Returns `None` when the broker is unreachable or the API was not
+    /// negotiated. Used by admin code that must distinguish response layouts
+    /// whose shape depends on the negotiated version (e.g. OffsetFetch v8+).
+    pub(crate) async fn api_version(&self, broker_addr: SocketAddr, api_key: i16) -> Option<i16> {
+        let handle = self.broker_manager.get_connection(broker_addr).await.ok()?;
+        handle.negotiated().get_version(api_key)
     }
 
     /// Send request to any available broker

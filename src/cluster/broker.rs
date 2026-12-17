@@ -6,17 +6,17 @@
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use std::collections::HashSet;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 use crate::connection::{Builder, ConnectionHandle};
 use crate::error::{KafkaError, Result};
 use crate::sasl::SaslCredentials;
 use crate::transport::SecurityProtocol;
-use kafka_client_protocol::{ApiVersionsRequest, MetadataResponseBroker};
+use kafka_client_protocol::MetadataResponseBroker;
 use krb5_gss::KerberosCredentials;
 
 /// Broker connection entry.
@@ -62,6 +62,44 @@ impl BrokerEntry {
     }
 }
 
+/// Per-broker reconnect state used to (a) serialise connection attempts
+/// (single-flight) and (b) back off after repeated failures.
+///
+/// Without this, every request that observes an unhealthy broker would start
+/// its own connection attempt, so a broker outage produced a connection storm
+/// and duplicate Kafka handshakes.
+#[derive(Debug, Default)]
+struct ReconnectBackoff {
+    failures: u32,
+    /// No reconnect attempt is made before this instant.
+    next_attempt: Option<Instant>,
+    /// Error returned to callers while the backoff window is active.
+    last_error: Option<KafkaError>,
+}
+
+/// Base delay for reconnect backoff; doubled on every consecutive failure.
+const RECONNECT_BASE_DELAY: Duration = Duration::from_millis(100);
+/// Upper bound for reconnect backoff.
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(10);
+
+/// Exponential backoff delay after `failures` consecutive connection failures.
+fn reconnect_delay(failures: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(failures.saturating_sub(1).min(16))
+        .unwrap_or(u32::MAX);
+    RECONNECT_BASE_DELAY
+        .saturating_mul(factor)
+        .min(RECONNECT_MAX_DELAY)
+}
+
+/// Lock a `std::sync::Mutex`, recovering the data if a previous holder
+/// panicked (poisoning must not make the broker pool unusable).
+fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Manage connections to all brokers in the cluster.
 ///
 /// Each broker has a single [`ConnectionHandle`] stored behind an
@@ -90,6 +128,11 @@ pub(crate) struct BrokerManager {
     /// across reconnects — without it a reconnect would silently fall back to
     /// the IP address.
     addr_hostnames: DashMap<SocketAddr, String>,
+    /// One async mutex per broker address: concurrent callers that need a new
+    /// connection wait for the first attempt instead of dialing in parallel.
+    connect_locks: DashMap<SocketAddr, Arc<tokio::sync::Mutex<()>>>,
+    /// Per-broker reconnect backoff state.
+    reconnect_backoff: DashMap<SocketAddr, Arc<std::sync::Mutex<ReconnectBackoff>>>,
     next_unknown_node_id: AtomicI32,
 }
 
@@ -119,6 +162,8 @@ impl BrokerManager {
             brokers: DashMap::new(),
             addr_to_node: DashMap::new(),
             addr_hostnames: DashMap::new(),
+            connect_locks: DashMap::new(),
+            reconnect_backoff: DashMap::new(),
             next_unknown_node_id: AtomicI32::new(i32::MIN),
         }
     }
@@ -236,33 +281,82 @@ impl BrokerManager {
 
     /// Get a connection handle for a broker by address.
     ///
-    /// Returns a handle to a healthy connection. Unhealthy entries trigger an
-    /// automatic reconnect.
+    /// Returns a handle to a healthy connection. Unhealthy/missing entries
+    /// trigger a reconnect which is:
+    ///
+    /// - **single-flight**: at most one connection attempt per address runs at
+    ///   a time; concurrent callers await the same attempt and then reuse the
+    ///   established connection;
+    /// - **backed off**: after a failed attempt the address is not dialed again
+    ///   for an exponentially increasing delay (100 ms → 10 s), and callers
+    ///   receive the last error immediately instead of starting a connection
+    ///   storm.
     pub(crate) async fn get_connection(&self, addr: SocketAddr) -> Result<ConnectionHandle> {
-        // Fast path: find existing entry and return healthy connection
-        if let Some(node_id) = self.addr_to_node.get(&addr).map(|e| *e)
-            && let Some(entry) = self.brokers.get(&node_id)
-        {
-            if entry.is_healthy() {
-                return Ok(entry.load_conn().as_ref().clone());
-            }
-            // Unhealthy — try to reconnect inline
-            drop(entry);
-            match self.try_swap_connection(node_id, addr).await {
-                Some(conn) => return Ok(conn),
-                None => {
-                    // Entry was removed between checks — fall through
-                }
-            }
+        // Fast path: an existing healthy connection, without taking any lock.
+        if let Some(conn) = self.healthy_connection(addr) {
+            return Ok(conn);
         }
 
-        // No existing entry — create a new one
+        // Single-flight: wait for any in-progress attempt, then re-check. The
+        // lock guard is held across the network handshake on purpose — it is
+        // what makes the attempt single-flight.
+        let lock = self.connect_lock(addr);
+        let _guard = lock.lock().await;
+
+        if let Some(conn) = self.healthy_connection(addr) {
+            return Ok(conn);
+        }
+
+        if let Some(error) = self.backoff_error(addr) {
+            return Err(error);
+        }
+
+        match self.establish_connection(addr).await {
+            Ok(conn) => {
+                self.record_connect_success(addr);
+                Ok(conn)
+            }
+            Err(error) => {
+                self.record_connect_failure(addr, error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Return the current healthy connection for `addr`, if any.
+    fn healthy_connection(&self, addr: SocketAddr) -> Option<ConnectionHandle> {
+        let node_id = *self.addr_to_node.get(&addr)?;
+        let entry = self.brokers.get(&node_id)?;
+        if entry.is_healthy() {
+            Some(entry.load_conn().as_ref().clone())
+        } else {
+            None
+        }
+    }
+
+    /// Dial `addr` and install the resulting connection.
+    ///
+    /// Must only be called while holding the per-address connect lock.
+    async fn establish_connection(&self, addr: SocketAddr) -> Result<ConnectionHandle> {
         let hostname = self
             .addr_hostnames
             .get(&addr)
             .map(|e| e.value().clone())
             .unwrap_or_else(|| addr.ip().to_string());
+
         let conn = self.connect_to_broker(addr, Some(&hostname)).await?;
+
+        // Reuse the existing node id when one is already registered for this
+        // address; otherwise allocate a provisional one (replaced when
+        // metadata supplies the real node id).
+        if let Some(node_id) = self.addr_to_node.get(&addr).map(|e| *e)
+            && let Some(entry) = self.brokers.get(&node_id)
+        {
+            entry.swap_conn(conn);
+            debug!("Reconnected broker {} at {}", node_id, addr);
+            return Ok(entry.load_conn().as_ref().clone());
+        }
+
         let node_id = self.next_unknown_node_id.fetch_sub(1, Ordering::SeqCst);
         self.register_broker(node_id, addr, hostname, conn).await;
         self.brokers
@@ -275,32 +369,48 @@ impl BrokerManager {
             })
     }
 
-    /// Try to reconnect and atomically swap the connection for a node.
-    /// Returns the new connection handle on success, `None` if the entry was removed.
-    async fn try_swap_connection(
-        &self,
-        node_id: i32,
-        addr: SocketAddr,
-    ) -> Option<ConnectionHandle> {
-        let hostname = self
-            .addr_hostnames
-            .get(&addr)
-            .map(|e| e.value().clone())
-            .unwrap_or_else(|| addr.ip().to_string());
-        match self.connect_to_broker(addr, Some(&hostname)).await {
-            Ok(new_conn) => {
-                if let Some(entry) = self.brokers.get(&node_id) {
-                    entry.swap_conn(new_conn);
-                    debug!("Reconnected broker {} at {}", node_id, addr);
-                    return Some(entry.load_conn().as_ref().clone());
-                }
-                None
+    /// Per-address single-flight lock.
+    fn connect_lock(&self, addr: SocketAddr) -> Arc<tokio::sync::Mutex<()>> {
+        self.connect_locks
+            .entry(addr)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn backoff_state(&self, addr: SocketAddr) -> Arc<std::sync::Mutex<ReconnectBackoff>> {
+        self.reconnect_backoff
+            .entry(addr)
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(ReconnectBackoff::default())))
+            .clone()
+    }
+
+    /// Return the last error if the reconnect backoff window is still active.
+    fn backoff_error(&self, addr: SocketAddr) -> Option<KafkaError> {
+        let state = self.backoff_state(addr);
+        let guard = lock_unpoisoned(&state);
+        match (guard.next_attempt, &guard.last_error) {
+            (Some(next_attempt), Some(error)) if Instant::now() < next_attempt => {
+                Some(error.clone())
             }
-            Err(e) => {
-                warn!("Reconnect to broker {} at {} failed: {}", node_id, addr, e);
-                None
-            }
+            _ => None,
         }
+    }
+
+    fn record_connect_success(&self, addr: SocketAddr) {
+        self.reconnect_backoff.remove(&addr);
+    }
+
+    fn record_connect_failure(&self, addr: SocketAddr, error: KafkaError) {
+        let state = self.backoff_state(addr);
+        let mut guard = lock_unpoisoned(&state);
+        guard.failures = guard.failures.saturating_add(1);
+        let delay = reconnect_delay(guard.failures);
+        guard.next_attempt = Some(Instant::now() + delay);
+        guard.last_error = Some(error);
+        debug!(
+            "Reconnect to broker {} deferred for {:?} after {} failure(s)",
+            addr, delay, guard.failures
+        );
     }
 
     /// Get any healthy broker connection handle.
@@ -325,7 +435,7 @@ impl BrokerManager {
         let mut new_addrs: HashSet<SocketAddr> = HashSet::with_capacity(brokers.len());
 
         for broker in brokers {
-            let addr = resolve_broker_address(&broker.host, broker.port)?;
+            let addr = crate::cluster::address::resolve(&broker.host, broker.port).await?;
             let node_id = broker.node_id;
             new_node_ids.insert(node_id);
             new_addrs.insert(addr);
@@ -341,9 +451,11 @@ impl BrokerManager {
                 continue;
             }
 
-            // Try new connection
-            match self.connect_to_broker(addr, Some(&broker.host)).await {
+            // Try a new connection through the single-flight/backoff path.
+            match self.get_connection(addr).await {
                 Ok(conn) => {
+                    // `get_connection` may have registered a provisional
+                    // (negative) node id; replace it with the metadata node id.
                     self.register_broker(node_id, addr, broker.host.clone(), conn)
                         .await;
                     debug!("Registered/updated broker {} at {}", node_id, addr);
@@ -408,34 +520,29 @@ impl BrokerManager {
     /// which closes the channel to its reactor, causing the old reactor
     /// task to exit cleanly.
     pub(crate) async fn force_close_connection(&self, addr: SocketAddr) {
-        let node_id = match self.addr_to_node.get(&addr).map(|e| *e) {
-            Some(id) => id,
-            None => return,
+        let Some(node_id) = self.addr_to_node.get(&addr).map(|e| *e) else {
+            return;
         };
 
-        let hostname = self
-            .addr_hostnames
-            .get(&addr)
-            .map(|e| e.value().clone())
-            .unwrap_or_else(|| addr.ip().to_string());
-        match self.connect_to_broker(addr, Some(&hostname)).await {
-            Ok(new_conn) => {
-                if let Some(entry) = self.brokers.get(&node_id) {
-                    entry.swap_conn(new_conn);
-                    warn!(
-                        "Force-closed (and replaced) connection to broker {} at {}",
-                        node_id, addr
-                    );
-                }
+        // Invalidate first, then reconnect through the shared single-flight +
+        // backoff path so a protocol error cannot trigger a connection storm
+        // across concurrent requests either.
+        if let Some(entry) = self.brokers.get(&node_id) {
+            entry.mark_unhealthy();
+        }
+
+        match self.get_connection(addr).await {
+            Ok(_) => {
+                warn!(
+                    "Force-closed (and replaced) connection to broker {} at {}",
+                    node_id, addr
+                );
             }
             Err(e) => {
                 warn!(
-                    "Force-close for broker {} at {} failed to reconnect: {}",
+                    "Force-close for broker {} at {}: reconnect failed: {}",
                     node_id, addr, e
                 );
-                self.brokers.remove(&node_id);
-                self.addr_to_node.remove(&addr);
-                self.addr_hostnames.remove(&addr);
             }
         }
     }
@@ -448,73 +555,70 @@ impl BrokerManager {
             self.addr_to_node.retain(|_, v| *v != node_id);
         }
         self.addr_hostnames.clear();
+        self.reconnect_backoff.clear();
+        self.connect_locks.clear();
         // ConnectionHandle's Drop will close the channel to the reactor,
         // which causes the reactor to exit and clean up the TCP socket.
         Ok(())
     }
-
-    /// Spawn background health check task.
-    #[allow(dead_code)]
-    pub fn spawn_health_check(this: &Arc<Self>, check_interval: Duration) {
-        let this = this.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(check_interval);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                debug!("Starting broker health check");
-
-                let entries: Vec<(i32, SocketAddr)> =
-                    this.brokers.iter().map(|e| (*e.key(), e.addr)).collect();
-
-                for (node_id, addr) in &entries {
-                    let healthy = this
-                        .brokers
-                        .get(node_id)
-                        .map(|e| e.is_healthy())
-                        .unwrap_or(false);
-
-                    if healthy {
-                        let conn = this.brokers.get(node_id).map(|e| e.load_conn());
-                        if let Some(conn) = conn {
-                            let handle = conn.as_ref().clone();
-                            let request = ApiVersionsRequest {
-                                client_software_name: String::new(),
-                                client_software_version: String::new(),
-                            };
-                            match handle
-                                .send_request::<_, crate::protocol::ApiVersionsResponse>(&request)
-                                .await
-                            {
-                                Ok(_) => continue,
-                                Err(e) => {
-                                    warn!(
-                                        "Health check failed for broker {} at {}: {}",
-                                        node_id, addr, e
-                                    );
-                                }
-                            }
-                        }
-                        this.mark_unhealthy(*addr);
-                    }
-
-                    // Try reconnect via force-close (which atomically replaces)
-                    this.force_close_connection(*addr).await;
-                }
-            }
-        });
-    }
 }
 
-fn resolve_broker_address(host: &str, port: i32) -> Result<SocketAddr> {
-    let addr_str = format!("{}:{}", host, port);
-    addr_str
-        .to_socket_addrs()
-        .map_err(|_| {
-            KafkaError::InvalidConfiguration(format!("Invalid broker address: {}", addr_str))
-        })?
-        .next()
-        .ok_or_else(|| {
-            KafkaError::InvalidConfiguration(format!("No address resolved for: {}", addr_str))
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_delay_grows_exponentially_and_caps() {
+        assert_eq!(reconnect_delay(1), RECONNECT_BASE_DELAY);
+        assert_eq!(reconnect_delay(2), RECONNECT_BASE_DELAY * 2);
+        assert_eq!(reconnect_delay(3), RECONNECT_BASE_DELAY * 4);
+        assert_eq!(reconnect_delay(4), RECONNECT_BASE_DELAY * 8);
+        assert_eq!(reconnect_delay(100), RECONNECT_MAX_DELAY);
+    }
+
+    #[test]
+    fn reconnect_delay_never_overflows_for_absurd_failure_counts() {
+        assert_eq!(reconnect_delay(u32::MAX), RECONNECT_MAX_DELAY);
+    }
+
+    fn manager_for_tests() -> BrokerManager {
+        BrokerManager::new(
+            Vec::new(),
+            SecurityProtocol::Plaintext,
+            "test-client".to_string(),
+            "kafka_client".to_string(),
+            "0.0.0".to_string(),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn reconnect_backoff_blocks_then_resets_on_success() {
+        let manager = manager_for_tests();
+        let addr: SocketAddr = "127.0.0.1:9092".parse().unwrap();
+        assert!(manager.backoff_error(addr).is_none());
+
+        manager.record_connect_failure(addr, KafkaError::ConnectionClosed);
+        assert!(
+            manager.backoff_error(addr).is_some(),
+            "a failed attempt must gate the next one"
+        );
+
+        manager.record_connect_success(addr);
+        assert!(
+            manager.backoff_error(addr).is_none(),
+            "success must clear the backoff state"
+        );
+    }
+
+    #[test]
+    fn poisoned_backoff_lock_is_recovered() {
+        let mutex = std::sync::Mutex::new(7u32);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("poison the mutex");
+        }));
+        assert_eq!(*lock_unpoisoned(&mutex), 7);
+    }
 }
