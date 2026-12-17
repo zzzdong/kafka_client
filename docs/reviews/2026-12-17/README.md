@@ -93,10 +93,10 @@
 - 基线提交之后的改动（含本次审查后的修复）不在本报告结论覆盖范围内。
 
 
-## P0 修复记录（2026-12-17，working tree）
+## P0 修复记录（2026-12-17，commit `86631de`）
 
 C-01 ~ C-10 已在基线提交之后修复；C-11 的 pending/records 对齐与 C-12 一并处理。
-尚未提交（commit hash 待补）。
+已提交于 `86631de`（`fix: resolve P0 correctness issues from the 2026-12-17 review`）。
 
 ### 代码改动
 
