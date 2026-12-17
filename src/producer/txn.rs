@@ -40,13 +40,12 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
-use crate::cluster::ClusterClient;
+use crate::cluster::{ClusterClient, CoordinatorKind, CoordinatorLookup};
 use crate::error::{KafkaError, Result};
 use crate::protocol::{
     AddOffsetsToTxnRequest, AddOffsetsToTxnResponse, AddPartitionsToTxnRequest,
-    AddPartitionsToTxnResponse, EndTxnRequest, EndTxnResponse, FindCoordinatorRequest,
-    FindCoordinatorResponse, InitProducerIdRequest, InitProducerIdResponse, TxnOffsetCommitRequest,
-    TxnOffsetCommitResponse,
+    AddPartitionsToTxnResponse, EndTxnRequest, EndTxnResponse, InitProducerIdRequest,
+    InitProducerIdResponse, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
 };
 use kafka_client_protocol::KafkaErrorCode;
 use kafka_client_protocol::add_partitions_to_txn_request::{
@@ -392,7 +391,15 @@ impl TxnManager {
         let deadline = Instant::now() + Duration::from_millis(self.config.delivery_timeout_ms);
         let txn_id = self.config.transactional_id.clone();
         let coordinator = if let Some(ref txn_id) = txn_id {
-            Some(find_coordinator(&self.cluster, txn_id, 1, deadline).await?)
+            Some(
+                find_coordinator(
+                    &self.cluster,
+                    txn_id,
+                    CoordinatorKind::Transaction,
+                    deadline,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -548,7 +555,13 @@ impl TxnManager {
         let mut coordinator = match self.coordinator {
             Some(addr) => addr,
             None => {
-                let addr = find_coordinator(&self.cluster, &txn_id, 1, deadline).await?;
+                let addr = find_coordinator(
+                    &self.cluster,
+                    &txn_id,
+                    CoordinatorKind::Transaction,
+                    deadline,
+                )
+                .await?;
                 self.coordinator = Some(addr);
                 addr
             }
@@ -626,8 +639,13 @@ impl TxnManager {
                     if KafkaError::broker_code_is_retryable(code) {
                         if code == KafkaErrorCode::NOT_COORDINATOR
                             && remaining_until(deadline).is_some()
-                            && let Ok(addr) =
-                                find_coordinator(&self.cluster, &txn_id, 1, deadline).await
+                            && let Ok(addr) = find_coordinator(
+                                &self.cluster,
+                                &txn_id,
+                                CoordinatorKind::Transaction,
+                                deadline,
+                            )
+                            .await
                         {
                             self.coordinator = Some(addr);
                             coordinator = addr;
@@ -778,8 +796,13 @@ impl TxnManager {
                             if KafkaError::broker_code_is_retryable(code) {
                                 if code == KafkaErrorCode::NOT_COORDINATOR
                                     && remaining_until(deadline).is_some()
-                                    && let Ok(addr) =
-                                        find_coordinator(&self.cluster, &txn_id, 1, deadline).await
+                                    && let Ok(addr) = find_coordinator(
+                                        &self.cluster,
+                                        &txn_id,
+                                        CoordinatorKind::Transaction,
+                                        deadline,
+                                    )
+                                    .await
                                 {
                                     self.coordinator = Some(addr);
                                     coordinator = addr;
@@ -839,7 +862,13 @@ impl TxnManager {
         let mut coordinator = match self.coordinator {
             Some(addr) => addr,
             None => {
-                let addr = find_coordinator(&self.cluster, &txn_id, 1, deadline).await?;
+                let addr = find_coordinator(
+                    &self.cluster,
+                    &txn_id,
+                    CoordinatorKind::Transaction,
+                    deadline,
+                )
+                .await?;
                 self.coordinator = Some(addr);
                 addr
             }
@@ -879,8 +908,13 @@ impl TxnManager {
                     if KafkaError::broker_code_is_retryable(code) {
                         if code == KafkaErrorCode::NOT_COORDINATOR
                             && remaining_until(deadline).is_some()
-                            && let Ok(addr) =
-                                find_coordinator(&self.cluster, &txn_id, 1, deadline).await
+                            && let Ok(addr) = find_coordinator(
+                                &self.cluster,
+                                &txn_id,
+                                CoordinatorKind::Transaction,
+                                deadline,
+                            )
+                            .await
                         {
                             self.coordinator = Some(addr);
                             coordinator = addr;
@@ -943,7 +977,8 @@ impl TxnManager {
         // group coordinator.
         self.add_offsets_to_txn(group_id, deadline).await?;
         // TxnOffsetCommit is handled by the *group* coordinator.
-        let mut group_coordinator = find_coordinator(&self.cluster, group_id, 0, deadline).await?;
+        let mut group_coordinator =
+            find_coordinator(&self.cluster, group_id, CoordinatorKind::Group, deadline).await?;
 
         let topics: Vec<TxnOffsetCommitRequestTopic> = offsets
             .into_iter()
@@ -1009,8 +1044,13 @@ impl TxnManager {
                             if KafkaError::broker_code_is_retryable(code) {
                                 if code == KafkaErrorCode::NOT_COORDINATOR
                                     && remaining_until(deadline).is_some()
-                                    && let Ok(addr) =
-                                        find_coordinator(&self.cluster, group_id, 0, deadline).await
+                                    && let Ok(addr) = find_coordinator(
+                                        &self.cluster,
+                                        group_id,
+                                        CoordinatorKind::Group,
+                                        deadline,
+                                    )
+                                    .await
                                 {
                                     group_coordinator = addr;
                                 }
@@ -1052,88 +1092,34 @@ pub(crate) fn is_identity_error_code(code: KafkaErrorCode) -> bool {
         || code == KafkaErrorCode::OUT_OF_ORDER_SEQUENCE_NUMBER
 }
 
-/// Resolve the socket address of a group (`key_type = 0`) or transaction
-/// (`key_type = 1`) coordinator, retrying while the coordinator is not yet
-/// available. Every wait is bounded by `deadline`.
+/// Resolve the socket address of a group or transaction coordinator.
+///
+/// Thin adapter over the shared `cluster::find_coordinator` lookup with the
+/// transactional producer's policy: `CoordinatorLookup::transaction(deadline)`
+/// retries retryable broker codes (500 ms) and transport/DNS failures (200 ms)
+/// for up to 10 attempts, with every wait and RPC bounded by `deadline`.
+///
+/// Contract:
+/// * a deadline that has elapsed (or an RPC still waiting at the deadline)
+///   returns [`KafkaError::RequestTimeout`];
+/// * a response with no usable coordinator host/port returns
+///   [`KafkaError::NoCoordinator`];
+/// * broker errors return a structured [`KafkaError::BrokerError`] with
+///   `operation = "find_coordinator({key})"`, the original code and the
+///   broker's message (fallback: "broker rejected the coordinator lookup").
+///   When a retryable code exhausts the attempt budget before the deadline this
+///   structured error is returned instead of a generic timeout, so the last
+///   broker-reported cause stays visible;
+/// * transport and DNS errors returned after retries keep their structured I/O
+///   kind/source.
 pub(crate) async fn find_coordinator(
     cluster: &Arc<ClusterClient>,
     key: &str,
-    key_type: i8,
+    kind: CoordinatorKind,
     deadline: Instant,
 ) -> Result<SocketAddr> {
-    const MAX_ATTEMPTS: u32 = 10;
-    let mut attempt = 0u32;
-    loop {
-        attempt += 1;
-        if remaining_until(deadline).is_none() {
-            return Err(KafkaError::RequestTimeout);
-        }
-        let request = FindCoordinatorRequest {
-            key: key.to_string(),
-            key_type,
-            coordinator_keys: vec![key.to_string()],
-        };
-        let response: FindCoordinatorResponse =
-            match timeout_at(deadline, cluster.send_to_any_broker(&request)).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => {
-                    if attempt < MAX_ATTEMPTS
-                        && let Some(remaining) = remaining_until(deadline)
-                    {
-                        tokio::time::sleep(Duration::from_millis(200).min(remaining)).await;
-                        continue;
-                    }
-                    return Err(e);
-                }
-                Err(_) => return Err(KafkaError::RequestTimeout),
-            };
-
-        // Broker-reported coordinator errors follow the central broker-code
-        // retry policy (COORDINATOR_NOT_AVAILABLE / COORDINATOR_LOAD_IN_PROGRESS,
-        // UNKNOWN_SERVER_ERROR, ...), e.g. while __consumer_offsets /
-        // __transaction_state is being created. The top-level code wins; a v4+
-        // response may carry the error on the single coordinator entry instead.
-        let top_code = KafkaErrorCode::from_i16(response.error_code);
-        let coordinator_code = response
-            .coordinators
-            .first()
-            .map(|c| KafkaErrorCode::from_i16(c.error_code));
-        let error_code = if !top_code.is_ok() {
-            top_code
-        } else {
-            coordinator_code.unwrap_or(KafkaErrorCode::NONE)
-        };
-        if !error_code.is_ok() {
-            if KafkaError::broker_code_is_retryable(error_code) {
-                if attempt < MAX_ATTEMPTS {
-                    if let Some(remaining) = remaining_until(deadline) {
-                        tokio::time::sleep(Duration::from_millis(500).min(remaining)).await;
-                    }
-                    continue;
-                }
-                return Err(KafkaError::RequestTimeout);
-            }
-            return Err(KafkaError::broker(
-                format!("find_coordinator({key})"),
-                error_code,
-                "broker rejected the coordinator lookup",
-            ));
-        }
-        let (host, port) = if !response.host.is_empty() {
-            (response.host.clone(), response.port)
-        } else if let Some(coord) = response.coordinators.first() {
-            (coord.host.clone(), coord.port)
-        } else {
-            return Err(KafkaError::NoCoordinator);
-        };
-        return tokio::net::lookup_host(format!("{}:{}", host, port))
-            .await
-            .map_err(|e| {
-                KafkaError::io_context(format!("failed to resolve coordinator {host}:{port}"), e)
-            })?
-            .next()
-            .ok_or(KafkaError::NoCoordinator);
-    }
+    crate::cluster::find_coordinator(cluster, key, kind, CoordinatorLookup::transaction(deadline))
+        .await
 }
 
 #[cfg(test)]

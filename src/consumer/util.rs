@@ -1,67 +1,41 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::cluster::ClusterClient;
+use crate::cluster::{ClusterClient, CoordinatorKind, CoordinatorLookup, find_coordinator};
 use crate::consumer::config::PartitionAssignmentStrategy;
 use crate::error::{KafkaError, ProtocolFailureKind, Result};
 use crate::protocol::{
-    ConsumerProtocolAssignment, ConsumerProtocolSubscription, FindCoordinatorRequest,
-    FindCoordinatorResponse, JoinGroupResponse, ListOffsetsPartition, ListOffsetsRequest,
-    ListOffsetsTopic, OffsetFetchRequest, OffsetFetchRequestGroup, OffsetFetchRequestTopic,
-    OffsetFetchRequestTopics, TopicPartition,
+    ConsumerProtocolAssignment, ConsumerProtocolSubscription, JoinGroupResponse,
+    ListOffsetsPartition, ListOffsetsRequest, ListOffsetsTopic, OffsetFetchRequest,
+    OffsetFetchRequestGroup, OffsetFetchRequestTopic, OffsetFetchRequestTopics, TopicPartition,
 };
 use kafka_client_protocol::api::consumer_protocol_subscription::TopicPartition as SubscriptionTopicPartition;
 use kafka_client_protocol::{KafkaErrorCode, Message, ProtocolError};
 
+/// Resolve the consumer group's coordinator with a single attempt.
+///
+/// This is a thin adapter over the shared `cluster::find_coordinator` lookup
+/// (`CoordinatorKind::Group`, `CoordinatorLookup::group_once`): the caller's
+/// group state machine owns the retry loop, so a failed lookup is returned
+/// immediately. Broker-reported errors keep their original code in
+/// [`KafkaError::GroupError`] (with the targeted `group_id`); a response with
+/// no usable host/port is `GroupError` with `COORDINATOR_NOT_AVAILABLE`; DNS
+/// and transport failures propagate unchanged as structured transport errors
+/// (the coordinator host is resolved asynchronously by the cluster layer).
 pub(crate) async fn find_coordinator_raw(
     cluster: &Arc<ClusterClient>,
     group_id: &str,
 ) -> Result<SocketAddr> {
-    let request = FindCoordinatorRequest {
-        key: group_id.to_string(),
-        key_type: 0,
-        coordinator_keys: vec![group_id.to_string()],
-    };
-    let response: FindCoordinatorResponse = cluster.send_to_any_broker(&request).await?;
-    // A broker-reported rejection keeps its error code (and therefore its
-    // central retry classification) in a `GroupError`; only address-resolution
-    // failures map to the transport-level `NoCoordinator`.
-    let top_code = KafkaErrorCode::from_i16(response.error_code);
-    let coordinator_code = response
-        .coordinators
-        .first()
-        .map(|c| KafkaErrorCode::from_i16(c.error_code));
-    let error_code = if !top_code.is_ok() {
-        top_code
-    } else {
-        coordinator_code.unwrap_or(KafkaErrorCode::NONE)
-    };
-    if !error_code.is_ok() {
-        return Err(KafkaError::GroupError {
-            group_id: group_id.to_string(),
-            error: error_code,
-        });
-    }
-    let (host, port) = if !response.host.is_empty() {
-        (response.host.clone(), response.port)
-    } else if let Some(coord) = response.coordinators.first() {
-        (coord.host.clone(), coord.port)
-    } else {
-        return Err(KafkaError::NoCoordinator);
-    };
-    format!("{}:{}", host, port)
-        .to_socket_addrs()
-        .map_err(|e| {
-            KafkaError::io_context(
-                format!("failed to resolve group coordinator {host}:{port}"),
-                e,
-            )
-        })?
-        .next()
-        .ok_or(KafkaError::NoCoordinator)
+    find_coordinator(
+        cluster,
+        group_id,
+        CoordinatorKind::Group,
+        CoordinatorLookup::group_once(),
+    )
+    .await
 }
 
 /// `ConsumerProtocolSubscription` version emitted in JoinGroup metadata.

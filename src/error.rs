@@ -587,7 +587,12 @@ pub enum KafkaError {
     /// rule as [`KafkaError::NoBootstrapBrokerAvailable`].
     NoBrokerAvailable(BrokerConnErrors),
 
-    /// No coordinator could be resolved (missing host/port or DNS failure).
+    /// A coordinator lookup succeeded but carried no usable host/port
+    /// (transaction-coordinator lookups; group lookups report
+    /// [`KafkaError::GroupError`] with `COORDINATOR_NOT_AVAILABLE` instead).
+    ///
+    /// DNS resolution failures are reported as [`KafkaError::Io`] with their
+    /// original [`std::io::ErrorKind`] and source.
     ///
     /// Layer: [`ErrorLayer::Transport`]. Retryable: a coordinator may become
     /// available.

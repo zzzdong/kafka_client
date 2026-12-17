@@ -697,24 +697,10 @@ impl Client {
 
         let mut resolved = Vec::with_capacity(config.bootstrap_servers.len());
         for server in &config.bootstrap_servers {
-            match tokio::net::lookup_host(server).await {
-                Ok(mut addrs) => {
-                    if let Some(addr) = addrs.next() {
-                        resolved.push(addr);
-                    } else {
-                        return Err(KafkaError::io_message(
-                            std::io::ErrorKind::AddrNotAvailable,
-                            format!("bootstrap server '{server}' resolved to no addresses"),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return Err(KafkaError::io_context(
-                        format!("failed to resolve bootstrap server '{server}'"),
-                        e,
-                    ));
-                }
-            }
+            // One shared async parser/resolver for `host:port` and `[ipv6]:port`
+            // strings; malformed input is a configuration error, DNS failures
+            // keep their transport layer and I/O kind/source.
+            resolved.push(crate::cluster::resolve_host_port(server).await?);
         }
 
         let cluster_config = crate::cluster::ClusterConfig {

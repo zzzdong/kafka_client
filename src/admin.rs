@@ -151,9 +151,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
-use tokio::net;
 
-use crate::cluster::ClusterClient;
+use crate::cluster::{ClusterClient, CoordinatorKind, CoordinatorLookup, find_coordinator};
 use crate::error::{
     BrokerConnError, BrokerConnErrors, KafkaError, KafkaErrorCode, ProtocolFailureKind, Result,
     UNKNOWN_SERVER_ERROR,
@@ -178,10 +177,10 @@ use crate::protocol::describe_configs_response::DescribeConfigsResponse;
 use crate::protocol::{
     CreateTopicsRequest, CreateTopicsResponse, DeleteGroupsRequest, DeleteGroupsResponse,
     DeleteTopicsRequest, DeleteTopicsResponse, DescribeGroupsRequest, DescribeGroupsResponse,
-    FindCoordinatorRequest, FindCoordinatorResponse, ListGroupsRequest, ListGroupsResponse,
-    ListOffsetsPartition, ListOffsetsRequest, ListOffsetsResponse, ListOffsetsTopic,
-    MetadataRequest, MetadataResponse, MetadataResponseTopic, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchRequestGroup, OffsetFetchResponse,
+    ListGroupsRequest, ListGroupsResponse, ListOffsetsPartition, ListOffsetsRequest,
+    ListOffsetsResponse, ListOffsetsTopic, MetadataRequest, MetadataResponse,
+    MetadataResponseTopic, OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest,
+    OffsetFetchRequestGroup, OffsetFetchResponse,
     create_topics_request::{CreatableReplicaAssignment, CreatableTopic, CreatableTopicConfig},
     delete_topics_request::DeleteTopicState,
     offset_commit_request::{OffsetCommitRequestPartition, OffsetCommitRequestTopic},
@@ -1608,63 +1607,26 @@ impl AdminClient {
 
     /// Resolve the socket address of a consumer group's coordinator.
     ///
+    /// Thin adapter over the shared `cluster::find_coordinator` lookup
+    /// (`CoordinatorKind::Group`, `CoordinatorLookup::group_retry`):
     /// `FindCoordinator` is retried for broker-reported retryable codes per the
     /// central policy ([`KafkaError::broker_code_is_retryable`]:
     /// `COORDINATOR_NOT_AVAILABLE`, `COORDINATOR_LOAD_IN_PROGRESS`,
     /// `UNKNOWN_SERVER_ERROR`, ...), which is common while
     /// `__consumer_offsets` is being created or reassigned. A non-retryable
     /// broker error is returned as [`KafkaError::GroupError`] with its original
-    /// error code; transport errors are propagated unchanged (with their
-    /// structured I/O kind/source, e.g. from coordinator DNS resolution).
+    /// error code; a response with no usable coordinator host/port is also
+    /// `GroupError` with `COORDINATOR_NOT_AVAILABLE`. Transport errors —
+    /// including coordinator DNS failures from the shared asynchronous resolver
+    /// — are propagated unchanged (with their structured I/O kind/source).
     async fn find_group_coordinator(&self, group_id: &str) -> Result<SocketAddr> {
-        let request = FindCoordinatorRequest {
-            key: group_id.to_string(),
-            key_type: 0,
-            coordinator_keys: vec![group_id.to_string()],
-        };
-
-        const MAX_ATTEMPTS: u32 = 10;
-        let mut last_code = KafkaErrorCode::NONE;
-        for attempt in 1..=MAX_ATTEMPTS {
-            let response: FindCoordinatorResponse =
-                self.cluster.send_to_any_broker(&request).await?;
-
-            let code = coordinator_error_code(&response);
-            let error = KafkaErrorCode::from_i16(code);
-            if error.is_ok() {
-                let (host, port) =
-                    coordinator_host_port(&response).ok_or_else(|| KafkaError::GroupError {
-                        group_id: group_id.to_string(),
-                        error: KafkaErrorCode::COORDINATOR_NOT_AVAILABLE,
-                    })?;
-                return net::lookup_host(format!("{host}:{port}"))
-                    .await
-                    .map_err(|e| {
-                        KafkaError::io_context(
-                            format!("failed to resolve group coordinator {host}:{port}"),
-                            e,
-                        )
-                    })?
-                    .next()
-                    .ok_or_else(|| KafkaError::GroupError {
-                        group_id: group_id.to_string(),
-                        error: KafkaErrorCode::COORDINATOR_NOT_AVAILABLE,
-                    });
-            }
-
-            last_code = error;
-            // Central broker-code retry policy: protocol-retriable coordinator
-            // codes, UNKNOWN_SERVER_ERROR(-1) and REBALANCE_IN_PROGRESS.
-            if !KafkaError::broker_code_is_retryable(error) || attempt == MAX_ATTEMPTS {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-
-        Err(KafkaError::GroupError {
-            group_id: group_id.to_string(),
-            error: last_code,
-        })
+        find_coordinator(
+            &self.cluster,
+            group_id,
+            CoordinatorKind::Group,
+            CoordinatorLookup::group_retry(),
+        )
+        .await
     }
 
     /// Resolve the current controller's address.
@@ -2843,33 +2805,6 @@ fn delete_acls_needs_controller_retry(response: &DeleteAclsResponse) -> bool {
 /// response and is therefore safe to retry.
 fn alter_configs_needs_controller_retry(response: &AlterConfigsResponse) -> bool {
     all_items_not_controller(response.responses.iter().map(|r| r.error_code))
-}
-
-/// Extract the error code from a `FindCoordinatorResponse`, checking both the
-/// top-level (legacy) field and the per-coordinator entry.
-fn coordinator_error_code(response: &FindCoordinatorResponse) -> i16 {
-    if response.error_code != 0 {
-        return response.error_code;
-    }
-    response
-        .coordinators
-        .first()
-        .map(|c| c.error_code)
-        .unwrap_or(0)
-}
-
-/// Extract `(host, port)` from a `FindCoordinatorResponse`, supporting both the
-/// legacy top-level fields and the v4+ coordinator list. Returns `None` when
-/// neither carries a host.
-fn coordinator_host_port(response: &FindCoordinatorResponse) -> Option<(String, i32)> {
-    if !response.host.is_empty() {
-        return Some((response.host.clone(), response.port));
-    }
-    response
-        .coordinators
-        .first()
-        .filter(|c| !c.host.is_empty())
-        .map(|c| (c.host.clone(), c.port))
 }
 
 /// How an `OffsetFetchResponse` identified a topic.

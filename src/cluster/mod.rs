@@ -2,9 +2,12 @@
 
 mod address;
 mod broker;
+mod coordinator;
 mod metadata;
 
+pub(crate) use address::{resolve, resolve_host_port};
 pub(crate) use broker::BrokerManager;
+pub(crate) use coordinator::{CoordinatorKind, CoordinatorLookup, find_coordinator};
 pub use metadata::MetadataCache;
 
 use std::net::SocketAddr;
