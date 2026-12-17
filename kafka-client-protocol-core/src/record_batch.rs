@@ -499,66 +499,71 @@ impl Record {
     /// 解码 Record
     fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
         let length_raw = decode_varint(buf)?;
-        if length_raw < 0 {
-            return Err(ProtocolError::invalid_data(format!(
-                "Record length is negative: {}",
-                length_raw
-            )));
+        let length = usize::try_from(length_raw).map_err(|_| {
+            ProtocolError::invalid_data(format!("Record length is negative: {length_raw}"))
+        })?;
+        let length_i32 = i32::try_from(length).map_err(|_| {
+            ProtocolError::invalid_data(format!("Record length exceeds i32: {length}"))
+        })?;
+
+        if buf.remaining() < length {
+            return Err(ProtocolError::insufficient_data(length, buf.remaining()));
         }
-        let length = length_raw as i32;
+        // Bound every field read to the declared record length: a malformed
+        // record must not consume bytes that belong to the next record.
+        let mut record = buf.split_to(length);
 
-        let _record_start = buf.len();
-        let _expected_end = _record_start.saturating_sub(length as usize);
-        let _ = _expected_end; // 暂时未使用
-
-        if buf.remaining() < length as usize {
-            return Err(ProtocolError::insufficient_data(
-                length as usize,
-                buf.remaining(),
-            ));
+        if record.remaining() < 1 {
+            return Err(ProtocolError::insufficient_data(1, record.remaining()));
         }
-
-        let attributes = buf.get_i8();
-        let timestamp_delta = decode_varint(buf)?;
-        let offset_delta = decode_varint(buf)? as i32;
+        let attributes = record.get_i8();
+        let timestamp_delta = decode_varint(&mut record)?;
+        let offset_delta = decode_varint(&mut record)? as i32;
 
         // 键
-        let key_len = decode_varint(buf)?;
+        let key_len = decode_varint(&mut record)?;
         let key = if key_len >= 0 {
             let len = key_len as usize;
-            if buf.remaining() < len {
-                return Err(ProtocolError::insufficient_data(len, buf.remaining()));
+            if record.remaining() < len {
+                return Err(ProtocolError::insufficient_data(len, record.remaining()));
             }
-            Some(buf.copy_to_bytes(len))
+            Some(record.copy_to_bytes(len))
         } else {
             None
         };
 
         // 值
-        let value_len = decode_varint(buf)?;
+        let value_len = decode_varint(&mut record)?;
         let value = if value_len >= 0 {
             let len = value_len as usize;
-            if buf.remaining() < len {
-                return Err(ProtocolError::insufficient_data(len, buf.remaining()));
+            if record.remaining() < len {
+                return Err(ProtocolError::insufficient_data(len, record.remaining()));
             }
-            Some(buf.copy_to_bytes(len))
+            Some(record.copy_to_bytes(len))
         } else {
             None
         };
 
         // 头
-        let headers_count_raw = decode_varint(buf)?;
-        if headers_count_raw < 0 || headers_count_raw as usize > buf.remaining() {
+        let headers_count_raw = decode_varint(&mut record)?;
+        if headers_count_raw < 0 || headers_count_raw as usize > record.remaining() {
             return Err(ProtocolError::invalid_data("Invalid headers count"));
         }
         let headers_count = headers_count_raw as i32;
         let mut headers = Vec::with_capacity(headers_count as usize);
         for _ in 0..headers_count {
-            headers.push(Header::decode(buf)?);
+            headers.push(Header::decode(&mut record)?);
+        }
+
+        if record.remaining() != 0 {
+            return Err(ProtocolError::invalid_data(format!(
+                "Record has {} trailing byte(s) after declared length {length}",
+                record.remaining()
+            )));
         }
 
         Ok(Record {
-            length,
+            length: length_i32,
             attributes,
             timestamp_delta,
             offset_delta,
@@ -627,6 +632,26 @@ impl Header {
 // ============================================================================
 // Message trait 实现
 // ============================================================================
+
+impl RecordBatch {
+    /// Decode every record batch contained in a Kafka `records` byte buffer.
+    ///
+    /// A Kafka `records` field is a sequence of record batches (a fetch
+    /// response may pack several batches for one partition). The
+    /// [`Message::decode`] implementation consumes exactly one batch; this
+    /// helper iterates until the buffer is empty, so callers that need all
+    /// records in a response can decode the whole record set.
+    ///
+    /// Returns an error for truncated batches or trailing bytes that do not
+    /// form a complete batch.
+    pub fn decode_all(buf: &mut Bytes) -> ProtocolResult<Vec<Self>> {
+        let mut batches = Vec::new();
+        while !buf.is_empty() {
+            batches.push(<Self as Message>::decode(buf, 0)?);
+        }
+        Ok(batches)
+    }
+}
 
 impl Message for RecordBatch {
     fn type_name() -> &'static str {
@@ -1603,5 +1628,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn decode_all_decodes_multiple_batches_and_rejects_trailing_bytes() {
+        let mut first = RecordBatch::new(0);
+        first.add_record(Record::new(0, 0).with_value(b"first".as_slice()));
+        let mut second = RecordBatch::new(10);
+        second.add_record(Record::new(0, 0).with_value(b"second".as_slice()));
+
+        let mut encoded = BytesMut::new();
+        first.encode(&mut encoded, 0).unwrap();
+        second.encode(&mut encoded, 0).unwrap();
+
+        let mut bytes = encoded.clone().freeze();
+        let batches = RecordBatch::decode_all(&mut bytes).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].base_offset, 0);
+        assert_eq!(
+            batches[0].records[0].value.as_deref(),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(batches[1].base_offset, 10);
+        assert_eq!(
+            batches[1].records[0].value.as_deref(),
+            Some(b"second".as_slice())
+        );
+        assert!(bytes.is_empty());
+
+        // Truncated trailing batch is an error rather than silently ignored.
+        let mut truncated = encoded.clone();
+        truncated.truncate(truncated.len() - 3);
+        let mut bytes = truncated.freeze();
+        assert!(RecordBatch::decode_all(&mut bytes).is_err());
+    }
+
+    #[test]
+    fn record_decode_rejects_bytes_beyond_declared_length() {
+        let record = Record::new(0, 0).with_value(b"payload".as_slice());
+        let mut buf = BytesMut::new();
+        record.encode(&mut buf).unwrap();
+
+        // Grow the declared length by one and append one trailing byte inside
+        // the record: the decoder must reject the unconsumed record payload.
+        let body_len = buf.len() - 1;
+        let mut malformed = BytesMut::new();
+        encode_varint(&mut malformed, (body_len + 1) as i64);
+        malformed.extend_from_slice(&buf[1..]);
+        malformed.put_u8(0xFF);
+        let mut bytes = malformed.freeze();
+        let err = Record::decode(&mut bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("trailing"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn record_decode_does_not_read_past_declared_length() {
+        let first_record = Record::new(0, 0).with_value(b"first-record".as_slice());
+        let second_record = Record::new(0, 0).with_value(b"second-record".as_slice());
+        let mut first_buf = BytesMut::new();
+        first_record.encode(&mut first_buf).unwrap();
+        let mut second_buf = BytesMut::new();
+        second_record.encode(&mut second_buf).unwrap();
+
+        // The first record's varint length is a single byte for this size.
+        assert!(first_buf.len() < 128);
+        let first_body_len = first_buf.len() - 1;
+        let mut malformed = BytesMut::new();
+        malformed.put_u8((first_body_len - 2) as u8);
+        malformed.extend_from_slice(&first_buf[1..]);
+        malformed.extend_from_slice(&second_buf);
+
+        let mut bytes = malformed.freeze();
+        assert!(
+            Record::decode(&mut bytes).is_err(),
+            "truncated first record must not borrow bytes from the second record"
+        );
     }
 }

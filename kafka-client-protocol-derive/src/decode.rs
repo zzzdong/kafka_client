@@ -508,8 +508,8 @@ fn generate_decode_body_inner(field: &FieldInfo, flexible: bool) -> TokenStream 
             #decode_ident(buf, |b| <#vec_inner_ty as ::kafka_client_protocol_core::Message>::#item_decode_method(b, version))?
         }
     } else {
-        // 对于非 Vec 类型，使用字符串比较
-        let inner_ty_str = quote! { #inner_ty }.to_string();
+        // 对于非 Vec 类型，按线格式类型名（忽略路径限定）比较
+        let inner_ty_str = FieldInfo::wire_type_name(&inner_ty);
 
         // 根据类型生成解码代码
         if inner_ty_str == "String" {
@@ -539,14 +539,14 @@ fn generate_decode_body_inner(field: &FieldInfo, flexible: bool) -> TokenStream 
             };
             quote! { <uuid::Uuid as ::kafka_client_protocol_core::Message>::#decode_method(buf, version)? }
         } else {
-            // 将字符串转换为 Ident
-            let type_ident = syn::Ident::new(&inner_ty_str, proc_macro2::Span::call_site());
             let decode_method = if flexible {
                 syn::Ident::new("flexible_decode", proc_macro2::Span::call_site())
             } else {
                 syn::Ident::new("decode", proc_macro2::Span::call_site())
             };
-            quote! { <#type_ident as ::kafka_client_protocol_core::Message>::#decode_method(buf, version)? }
+            // Use the original type tokens so path-qualified/custom types
+            // (`crate::Foo`, `my_mod::Bar<T>`) do not need to be a bare Ident.
+            quote! { <#inner_ty as ::kafka_client_protocol_core::Message>::#decode_method(buf, version)? }
         }
     }
 }

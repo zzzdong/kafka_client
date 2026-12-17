@@ -21,12 +21,8 @@ pub fn generate_default_value(field: &FieldInfo) -> TokenStream {
         let inner_ty = FieldInfo::extract_option_inner(&field.ty);
         let kind = inner_ty
             .as_ref()
-            .map(|ty| {
-                quote::ToTokens::to_token_stream(ty)
-                    .to_string()
-                    .replace(' ', "")
-            })
-            .unwrap_or_else(|| field.type_str());
+            .map(FieldInfo::wire_type_name)
+            .unwrap_or_else(|| FieldInfo::wire_type_name(&field.ty));
 
         if default == "null" || default == "None" {
             return if field.is_option() {
@@ -74,7 +70,8 @@ fn default_token(default: &str, kind: &str) -> TokenStream {
         return match kind {
             "String" => quote! { String::new() },
             "Bytes" => quote! { ::kafka_client_protocol_core::bytes::Bytes::new() },
-            k if k.starts_with("Vec<") => quote! { Vec::new() },
+            "Option" => quote! { None },
+            k if k == "Vec" || k.starts_with("Vec<") => quote! { Vec::new() },
             _ => quote! { Default::default() },
         };
     }

@@ -116,22 +116,22 @@ impl FieldInfo {
 
     /// 检查类型是否是 String
     pub fn is_string(&self) -> bool {
-        self.type_str() == "String"
+        Self::wire_type_name(&self.ty) == "String"
     }
 
     /// 检查类型是否是 Bytes
     pub fn is_bytes(&self) -> bool {
-        self.type_str() == "Bytes"
+        Self::wire_type_name(&self.ty) == "Bytes"
     }
 
     /// 检查类型是否是 bool
     pub fn is_bool(&self) -> bool {
-        self.type_str() == "bool"
+        Self::wire_type_name(&self.ty) == "bool"
     }
 
     /// 检查类型是否是整数类型
     pub fn is_integer(&self) -> bool {
-        let s = self.type_str();
+        let s = Self::wire_type_name(&self.ty);
         matches!(
             s.as_str(),
             "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
@@ -140,7 +140,7 @@ impl FieldInfo {
 
     /// 检查类型是否是浮点类型
     pub fn is_float(&self) -> bool {
-        self.type_str() == "f64"
+        Self::wire_type_name(&self.ty) == "f64"
     }
 
     /// 检查类型是否是数字类型
@@ -151,7 +151,7 @@ impl FieldInfo {
 
     /// 检查类型是否是 UUID
     pub fn is_uuid(&self) -> bool {
-        self.type_str() == "Uuid"
+        Self::wire_type_name(&self.ty) == "Uuid"
     }
 
     /// 检查字段是否在指定版本存在
@@ -262,30 +262,42 @@ impl FieldInfo {
 
     // ============ 静态辅助方法 ============
 
+    /// Last path segment of a `Type::Path` (`Option<T>`, `std::option::Option<T>`
+    /// and `core::option::Option<T>` all yield the `Option` segment).
+    fn last_segment(ty: &Type) -> Option<&syn::PathSegment> {
+        match ty {
+            Type::Path(type_path) => type_path.path.segments.last(),
+            _ => None,
+        }
+    }
+
+    /// Wire-level type name, independent of how the type was imported/qualified.
+    ///
+    /// `bytes::Bytes` -> `Bytes`, `std::string::String` -> `String`,
+    /// `std::primitive::i32` -> `i32`, `Vec<T>`/`Option<T>` -> `Vec`/`Option`.
+    /// Non-path types fall back to their compact token string.
+    pub(crate) fn wire_type_name(ty: &Type) -> String {
+        if let Some(segment) = Self::last_segment(ty) {
+            return segment.ident.to_string();
+        }
+        quote::ToTokens::to_token_stream(ty)
+            .to_string()
+            .replace(' ', "")
+    }
+
     /// 检查类型是否是 Option<T>
     pub fn is_option_type(ty: &Type) -> bool {
-        if let Type::Path(type_path) = ty
-            && let Some(segment) = type_path.path.segments.first()
-        {
-            return segment.ident == "Option";
-        }
-        false
+        Self::last_segment(ty).is_some_and(|segment| segment.ident == "Option")
     }
 
     /// 检查类型是否是 Vec<T>
     pub fn is_vec_type(ty: &Type) -> bool {
-        if let Type::Path(type_path) = ty
-            && let Some(segment) = type_path.path.segments.first()
-        {
-            return segment.ident == "Vec";
-        }
-        false
+        Self::last_segment(ty).is_some_and(|segment| segment.ident == "Vec")
     }
 
     /// 从 Option<T> 中提取内部类型
     pub fn extract_option_inner(ty: &Type) -> Option<Type> {
-        if let Type::Path(type_path) = ty
-            && let Some(segment) = type_path.path.segments.first()
+        if let Some(segment) = Self::last_segment(ty)
             && segment.ident == "Option"
             && let PathArguments::AngleBracketed(args) = &segment.arguments
             && let Some(GenericArgument::Type(inner)) = args.args.first()
@@ -304,7 +316,7 @@ impl FieldInfo {
         if let Some(item) = Self::extract_vec_inner(&inner) {
             return Some(OptionInner::Vec(item));
         }
-        match type_token_string(&inner).as_str() {
+        match Self::wire_type_name(&inner).as_str() {
             "String" => Some(OptionInner::String),
             "Bytes" => Some(OptionInner::Bytes),
             // Kafka forbids nullable scalars/uuid; keep the self-describing
@@ -317,8 +329,7 @@ impl FieldInfo {
 
     /// 从 Vec<T> 中提取内部类型
     pub fn extract_vec_inner(ty: &Type) -> Option<Type> {
-        if let Type::Path(type_path) = ty
-            && let Some(segment) = type_path.path.segments.first()
+        if let Some(segment) = Self::last_segment(ty)
             && segment.ident == "Vec"
             && let PathArguments::AngleBracketed(args) = &segment.arguments
             && let Some(GenericArgument::Type(inner)) = args.args.first()
@@ -327,13 +338,6 @@ impl FieldInfo {
         }
         None
     }
-}
-
-/// 类型 token 的紧凑字符串表示（无空格），用于与已知类型名比较。
-fn type_token_string(ty: &Type) -> String {
-    quote::ToTokens::to_token_stream(ty)
-        .to_string()
-        .replace(' ', "")
 }
 
 /// 字段解析状态

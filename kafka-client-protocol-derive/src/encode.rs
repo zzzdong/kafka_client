@@ -211,7 +211,7 @@ fn generate_encode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
     } else if field.is_bool() {
         quote! { buf.put_i8(self.#field_name as i8); }
     } else if field.is_integer() {
-        let ty_str = field.type_str();
+        let ty_str = FieldInfo::wire_type_name(&field.ty);
         let put_method = format!("put_{}", ty_str);
         let put_ident = syn::Ident::new(&put_method, proc_macro2::Span::call_site());
         quote! { buf.#put_ident(self.#field_name); }
