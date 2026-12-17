@@ -1,5 +1,268 @@
 # Changelog
 
+## [0.11.0] - 2026-12-18
+
+Second architecture and semantics batch for the 2026-12-17 review (D-02
+tombstone, D-03, D-05, D-06 remainder, D-07, Q-01 remainder,
+Q-02/Q-04/Q-06/Q-07). Intentional breaking changes below (pre-1.0 semver).
+
+### Added
+
+- **Layered error model (D-05)**: `ErrorLayer`
+  (`Transport`/`Protocol`/`Broker`/`Authentication`/`Configuration`/
+  `ClientState`) and `KafkaError::layer()`; structured `KafkaError::Io`
+  (keeps `io::ErrorKind`, message and source), `TlsError` (keeps address,
+  `ErrorKind`, message and source), and `Protocol(ProtocolFailure)` with
+  `ProtocolFailureKind` (InsufficientData/DataTooLarge/CrcMismatch/Framing/
+  InvalidData/UnsupportedVersion/Encode). `ErrorSource` is a cloneable
+  type-erased cause reachable through `std::error::Error::source()`;
+  `KafkaError::io`, `io_context`, `io_message`, `protocol_kind`, `tls` and
+  `broker` constructors are provided. Broker errors expose
+  `KafkaError::broker_code()`. Central classification:
+  `is_retryable()`, `is_terminal()`, `is_connection_error()`,
+  `is_connection_corrupted()`, `broker_code_is_retryable()` and
+  `broker_code_needs_metadata_refresh()`; producer, consumer, admin,
+  transaction, group RPC and cluster connection code all use this policy.
+  `KafkaError`, `ErrorLayer`, `ProtocolFailureKind` and `BufferResource` are
+  `#[non_exhaustive]`. New crate-root re-exports: `BrokerConnError`,
+  `BrokerConnErrors`, `BufferResource`, `ErrorLayer`, `ErrorSource`,
+  `ProtocolFailure`, `ProtocolFailureKind`, `SaslError`.
+- **Standard consumer group protocol (D-03)**: consumer subscription metadata
+  is now `i16 version + ConsumerProtocolSubscription` (v2: sorted topics,
+  `user_data=None`, previous assignment in the standard `owned_partitions`
+  field, real `generation_id`); `ConsumerProtocolAssignment` is encoded and
+  decoded with its leading `i16` version prefix (v0/v1 emitted, Java v3
+  accepted). `Sticky` assignment derives previous ownership from standard
+  `owned_partitions`, so assignment payloads interoperate with Java
+  `StickyAssignor`/`RangeAssignor`/`RoundRobinAssignor` on the wire (mixed
+  Rust/Java groups are covered by `tests/java_interop.rs`). Assignment honors
+  every member's subscription topics (the union is assigned, each topic only
+  among its subscribers;  `Range`, Java-style global `RoundRobin` and
+  `Sticky`), and sticky ownership conflicts prefer the higher
+  `generation_id` (`-1` for members without a generation).
+- **Consumer group resilience (D-03/D-05)**: heartbeat failures for
+  `NOT_COORDINATOR`/`COORDINATOR_NOT_AVAILABLE`/`COORDINATOR_LOAD_IN_PROGRESS`
+  invalidate the coordinator and trigger a rejoin; coordinator addresses
+  refreshed by offset commits are propagated to the heartbeat actor.
+  Retryable JoinGroup/SyncGroup/coordinator lookup failures preserve the
+  member id, generation and previous assignment (with jittered backoff)
+  instead of clearing the membership; only `UNKNOWN_MEMBER_ID`,
+  `ILLEGAL_GENERATION` (generation only) or non-retryable failures reset it.
+- **Tombstones (D-02)**: `ConsumerRecord.value` and `ProducerRecord.value` are
+  `Option<Bytes>` (`None` = Kafka null value/tombstone, `Some(Bytes::new())`
+  = empty value). `ProducerRecord::tombstone(topic)`, `with_value`,
+  `without_value` and `is_tombstone` support producing tombstones; null
+  values are preserved through batching, retries, compression, transactions
+  and `READ_COMMITTED` filtering.
+- **Configuration validation and fallible factories (D-07)**:
+  `ProducerConfig::validate()` and `ConsumerConfig::validate()` reject
+  unusable/contradictory configurations (zero buffers/queues, `acks` outside
+  -1/0/1, idempotence/transaction conflicts, out-of-range timeouts, empty
+  group id, zero poll/fetch limits, heartbeat >= session timeout in group
+  mode, ...) with `KafkaError::InvalidConfiguration`.
+  `Client::producer`, `producer_default`, `consumer` and `consumer_default`
+  validate before any RPC/spawn and return `Result`.
+- **Observable handle results (D-07)**: `OffsetHandle::get` ->
+  `Result<Option<i64>>`, `OffsetHandle::set` -> `Result<()>` (validated and
+  acknowledged by the orchestrator); `GroupHandle::assignment`,
+  `generation` and `member_id` return `Result`. A terminated consumer reports
+  `ConnectionClosed` instead of default values.
+- **Shared coordinator and DNS resolution (D-06)**: `cluster::coordinator`
+  centralizes the `FindCoordinator` request, legacy/v4+ response parsing,
+  async DNS, retry/deadline policy and error mapping for consumer groups,
+  admin and transactions. All hostname resolution (bootstrap servers,
+  coordinator lookups, metadata and broker pool) now goes through async
+  `cluster::address`; `resolve_host_port` accepts `host:port` and
+  `[::1]:port`, and DNS failures are transport-layer `Io` errors with their
+  source preserved.
+- **Module splits (Q-01)**: `src/connection/mod.rs` is split into
+  `handle`, `reactor`, `sequential`, `builder` and `handshake`; `src/admin.rs`
+  is split into topic/group/offset/acl/config/record modules (public
+  `kafka_client::admin::*` paths unchanged). `src/producer`, `src/consumer`,
+  `krb5-gss::gss` and `krb5-gss::kerberos::crypto` were already split in
+  0.10/0.11.
+- **Tests and CI (Q-07)**: `tests/java_interop.rs` plus
+  `tests/fixtures/interop/InteropConsumer.java` exercise mixed Rust/Java
+  consumer groups (two rebalance directions; gated by `KAFKA_INTEROP_JAVA=1`);
+  `tests/fault_injection.rs` covers metadata/topic recreation recovery;
+  connection tests cover slow/truncated/disconnected brokers and request
+  timeouts; broker tests cover reconnect single-flight and exponential
+  backoff. `tests/consumer_semantics.rs` adds tombstone and transactional
+  tombstone coverage. New tests are wired into CI and
+  `tests/run-all-tests.sh`: `fault_injection` (plus `admin`, `producer_api`,
+  `transactions` and `consumer_api`, which were missing from the single-node
+  CI job) runs in CI; `tests/run-all-tests.sh` now also starts the
+  single-node compose stack for `fault_injection` and `java_interop` (which
+  skips cleanly unless `KAFKA_INTEROP_JAVA=1` plus Java and `kafka-clients`
+  are available). `java_interop` is opt-in locally and is not part of the
+  default CI matrix; its Java fixture also asserts that handoff commits
+  produced no `JAVA WARN`/`JAVA ERROR` lines.
+- **Protocol crates 0.3.1**: path-qualified field types in the derive macro
+  use their wire-level type; `Record::decode` is bounded to the declared
+  record length; `RecordBatch::decode_all` decodes multi-batch records
+  payloads; nullable-version transition and multi-batch golden tests.
+  `FetchResponse` partition records are now `Option<Vec<RecordBatch>>` and
+  the derive supports `encoded_as_bytes` on `Option<Vec<T>>` (concatenated
+  payload, summed size, loop decode rejecting trailing/truncated bytes);
+  every record batch in a fetch response is decoded and delivered (no silent
+  truncation to the first batch). `FetchSnapshotResponse`/`ShareFetchResponse`
+  and `ProduceRequest` keep their single-batch representations.
+  `VersionRange::try_parse` returns a structured `ProtocolError` (and
+  `VersionRange::parse` falls back to `VersionRange::All` instead of panicking
+  on malformed input); malformed `#[kafka(...)]` derive attributes now produce
+  compile errors instead of being silently ignored, and malformed version
+  ranges or unsupported/type-mismatched default expressions are compile
+  errors rather than silent `All`/zero fallbacks. Protocol, derive, codegen,
+  test and example comments are in English (Q-06).
+  `krb5-gss` 0.3.1 is an internal module split (public paths unchanged);
+  `kafka_client` depends on `kafka-client-protocol(-core)` and `krb5-gss`
+  0.3.1.
+
+### Changed
+
+- **Breaking (errors)**: `KafkaError::Io(String)` is now
+  `Io { kind, message, source }`; `TlsError { addr, details }` is now
+  `TlsError { addr, kind, message, source }`; `Protocol(String)` and
+  `ProtocolError(String)`, plus `Utf8(String)` and `Base64(String)`, are
+  merged into `Protocol(ProtocolFailure)` (with `InsufficientData`,
+  `DataTooLarge`, `CrcMismatch`, `Utf8`, `Base64` and other causes
+  represented by `ProtocolFailureKind`); `AdminError` becomes
+  `BrokerError { operation, code, message }`; `BrokerErrors` becomes
+  `BrokerConnErrors`; producer buffer-limit failures are
+  `BufferLimitExceeded { resource, limit, requested }` instead of
+  `DataTooLarge`. `Display` output for protocol/transport errors changed
+  accordingly. `KafkaError` is `#[non_exhaustive]`.
+- **Behavior (errors)**: retryability follows one central policy:
+  `UNKNOWN_SERVER_ERROR` (`-1`) and `REBALANCE_IN_PROGRESS` are retryable,
+  decode/validation/TLS/auth/config errors are terminal, and only
+  framing/correlation corruption triggers the cluster layer's
+  reconnect-and-retry-once path. Consumer fetches now surface terminal
+  transport/protocol errors to `poll()` instead of retrying forever; SASL
+  SCRAM failures keep their `SaslError` instead of being flattened into
+  `AuthenticationFailed`; group/transaction coordinator lookups preserve
+  broker error codes (`GroupError` / `BrokerError`). Under TLS/SASL_SSL, a
+  TCP connection failure (refused/timeout/reset) is now a retryable
+  `KafkaError::Io`, while only TLS handshake/certificate/configuration
+  failures are the terminal `KafkaError::TlsError`.
+- **Breaking (consumer group protocol)**: `PartitionAssignmentStrategy::
+  CooperativeSticky` is removed; it only performed eager sticky balancing
+  under a misleading protocol name. `Sticky` is eager sticky over the
+  standard subscription and negotiates `sticky`; KIP-429 incremental
+  rebalancing is not implemented. 0.10 and 0.11 members cannot share a group
+  (0.10 used a private `user_data` assignment encoding and unversioned
+  SyncGroup assignments).
+- **Behavior (consumer group)**: heartbeat `NOT_COORDINATOR`/`COORDINATOR_*`
+  errors now invalidate the coordinator and trigger a rejoin instead of being
+  ignored; retryable Join/Sync/coordinator-discovery failures preserve the
+  membership and previous assignment; heterogeneous topic subscriptions are
+  assigned across the subscribing members; sticky conflicts prefer the higher
+  generation. Consumer paths without a coordinator now report
+  `GroupError(COORDINATOR_NOT_AVAILABLE)`.
+- **Breaking (protocol 0.3.1)**: `FetchResponse` `PartitionData.records` is
+  `Option<Vec<RecordBatch>>`; parsing rejects trailing/truncated batch bytes
+  instead of ignoring them. Derive attributes with invalid version ranges or
+  unsupported default expressions fail compilation instead of falling back
+  silently.
+- **Breaking (records)**: `ConsumerRecord.value`/`ProducerRecord.value` are
+  `Option<Bytes>`; `ProducerRecord::new` keeps its `Bytes` value parameter
+  (use `tombstone()`/`with_value()` for null/other values).
+- **Breaking (client API)**: `Client::close(self)` consumes the client;
+  `Client::producer`/`producer_default` and `Client::consumer`/
+  `consumer_default` return `Result`; `OffsetHandle`/`GroupHandle` query
+  methods return `Result`; `NewTopic` with `replica_assignments` always
+  sends `num_partitions=-1`/`replication_factor=-1` regardless of the
+  values passed to `NewTopic::new`.
+- **Breaking (producer config)**: `acks = 0/1` is rejected while idempotence
+  is enabled (the default); disable idempotence with
+  `with_idempotence(false)` first. `with_acks(0/1)` no longer silently keeps
+  `acks=-1`. `transactional_id` must be non-empty. `Producer::new`
+  validates before querying the broker.
+- **Behavior (producer)**: `retries` now counts retries after the initial
+  attempt (`0` = no retry for non-idempotent producers, `1` = one retry; each
+  `MESSAGE_TOO_LARGE` split half gets its own `1 + retries` budget;
+  transaction control-plane RPCs keep `max(1, retries)` total attempts, as
+  documented). Retryable missing-topic/stale-leader failures refresh metadata
+  between attempts (bounded by the deadline) and re-resolve topic ids/leaders,
+  so a send during a topic-recreate window can recover within the same call
+  instead of waiting for `delivery_timeout_ms`; aggregate `MESSAGE_TOO_LARGE`
+  responses split directly instead of re-sending the oversized chunk. If the
+  deadline expires during retries, the last real produce error is reported
+  instead of an overwriting `RequestTimeout`.
+- **Breaking (consumer config)**: configurations that could panic or wedge
+  the orchestrator (`max_poll_records=0`, zero `retry_backoff`, timeouts
+  outside `[1ms, i32::MAX ms]`, zero fetch
+  budgets, empty group id, `heartbeat_interval >= session_timeout` in group
+  mode) are rejected at construction. `max_wait = 0` is accepted, and
+  `auto_commit_interval` only needs to be non-zero when auto-commit is active
+  in group mode; the orchestrator only starts the auto-commit timer then.
+- **Behavior (cluster/connection)**: connection, cluster, SASL, transport
+  and wire code no longer panic on non-test paths; dead cluster/SCRAM
+  helpers are removed; metadata topic ids without names are no longer mapped
+  to an empty topic name; broker address lookup uses the resolved socket
+  address; a missing KDC host falls back to realm/localhost as documented.
+- **Behavior (coordinator lookup)**: consumer/admin group lookups report a
+  missing coordinator host/port as `GroupError(COORDINATOR_NOT_AVAILABLE)`
+  (consumer previously returned `NoCoordinator`); transaction lookups return
+  the structured `BrokerError` when retryable coordinator codes exhaust the
+  attempt budget before the deadline (previously `RequestTimeout`; an elapsed
+  deadline still yields `RequestTimeout`) and retry DNS failures as transport
+  errors within the deadline (terminal TLS/auth/config/protocol errors are
+  not retried). `send_offsets_to_transaction` resolves the consumer-group
+  coordinator through the same transaction-bounded policy, so its broker
+  errors surface as `GroupError` (with the original code), a missing
+  coordinator as `GroupError(COORDINATOR_NOT_AVAILABLE)`, and exhausted
+  retryable codes as the structured `GroupError` rather than `RequestTimeout`
+  / `NoCoordinator`. Malformed bootstrap strings and port 0 now fail with
+  `InvalidConfiguration` (previously `Io`/accepted); DNS lookup failures are
+  normalized to a retryable transport `Io(AddrNotAvailable)` with the
+  resolver error preserved as `source` (so `is_retryable()` agrees with the
+  transaction retry policy).
+- **Docs/comments (Q-06)**: remaining source, protocol-crate, test and
+  example comments are in English.
+
+### Fixed
+
+- Stale topic-id recovery after a topic is deleted and recreated with the same
+  name (new topic UUID):
+  - `tests/fault_injection.rs` now covers the full matrix: a group consumer's
+    `subscribe()` no longer fails with `UNKNOWN_TOPIC_ID` during OffsetFetch
+    (metadata is refreshed and the request rebuilt with the new id, bounded to
+    two stale retries with a short backoff); broker error codes are evaluated
+    before topic-name resolution, so a missing name/id during the recreate
+    window still yields a retryable `GroupError` instead of a terminal protocol
+    error;
+  - an active direct consumer whose broker-side fetch session still referenced
+    the old topic id now drops the incremental session, force-refreshes
+    metadata and sends a full request with the new id (previously it looped
+    forever on `Incremental partitions=0` with `UNKNOWN_TOPIC_ID`).
+    `UNKNOWN_TOPIC_OR_PARTITION` instead uses a debounced refresh and retries
+    normally, escalating to a session reset only when the topic id or leader
+    changed; unresolvable fetch entries are counted per broker and reported
+    as structured errors after two recovery attempts;
+  - a producer retries with topic ids re-resolved from current metadata and
+    refreshes metadata between attempts (including `PartitionNotFound`/
+    `TopicNotFound` while a recreated topic is still appearing), so a single
+    `send()` self-heals within the delivery deadline instead of waiting for
+    the metadata TTL (sequence/idempotence/transaction and deadline semantics
+    unchanged);
+  - offset commits rebuild their topic ids from current metadata per attempt
+    and retry stale-topic responses after a bounded refresh, while preserving
+    other coordinator/retryable error handling and final error codes; the
+    committed position is submitted to the recreated topic's new id.
+- Consumer group coordinators are resolved asynchronously (the consumer
+  previously used blocking `to_socket_addrs`), through one shared
+  implementation used by consumer, admin and transaction producers.
+- `From<io::Error>` and TLS/transport error paths no longer lose the original
+  `io::ErrorKind` or inner source; error chains are traversable via
+  `std::error::Error::source()`.
+- Metadata cache no longer reports an empty topic name for a name-less topic
+  id; `get_broker_by_address` works with hostname-advertised brokers.
+- SCRAM primitives return `SaslError::MechanismNotSupported` for non-SCRAM
+  mechanisms instead of panicking.
+- Test robustness: the transactional failure test in
+  `tests/producer_accumulator.rs` uses a delivery timeout that tolerates
+  first-time transaction-coordinator creation on a fresh broker.
+
 ## [0.10.0] - 2026-12-18
 
 Architecture and semantics overhaul for the P2 items of the 2026-12-17

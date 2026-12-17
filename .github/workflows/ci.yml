@@ -118,7 +118,7 @@ jobs:
       - name: Build tests
         run: cargo test --no-run --features integration_tests
       - name: Run single-node tests
-        run: cargo test --test produce_consume --test produce_with_keys --test producer_acks --test large_batch --test multi_topic --test producer_accumulator --test consumer_semantics --features integration_tests -- --nocapture
+        run: cargo test --test produce_consume --test produce_with_keys --test producer_acks --test large_batch --test multi_topic --test producer_accumulator --test consumer_semantics --test admin --test producer_api --test transactions --test consumer_api --test fault_injection --features integration_tests -- --nocapture
         env:
           KAFKA_BOOTSTRAP: 127.0.0.1:29092
           KAFKA_CLUSTER_SIZE: 1

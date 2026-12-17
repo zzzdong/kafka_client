@@ -12,6 +12,11 @@ A pure Rust Kafka client library built on Tokio async runtime. Supports SASL aut
 - **Async/Await** - Built on Tokio for modern async Rust
 - **SASL Authentication** - Supports PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, and Kerberos (via GSSAPI)
 - **TLS Encryption** - Secure connections with configurable TLS
+- **Structured Errors** - Layered `KafkaError` with source chains, centralized retry classification and broker error codes
+- **Consumer Groups** - Standard consumer protocol, KIP-227 fetch sessions, `READ_COMMITTED` isolation and eager range/round-robin/sticky assignment
+- **Tombstones** - Nullable keys and values (`Option<Bytes>`), distinct from empty values
+- **Transactions** - Idempotent and transactional producer with consumer-offset commits (EOS)
+- **Compression** - gzip, Snappy (Kafka xerial framing), LZ4 frame and Zstandard
 - **Layered Architecture** - Clean separation between transport, protocol, and API layers
 - **High-Level API** - Easy-to-use Producer, Consumer, and Admin interfaces
 - **Low-Level Access** - Direct protocol access for advanced use cases
@@ -24,7 +29,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kafka_client = "0.10"
+kafka_client = "0.11"
 ```
 
 ## Quick Start
@@ -99,11 +104,19 @@ into one `ProduceRequest`; `send_direct` bypasses batching and retries.
 `ProducerConfig::validate` rejects unusable configurations (zero buffers or
 batches, unsupported `acks`, idempotence/transaction conflicts, out-of-range
 timeouts) with `KafkaError::InvalidConfiguration` when the producer is created.
+`retries` counts retries after the initial attempt: `0` means a non-idempotent
+producer sends once and returns the failure, `1` allows one retry, and
+idempotent/transactional producers default to effectively unlimited retries
+bounded by `delivery_timeout_ms`. Retryable missing-topic or stale-leader
+failures refresh metadata between attempts (bounded by the deadline), so a
+send started while a recreated topic or its leader is appearing can recover
+within the same call.
 
 ### Consumer
 
 ```rust
 use kafka_client::{Client, ConsumerConfig};
+use std::time::Duration;
 
 let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .build()
@@ -138,6 +151,38 @@ which is distinct from an empty value (`Some(Bytes::new())`).
 `max_poll_records`, invalid/overflowing timeouts, zero fetch limits, ...) with
 `KafkaError::InvalidConfiguration` when the consumer is created.
 
+#### Consumer groups and assignment
+
+`ConsumerConfig::with_assignment_strategy` selects `Range`, `RoundRobin` or
+`Sticky` (eager). `Sticky` exchanges previous ownership through the standard
+`ConsumerProtocolSubscription.owned_partitions` field and negotiates the
+`sticky` protocol name, matching Java's `StickyAssignor` wire format.
+Assignment is computed over the union of all members' subscriptions (members
+with different topic subscriptions only receive partitions of topics they
+subscribe to), and sticky ownership conflicts prefer the higher reported
+generation.
+KIP-429 cooperative rebalancing is not implemented, so the former
+`CooperativeSticky` variant was removed in 0.11; a Java peer configured only
+with `CooperativeStickyAssignor` shares no protocol with this client. Mixed
+Rust/Java groups using `Range`, `RoundRobin` or `Sticky` share the standard
+wire format and `Sticky` is exercised by `tests/java_interop.rs` in both
+leader directions; cross-implementation stickiness is best-effort:
+Java's eager `StickyAssignor` carries its previous assignment in `user_data`
+rather than `owned_partitions`, so only ownership reported through the
+standard field is preserved. Members from 0.10 and earlier are not
+protocol-compatible with 0.11 in the same group.
+
+Group coordination tolerates coordinator migration and transient Join/Sync
+errors: `NOT_COORDINATOR`/`COORDINATOR_*` heartbeat failures trigger
+coordinator rediscovery and a rejoin, and retryable group RPC errors preserve
+the member id, generation and sticky ownership instead of resetting the
+membership.
+
+`consumer.offsets()` (`get`, `set`, `commit`) and `consumer.group()`
+(`assignment`, `generation`, `member_id`, `heartbeat`, `leave`) return
+`Result` values: a failed query or a terminated consumer is an error rather
+than a default value.
+
 ### Admin
 
 ```rust
@@ -161,7 +206,7 @@ for entry in offsets.iter() {
     println!("{}[{}] committed={:?} lag={:?}", entry.topic, entry.partition, entry.committed_offset, entry.lag);
 }
 for error in &offsets.errors {
-    eprintln!("offset error: {error}");
+    eprintln!("offset error: {error:?}");
 }
 
 // Describe cluster
@@ -221,7 +266,7 @@ AES-128/256-CTS-HMAC-SHA256/384 (RFC 8009).
 ### TLS Encryption
 
 ```rust
-use kafka_client::{Client, TlsConfig};
+use kafka_client::{Client, SaslMechanismType, TlsConfig};
 
 let tls = TlsConfig {
     domain: "kafka.example.com".to_string(),
@@ -241,6 +286,51 @@ let client = Client::builder(vec!["127.0.0.1:9093".to_string()])
     .await?;
 ```
 
+### Error Handling
+
+`KafkaError` is layered, so callers can decide how to react without string
+matching:
+
+```rust
+use kafka_client::{ErrorLayer, KafkaError};
+
+match producer.send(record).await {
+    Ok(metadata) => println!("sent at {}", metadata.offset),
+    Err(error) => {
+        // Which layer failed: Transport / Protocol / Broker / Authentication /
+        // Configuration / ClientState.
+        let layer: ErrorLayer = error.layer();
+        // Central retry policy; producer retries call the same predicate.
+        if error.is_retryable() {
+            eprintln!("transient failure ({layer}): {error}");
+        } else {
+            // Broker-reported codes are preserved and inspectable.
+            if let Some(code) = error.broker_code() {
+                eprintln!("broker rejected the request: {code}");
+            }
+            // Underlying I/O or protocol causes remain reachable through
+            // std::error::Error::source().
+            return Err(error);
+        }
+    }
+}
+```
+
+- `KafkaError::Io` and `KafkaError::TlsError` keep the original
+  `std::io::ErrorKind` and message; when the underlying `io::Error` wraps an
+  inner error, `std::error::Error::source()` exposes it (OS-level errors
+  typically have no inner source). `KafkaError::Protocol` carries a structured
+  `ProtocolFailure` (`ProtocolFailureKind`).
+- Under TLS/SASL_SSL, TCP connection failures (refused, reset, timeout) are
+  retryable `KafkaError::Io` errors; only TLS handshake, certificate and
+  configuration failures are the terminal `KafkaError::TlsError`.
+- Broker errors keep their `KafkaErrorCode` and context (`ProduceError`,
+  `TransactionError`, `OffsetCommitError`, `GroupError`, `BrokerError`).
+- `KafkaError::is_retryable()`, `is_terminal()`, `is_connection_error()`,
+  `is_connection_corrupted()` and `broker_code_is_retryable()` are the single
+  classification policy used by the producer, consumer, admin client and
+  connection layer.
+
 ## Architecture
 
 The library uses a layered architecture for clean separation of concerns:
@@ -252,10 +342,10 @@ The library uses a layered architecture for clean separation of concerns:
 ├─────────────────────────────────────────┤
 │         Cluster Layer                   │
 │  (ClusterClient, BrokerManager,         │
-│   MetadataCache)  [crate-internal]      │
+│   MetadataCache, coordinator lookup)    │
 ├─────────────────────────────────────────┤
 │         Connection Layer                │
-│  (ConnectionHandle, reactor)            │
+│  (ConnectionHandle, reactor, builder)   │
 ├─────────────────────────────────────────┤
 │         Protocol Layer                  │
 │  (Wire Codec, Request/Response)         │
@@ -309,15 +399,50 @@ cargo run --example tls_connect
 
 ## Testing
 
-Integration tests require a running Kafka broker:
+Unit tests (including connection fault injection and broker reconnect
+single-flight/backoff tests) run without a broker:
 
 ```bash
-# Using Docker
-docker run -d --name kafka -p 9092:9092 apache/kafka:latest
-
-# Run tests
-cargo test --features integration_tests
+cargo test --workspace --lib
 ```
+
+Integration tests require a running Kafka broker (single-node or 3-broker;
+`KAFKA_BOOTSTRAP` / `KAFKA_CLUSTER_SIZE` select the target). The single-node
+compose file sets the broker properties the tests assume
+(`offsets.topic.replication.factor=1`, transaction state replication factor 1,
+`group.initial.rebalance.delay.ms=0`):
+
+```bash
+cd tests && docker compose -f docker-compose.single.yml up -d && cd ..
+
+KAFKA_BOOTSTRAP=127.0.0.1:29092 KAFKA_CLUSTER_SIZE=1 RUST_TEST_THREADS=1 \
+  cargo test --features integration_tests --test produce_consume \
+  --test consumer_semantics --test admin --test fault_injection \
+  -- --test-threads=1
+```
+
+`tests/run-all-tests.sh` starts the docker-compose stacks (single-node,
+3-broker, SASL, TLS, ACL, Kerberos and multi-broker Kerberos) and runs the
+corresponding target groups. The CI workflow runs lint/unit/MSRV/rustdoc plus
+dedicated jobs for single-node (including `admin`, `producer_api`,
+`transactions`, `consumer_api` and `fault_injection`), 3-broker, SASL, TLS,
+Kerberos and multi-broker Kerberos; ACL tests are part of
+`run-all-tests.sh`. Coverage highlights:
+
+- `tests/consumer_semantics.rs` — tombstones, `READ_COMMITTED`, poll cap and
+  seek/poll semantics.
+- `tests/fault_injection.rs` — metadata recovery after topic delete/recreate
+  (consumer offset init, active fetch sessions and producer retries).
+- `tests/java_interop.rs` — mixed Rust/Java consumer-group scenarios (both
+  leader directions), gated by `KAFKA_INTEROP_JAVA=1`; it needs `java`/`javac`
+  (`JAVA_HOME` or `PATH`) and a `kafka-clients` jar (default
+  `/usr/share/kafka/libs`, override with `KAFKA_INTEROP_KAFKA_LIBS` or
+  `KAFKA_INTEROP_KAFKA_JAR`). Without these prerequisites the test skips
+  cleanly, so it is opt-in locally and not part of the default CI matrix.
+
+SASL/TLS/ACL/Kerberos integration targets require the corresponding broker
+configuration; see [tests/run-all-tests.sh](tests/run-all-tests.sh) and the
+CI workflow for the topology each target expects.
 
 ## License
 

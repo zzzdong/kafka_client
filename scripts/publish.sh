@@ -20,6 +20,7 @@ CRATES=(
     "kafka-client-protocol-derive"
     "kafka-client-protocol-core"
     "kafka-client-protocol"
+    "krb5-gss"
 )
 
 MAIN_CRATE="."  # kafka_client (root package)
@@ -71,10 +72,11 @@ else
     echo "================================================================="
     echo "  All crates published successfully!"
     echo "  Versions published:"
-    echo "    - kafka-client-protocol-derive  (0.1.0)"
-    echo "    - kafka-client-protocol-core    (0.1.0)"
-    echo "    - kafka-client-protocol         (0.1.0)"
-    echo "    - kafka_client                  (0.1.0)"
+    for crate in "${CRATES[@]}"; do
+        version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/$crate/Cargo.toml" | head -1)"
+        echo "    - $crate  ($version)"
+    done
+    main_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)"
+    echo "    - kafka_client  ($main_version)"
     echo "================================================================="
 fi
-

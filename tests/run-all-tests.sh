@@ -15,6 +15,7 @@
 #   SASL_PASSWORD       SASL 密码（默认 admin-secret）
 #   SKIP_CLEANUP        设为非空值可跳过集群关闭
 #   TEST_FILTER         只运行特定测试文件（如 "produce_consume"）
+#   KAFKA_INTEROP_JAVA  设为 1 且本机有 Java + kafka-clients 时运行 java_interop
 
 set -euo pipefail
 
@@ -43,6 +44,11 @@ THREE_BROKER_TESTS=(
     "transactions"
     "cluster"
 )
+
+# Single-node tests (run against docker-compose.single.yml). `java_interop`
+# skips cleanly unless KAFKA_INTEROP_JAVA=1 and Java + kafka-clients are
+# available.
+SINGLE_NODE_TESTS=("fault_injection" "java_interop")
 
 SASL_TESTS=("auth")
 TLS_TESTS=("tls")
@@ -110,6 +116,7 @@ rm -rf "${SCRIPT_DIR}/fixtures/kerberos/keytabs"
 ${COMPOSE_CMD} -f docker-compose.kerberos.yml down -v 2>/dev/null || true
 ${COMPOSE_CMD} -f docker-compose.kerberos-multi.yml down -v 2>/dev/null || true
 rm -rf "${SCRIPT_DIR}/fixtures/kerberos-multi/keytabs"
+${COMPOSE_CMD} -f docker-compose.single.yml down -v 2>/dev/null || podman rm -f kafka-single 2>/dev/null || true
 
 echo "=== Starting 3-broker cluster (docker-compose.yml) ==="
 echo "    CLI: ${CLI}, Image: ${KAFKA_IMAGE}"
@@ -134,6 +141,9 @@ echo "=== Starting KDC + Kerberos multi-broker (docker-compose.kerberos-multi.ym
 # 陈旧 keytab 对应已删除的 KDC 数据库, 必须清理后由 KDC 重新导出。
 rm -rf "${SCRIPT_DIR}/fixtures/kerberos-multi/keytabs"
 KAFKA_IMAGE="${KAFKA_IMAGE}" ${COMPOSE_CMD} -f docker-compose.kerberos-multi.yml up -d --build
+
+echo "=== Starting single-node broker (docker-compose.single.yml) ==="
+KAFKA_IMAGE="${KAFKA_IMAGE}" ${COMPOSE_CMD} -f docker-compose.single.yml up -d
 
 # ---------------------------------------------------------------------------
 # 2. Wait for brokers to be ready
@@ -236,6 +246,14 @@ for i in 1 2 3; do
     fi
 done
 
+echo "=== Waiting for single-node broker to be ready ==="
+SINGLE_READY=1
+if ! wait_broker "kafka-single" 9092 29092 120; then
+    echo "WARNING: kafka-single not ready — single-node tests skipped"
+    diagnose_broker "kafka-single"
+    SINGLE_READY=""
+fi
+
 # ---------------------------------------------------------------------------
 # 3. Run all integration tests
 # ---------------------------------------------------------------------------
@@ -250,14 +268,15 @@ run_tests() {
         return 0
     fi
     echo "  [RUN] ${test_name}"
-    KAFKA_BOOTSTRAP="${KAFKA_BOOTSTRAP}" \
+    KAFKA_BOOTSTRAP="${TEST_BOOTSTRAP:-${KAFKA_BOOTSTRAP}}" \
     KAFKA_BOOTSTRAP_SASL="${KAFKA_BOOTSTRAP_SASL:-127.0.0.1:9094}" \
     KAFKA_BOOTSTRAP_TLS="${KAFKA_BOOTSTRAP_TLS:-127.0.0.1:9093}" \
     KAFKA_BOOTSTRAP_KERBEROS="${KAFKA_BOOTSTRAP_KERBEROS:-127.0.0.1:9096}" \
     KERBEROS_KEYTAB="${KERBEROS_KEYTAB:-${SCRIPT_DIR}/fixtures/kerberos/keytabs/client.keytab}" \
     KERBEROS_KDC_HOST="${KERBEROS_KDC_HOST:-localhost}" \
     KERBEROS_KDC_PORT="${KERBEROS_KDC_PORT:-8888}" \
-    KAFKA_CLUSTER_SIZE="${KAFKA_CLUSTER_SIZE:-3}" \
+    KAFKA_CLUSTER_SIZE="${TEST_CLUSTER_SIZE:-${KAFKA_CLUSTER_SIZE:-3}}" \
+    KAFKA_INTEROP_JAVA="${KAFKA_INTEROP_JAVA:-}" \
     SASL_MECHANISM="${SASL_MECHANISM:-PLAIN}" \
     SASL_USERNAME="${SASL_USERNAME:-admin}" \
     SASL_PASSWORD="${SASL_PASSWORD:-admin-secret}" \
@@ -272,6 +291,18 @@ echo "--- 3-broker cluster tests ---"
 for test in "${THREE_BROKER_TESTS[@]}"; do
     run_tests "${test}" || TEST_EXIT_CODE=$?
 done
+
+echo ""
+echo "--- single-node tests ---"
+if [ -n "${SINGLE_READY:-}" ]; then
+    for test in "${SINGLE_NODE_TESTS[@]}"; do
+        TEST_BOOTSTRAP="127.0.0.1:29092" TEST_CLUSTER_SIZE=1 \
+        run_tests "${test}" || TEST_EXIT_CODE=$?
+    done
+else
+    echo "  SKIPPED: single-node broker not ready"
+    TEST_EXIT_CODE=1
+fi
 
 echo ""
 echo "--- SASL auth tests ---"
@@ -339,6 +370,7 @@ if [ -z "${SKIP_CLEANUP:-}" ]; then
     ${COMPOSE_CMD} -f docker-compose.kerberos.yml down -v 2>/dev/null || true
     rm -rf "${SCRIPT_DIR}/fixtures/kerberos-multi/keytabs"
     ${COMPOSE_CMD} -f docker-compose.kerberos-multi.yml down -v 2>/dev/null || true
+    ${COMPOSE_CMD} -f docker-compose.single.yml down -v 2>/dev/null || podman rm -f kafka-single 2>/dev/null || true
 else
     echo "  SKIP_CLEANUP set — leaving clusters running"
 fi

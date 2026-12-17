@@ -351,6 +351,9 @@ struct JavaProc {
     revoked: Option<Vec<i32>>,
     /// Every `JAVA RECORD topic:partition:offset` line, in arrival order.
     records: Vec<(i32, i64)>,
+    /// `JAVA WARN` / `JAVA ERROR` lines (for example a failed handoff commit);
+    /// a clean run must not produce any.
+    warnings: Vec<String>,
 }
 
 impl JavaProc {
@@ -398,6 +401,7 @@ impl JavaProc {
             assigned: None,
             revoked: None,
             records: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -412,6 +416,11 @@ impl JavaProc {
         }
         self.log.push(format!("{tag}: {text}"));
         if stream != StreamKind::Stdout {
+            return;
+        }
+
+        if text.starts_with("JAVA WARN ") || text.starts_with("JAVA ERROR ") {
+            self.warnings.push(text.clone());
             return;
         }
 
@@ -1030,6 +1039,8 @@ async fn java_first_mixed_group_assigns_and_consumes_exactly_once() {
             eprintln!("  cleanup: Rust consumer.close() failed: {error}");
         }
         cleanup(&client, &topic, &group, &mut java).await;
+        // Include warnings emitted during the graceful shutdown/revoke commit.
+        let java_warnings = java.warnings.clone();
 
         // --- assertions (after cleanup so resources are released either way) ---
         let label = "java-first";
@@ -1040,6 +1051,10 @@ async fn java_first_mixed_group_assigns_and_consumes_exactly_once() {
         assert!(
             final_rust_errors.is_empty(),
             "{label}: Rust poll reported errors: {final_rust_errors:?}\n{java_diag}"
+        );
+        assert!(
+            java_warnings.is_empty(),
+            "{label}: Java consumer reported warnings/errors (for example a failed handoff commit): {java_warnings:?}\n{java_diag}"
         );
         assert_eq!(
             rust_assigned.len(),
@@ -1223,6 +1238,8 @@ async fn rust_first_mixed_group_assigns_and_consumes_exactly_once() {
             eprintln!("  cleanup: Rust consumer.close() failed: {error}");
         }
         cleanup(&client, &topic, &group, &mut java).await;
+        // Include warnings emitted during the graceful shutdown/revoke commit.
+        let java_warnings = java.warnings.clone();
 
         // --- assertions (after cleanup so resources are released either way) ---
         let label = "rust-first";
@@ -1233,6 +1250,10 @@ async fn rust_first_mixed_group_assigns_and_consumes_exactly_once() {
         assert!(
             final_rust_errors.is_empty(),
             "{label}: Rust poll reported errors: {final_rust_errors:?}\n{java_diag}"
+        );
+        assert!(
+            java_warnings.is_empty(),
+            "{label}: Java consumer reported warnings/errors (for example a failed handoff commit): {java_warnings:?}\n{java_diag}"
         );
         assert_eq!(
             rust_assigned.len(),
