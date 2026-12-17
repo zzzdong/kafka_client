@@ -1,5 +1,170 @@
 # Changelog
 
+## [0.10.0] - 2026-12-18
+
+Architecture and semantics overhaul for the P2 items of the 2026-12-17
+review (D-01, D-02, D-04, D-06 groundwork, P-04, P-05, Q-01 producer/consumer
+split, Q-05). Intentional breaking changes below (pre-1.0 semver).
+
+### Added
+
+- **Producer accumulator (D-01)**: `ProducerConfig` gains `compression`
+  (`CompressionType`, default `None`), `buffer_memory` (32 MiB),
+  `buffer_records` (100k), `max_in_flight_requests` (5) and
+  `command_queue_capacity` (1024), with `with_compression`,
+  `with_buffer_memory`, `with_buffer_records`, `with_max_in_flight` and
+  `with_command_queue_capacity`. Buffer space is bounded and applies
+  backpressure; the command channel is bounded. All partitions ready for a
+  broker are merged into one `ProduceRequest` with per-partition batches and
+  real compression (gzip/Snappy xerial/LZ4 frame/Zstd). Producer code is split
+  into `config`/`accumulator`/`broker`/`retry`/`txn`/`mod`.
+- **Consumer fetch sessions and isolation (D-02)**:
+  `IsolationLevel::{ReadUncommitted, ReadCommitted}` (re-exported at crate
+  root), `ConsumerConfig::{isolation_level, max_poll_interval,
+  enable_fetch_sessions}` with `with_isolation_level` / `with_read_committed`
+  / `with_max_poll_interval` / `with_fetch_sessions`. KIP-227 incremental
+  fetch sessions, `READ_COMMITTED` aborted-transaction filtering via control
+  batches, `Consumer::seek_and_wait`, and `ConsumerConfig`-driven ListOffsets
+  isolation / OffsetFetch `require_stable`. `src/consumer/reactor.rs` is
+  replaced by focused modules (orchestrator, fetcher, fetch_session,
+  fetch_state, read_committed, positions, delivery, epochs, poll_state,
+  backoff, group_rpc).
+- **Admin observability (D-04)**: `GroupOffsets` (`Deref` to
+  `[GroupOffset]`, plus per-partition `GroupOffsetError`), `GroupList`
+  (`groups` + `errors`), `OffsetCommitResult`, `AdminBrokerError`,
+  `AdminGroupDescription::error_message`, `DeleteRecordsResult::error_message`.
+  `fetch_group_offsets` and `list_groups` now return these wrappers.
+- **Cluster (D-06 groundwork)**: single-flight broker reconnects with
+  exponential backoff, non-blocking DNS (`tokio::net::lookup_host`) shared by
+  the broker pool and metadata cache, `ClusterClient::send_to_broker_once`
+  (no replay on protocol/correlation errors) and `ClusterClient::api_version`.
+- **Protocol (P-04/P-05)**: `Message::protocol_default()` (derive-generated
+  from `#[kafka(default = ...)]`); Kafka-4.4-validated golden tests for
+  nullable/tagged fields and all compression codecs. Protocol crates bumped
+  to 0.3.0.
+- **Tests/CI**: `tests/producer_accumulator.rs` (11 integration tests) and
+  `tests/consumer_semantics.rs` (3 integration tests); CI lint/unit/MSRV now
+  run on the whole workspace, `cargo doc -D warnings` is checked, and the
+  new tests are part of the single-node integration job.
+
+### Changed
+
+- **Breaking (producer)**: adding public fields to `ProducerConfig` breaks
+  exhaustive struct literals; use `ProducerConfig::new()`/setters. The
+  default `linger_ms` timer starts after `linger_ms` (previously tokio's
+  `interval` fired immediately). `delivery_timeout_ms` is clamped to
+  [1, 7 days] and counts from enqueue (buffer/leader/in-flight waits
+  included). `send_batch` fails with `DataTooLarge` if one call exceeds the
+  entire buffer budget; `send_batch` also flushes itself when `batch_size` is
+  reached. `flush()`/`commit_transaction()`/`close()` report the first
+  failure of any record enqueued before the barrier, including failures
+  already observed before the call.
+- **Breaking (producer)**: `send_direct` is now a true single-request,
+  no-retry direct send (still ordered with buffered records and idempotent
+  when enabled). Ambiguous failures (timeout/lost response) no longer roll
+  back and reuse sequence numbers: for idempotent producers the identity
+  generation is bumped and the producer re-initialises before further
+  sends; for transactional producers the transaction becomes failed and must
+  be aborted. Fatal identity errors (`UNKNOWN_PRODUCER_ID`,
+  `PRODUCER_FENCED`, `INVALID_PRODUCER_EPOCH`, `OUT_OF_ORDER_SEQUENCE_NUMBER`)
+  force re-initialisation instead of continuing with the old PID.
+- **Breaking (producer transactions)**: while `commit_transaction()` or
+  `abort_transaction()` is in flight, `send`/`send_batch`/`send_direct` and
+  `begin_transaction` return `InvalidTransactionState`; commit fails and
+  stays abortable if any transaction record failed.
+- **Breaking (consumer)**: new public `ConsumerConfig` fields (struct
+  literals); `poll()` returns records through pull-based delivery and never
+  exceeds `max_poll_records` (it used to merge queued batches); `poll()`
+  now returns `RebalanceRequired` once when `max.poll.interval` is exceeded
+  and rejoins on the next poll, and returns `NoOffsetStored` for
+  `auto.offset.reset=none` instead of blocking forever; `subscribe`/`assign`
+  return offset-initialisation errors; `try_poll` is non-blocking (bounded
+  by a 20 ms facade fallback) and `poll_timeout` enforces its timeout at the
+  facade; `ConsumerStream::recv` retries recoverable errors and only ends
+  on terminal errors/closed consumer; rebalance commits honour
+  `auto_commit=false`; negative seek offsets are rejected; cancelled poll
+  futures no longer lose records or advance committed positions; backward
+  seek overwrites the delivered position. `Consumer::close` waits for final
+  commit/leave/session close/background tasks.
+- **Breaking (admin)**: `fetch_group_offsets -> Result<GroupOffsets>`;
+  `GroupOffset.log_end_offset/lag: Option<i64>` (lag is `None` when the log
+  end offset is unknown or no offset is committed);
+  `commit_offsets`/`reset_group_offsets -> Result<Vec<OffsetCommitResult>>`;
+  `list_groups -> Result<GroupList>`; `get_broker_config ->
+  Result<Option<usize>>`; `describe_topics`/`describe_groups` entries carry
+  `error_code`; coordinator lookup failures surface as `GroupError` with the
+  original code. ACL/AlterConfigs are controller-preferred, and all
+  mutations are sent at most once (no transport/protocol replay).
+- **Breaking (protocol crates 0.3.0)**: `impl Message for Option<T>` is now
+  a length-prefixed nullable envelope (previous `Some` had no prefix);
+  derive-generated tagged fields use the field's own wire format, protocol
+  defaults, ascending tag order, and flexible decode restores known tags;
+  nullable struct fields use the Kafka flexible marker
+  (`0xFF`/`-1` null, `0x01` present); non-`Option` `encoded_as_bytes` fields
+  (`FetchSnapshotResponse.unaligned_records`) now include the Kafka length
+  prefix. `RecordBatch::with_compression` now encodes compressed batches and
+  Snappy uses Kafka-compatible xerial framing (decode also accepts raw
+  Snappy). Unknown codec bits and trailing bytes inside a batch are
+  rejected; declarations of non-minimal DER etc. are unchanged.
+- **Behavior (cluster)**: concurrent requests to an unhealthy broker share
+  one reconnect attempt; after a failed attempt the broker is skipped for an
+  exponential backoff window and callers receive the last error immediately;
+  metadata/broker hostnames resolve asynchronously.
+
+### Fixed
+
+- Producer sequence safety: `DUPLICATE_SEQUENCE_NUMBER` is only treated as
+  success for the same pending chunk; `MESSAGE_TOO_LARGE` splitting sends
+  left-then-right serially and only rolls back to the root base when nothing
+  was accepted; aggregated-request deadlines use the per-partition maximum
+  and failures are attributed per partition; `send_direct` refreshes
+  metadata on leader errors; extreme timestamps and huge timeouts no longer
+  panic.
+- Producer cross-broker/lost-failure handling: pending admissions expire,
+  acks=0 paths are deadline-bounded, control RPCs are deadline-bounded, and
+  failures observed before `flush`/`commit` are reported.
+- Consumer: cancelled poll data loss; backward-seek commit skip; KIP-227
+  session epoch/known state now commits only on success and never pipelines
+  two requests per broker; incremental `assign` keeps buffered records;
+  `leave()`/`unsubscribe()` stop group heartbeats and do not auto-rejoin;
+  terminal fetch errors surface; empty/control batches and malformed headers
+  advance or reject safely; cross-poll fairness; `auto_commit=false`
+  respected on rebalance.
+- Consumer fetcher now sends Kafka protocol defaults for `FetchPartition`
+  (`high_watermark = i64::MAX`) and `ReplicaState` (`-1/-1`); the previous
+  Rust all-zero defaults were exposed as follower fetches once tagged
+  defaults were encoded.
+- Admin: no fallback replay of controller mutations; `NOT_CONTROLLER` retry
+  only when every response item is `NOT_CONTROLLER`; `fetch_group_offsets`
+  no longer fabricates `unknown-<uuid>` or swallows partition errors; v10
+  unknown commit topics are reported locally instead of being sent as nil
+  UUIDs; `describe_groups` isolates per-group coordinator failures;
+  `delete_records` keeps completed results; `get_broker_config` no longer
+  reports `Ok(None)` on partial broker failure.
+- Protocol: tagged `Option` double-wrapping; tagged default value gating
+  (`ApiVersionsResponse.finalized_features_epoch`, FetchRequest
+  `high_watermark`, `ReplicaState`); non-Option `encoded_as_bytes`; codegen
+  `nullable_versions` for referenced structs; `RecordBatch::encode` rejects
+  invalid codec bits and no longer emits half-written frames on error.
+- Docs/CI: `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` is
+  green and enforced in CI; krb5-gss and protocol rustdoc links fixed;
+  workspace-wide clippy/unit/MSRV checks.
+
+### Not in this release (tracked for the next iteration)
+
+- D-03: standard `ConsumerProtocolSubscription` (previous assignment is
+  still carried in `user_data`) and a real cooperative-sticky rebalance.
+- D-02 remainder: tombstone as `Option<Bytes>` on `ConsumerRecord`.
+- D-05/D-07: layered error model and remaining API consistency changes
+  (`Client::close` consuming self, fallible producer construction, offset
+  handles); coordinator lookup/DNS convergence (D-06 remainder).
+- Q-items: splitting `admin.rs`/`gss.rs`/`crypto.rs`, remaining dead code
+  and unwraps, comment language unification, broader fault-injection tests.
+- Producer/consumer event loops still perform a bounded set of control RPCs
+  inline (documented); the protocol layer decodes one `RecordBatch` per
+  fetch partition response (consumer compensates by advancing one batch per
+  round trip).
+
 ## [0.9.0] - 2026-12-17
 
 Remaining P1 items from the 2026-12-17 review. This release contains

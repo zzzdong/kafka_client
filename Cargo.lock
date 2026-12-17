@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "kafka-client-protocol"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "kafka-client-protocol-core",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "kafka-client-protocol-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "kafka-client-protocol-derive"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "kafka_client"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arc-swap",
  "base64",

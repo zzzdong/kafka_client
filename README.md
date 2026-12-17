@@ -24,7 +24,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kafka_client = "0.8"
+kafka_client = "0.10"
 ```
 
 ## Quick Start
@@ -67,9 +67,26 @@ let record = ProducerRecord::new("my-topic", Bytes::from("hello world"));
 let metadata = producer.send(record).await?;
 println!("Sent to partition {} at offset {}", metadata.partition, metadata.offset);
 
+// Batched sends return one delivery handle per record; failures are observable
+let deliveries = producer.send_batch(vec![
+    ProducerRecord::new("my-topic", Bytes::from("a")),
+    ProducerRecord::new("my-topic", Bytes::from("b")),
+]).await?;
+producer.flush().await?;
+for delivery in deliveries {
+    let metadata = delivery.await?;
+    println!("Delivered to {}[{}]@{}", metadata.topic, metadata.partition, metadata.offset);
+}
+
 // Ensure all messages are delivered
 producer.flush().await?;
 ```
+
+`ProducerConfig` also exposes `with_compression(CompressionType)` (gzip,
+Snappy, LZ4, Zstandard), bounded buffering (`with_buffer_memory` /
+`with_buffer_records`), per-broker `with_max_in_flight`, and
+`with_delivery_timeout`. Ready partitions for the same broker are aggregated
+into one `ProduceRequest`; `send_direct` bypasses batching and retries.
 
 ### Consumer
 
@@ -83,9 +100,10 @@ let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
 // Default group consumer
 let mut consumer = client.consumer_default();
 
-// Or with custom config
+// Or with custom config (group mode)
 let mut consumer = client.consumer(
-    ConsumerConfig::new("my-consumer-group")
+    ConsumerConfig::new()
+        .with_group_id("my-consumer-group")
         .with_earliest()
 );
 
@@ -97,6 +115,11 @@ for record in records {
     println!("Received: {:?}", record.value);
 }
 ```
+
+`poll()`/`poll_timeout()` return at most `max_poll_records` records per call;
+`with_read_committed()` enables `READ_COMMITTED` isolation (aborted
+transactional records are filtered out), and `seek_and_wait` invalidates
+in-flight fetches before replaying from the requested offset.
 
 ### Admin
 
@@ -114,6 +137,15 @@ admin.create_topic(&NewTopic::new("orders", 3, 3)).await?;
 // List all topics
 let topics = admin.list_topics().await?;
 for t in &topics { println!("{}", t.name); }
+
+// Per-partition offset errors are reported instead of silently skipped
+let offsets = admin.fetch_group_offsets("my-consumer-group").await?;
+for entry in offsets.iter() {
+    println!("{}[{}] committed={:?} lag={:?}", entry.topic, entry.partition, entry.committed_offset, entry.lag);
+}
+for error in &offsets.errors {
+    eprintln!("offset error: {error}");
+}
 
 // Describe cluster
 let info = admin.describe_cluster().await?;
@@ -222,11 +254,11 @@ See the [examples](./examples/) directory for complete working examples:
 
 - `basic_connect.rs` - Simple connection and metadata query
 - `produce_consume.rs` - Complete produce/consume workflow
+- `large_batch.rs` / `producer_bench.rs` / `stress_test.rs` - Batching, throughput and stress testing
 - `sasl_auth.rs` - SASL authentication with different mechanisms
 - `tls_connect.rs` - TLS encryption and TLS+SASL
 - `admin_operations.rs` - Topic management operations
-- `raw_connection.rs` - Low-level Connection API
-- `kerberos.rs` - Kerberos authentication via GSSAPI (requires KDC)
+- `raw_connection.rs` / `sequential_connection.rs` / `request_frame.rs` / `framed_relay.rs` - Low-level connection and framing escape hatches
 
 Run an example:
 

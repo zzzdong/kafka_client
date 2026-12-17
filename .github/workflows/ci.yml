@@ -55,7 +55,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt -- --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rustdoc (broken links / warnings are errors)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 
   unit-tests:
     name: Unit Tests
@@ -64,7 +66,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --lib
+      - run: cargo test --workspace --lib
 
   msrv-check:
     name: MSRV Check (Rust 1.100)
@@ -73,7 +75,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --all-targets
+      - run: cargo build --workspace --all-targets
 
   # ────────────────────────────────────────────────────────────
   # Integration tests – single-node KRaft (PLAINTEXT)
@@ -116,7 +118,7 @@ jobs:
       - name: Build tests
         run: cargo test --no-run --features integration_tests
       - name: Run single-node tests
-        run: cargo test --test produce_consume --test produce_with_keys --test producer_acks --test large_batch --test multi_topic --features integration_tests -- --nocapture
+        run: cargo test --test produce_consume --test produce_with_keys --test producer_acks --test large_batch --test multi_topic --test producer_accumulator --test consumer_semantics --features integration_tests -- --nocapture
         env:
           KAFKA_BOOTSTRAP: 127.0.0.1:29092
           KAFKA_CLUSTER_SIZE: 1
