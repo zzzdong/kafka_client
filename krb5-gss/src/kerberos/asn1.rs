@@ -656,7 +656,9 @@ pub struct KdcReqBody {
     pub rtime: Option<String>, // renew-till (可选)
     pub nonce: i32,
     pub etype: Vec<i32>,
-    pub addresses: Option<Vec<Vec<u8>>>, // 可选: addr-type + addr bytes
+    /// Optional host addresses: each entry is `addr-type (1 byte) || address bytes`,
+    /// i.e. must be non-empty.
+    pub addresses: Option<Vec<Vec<u8>>>,
 }
 
 /// KDC-REP 解码后提取的信息 (AS-REP / TGS-REP 通用)
@@ -758,8 +760,9 @@ pub fn encode_kdc_req_body(body: &KdcReqBody) -> Vec<u8> {
         let mut addr_seq = Vec::new();
         for addr_type_bytes in addrs {
             // HostAddress ::= SEQUENCE { addr-type [0], address [1] }
-            let addr_type = addr_type_bytes[0];
-            let addr = &addr_type_bytes[1..];
+            let (&addr_type, addr) = addr_type_bytes.split_first().expect(
+                "KdcReqBody::addresses entries must start with an addr-type byte (see field docs)",
+            );
             let mut ha = Vec::new();
             ha.extend(ctx_int(0, addr_type as i32));
             ha.extend(tlv_ctx(1, &tlv(0x04, addr)));

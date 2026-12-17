@@ -105,19 +105,10 @@ struct Tgt {
     /// TGT session key; `Zeroizing` wipes it on drop.
     session_key: Zeroizing<Vec<u8>>,
     session_etype: Etype,
-    /// TGS service sname (krbtgt/REALM).
-    #[allow(dead_code)]
-    sname: PrincipalName,
-    #[allow(dead_code)]
-    crealm: String,
 }
 
 pub struct KerberosClient {
-    #[allow(dead_code)]
-    creds: KerberosCredentials,
     keytab: Keytab,
-    #[allow(dead_code)]
-    etype: Etype,
     /// Client realm (used for KDC addressing).
     realm: String,
     /// Client principal name (used as cname in AS-REQ / AP-REQ).
@@ -135,15 +126,12 @@ impl KerberosClient {
                 ));
             }
         };
-        let etype = Etype::Aes256CtsHmacSha196;
         let cname = PrincipalName {
             name_type: NT_PRINCIPAL,
             name_string: vec![name],
         };
         Ok(Self {
-            creds: creds.clone(),
             keytab,
-            etype,
             realm,
             cname,
         })
@@ -160,9 +148,7 @@ impl KerberosClient {
             name_string: vec![name],
         };
         Ok(Self {
-            creds: creds.clone(),
             keytab: Keytab::default(),
-            etype: Etype::Aes256CtsHmacSha196,
             realm,
             cname,
         })
@@ -372,8 +358,6 @@ impl KerberosClient {
                         ticket_der: kdc_rep.ticket_der,
                         session_key,
                         session_etype,
-                        sname: enc_part.sname,
-                        crealm: enc_part.srealm,
                     });
                 }
                 Err(e) => {

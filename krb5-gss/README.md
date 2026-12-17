@@ -83,12 +83,24 @@ let mut out = ctx.step(None)?.unwrap();  // AP-REQ token
 krb5-gss
 ├── credentials.rs    KerberosCredentials — principal, keytab, service config
 ├── client.rs         Krb5Client — high-level KDC facade (owns transport)
-├── gss.rs            GSS-API mechanism: GssClient, GssContext, WRAP/UNWRAP/MIC
+├── gss/              GSS-API mechanism (public paths re-exported from `gss::*`)
+│   ├── mod.rs        Module docs + public re-exports
+│   ├── token.rs      GSS InitialContextToken framing (OID + TOKEN_ID)
+│   ├── ap.rs         AP-REQ / AP-REP construction and verification
+│   ├── wrap.rs       RFC 4121 WRAP / MIC tokens + wrap size limit
+│   ├── context.rs    GssContext trait + NativeGssContext handshake state machine
+│   └── client.rs     GssClient facade + acquire_gss_context factory
 ├── error.rs          KerberosError, Result
 └── kerberos/
     ├── client.rs     KerberosClient — AS-REQ/TGS-REQ state machine
     ├── transport.rs  KdcTransport trait + TokioKdcTransport (TCP)
-    ├── crypto.rs     Etype enum, AES encrypt/decrypt (RFC 3961/3962/8009), KDF
+    ├── crypto/       Cryptography (public paths re-exported from `crypto::*`)
+    │   ├── mod.rs    Module docs + public re-exports + ct_eq
+    │   ├── etype.rs  Etype enum + key-length validation
+    │   ├── nfold.rs  RFC 3961 n-fold
+    │   ├── kdf.rs    HMAC helpers, string-to-key, RFC 3961 DK / RFC 8009 KDF
+    │   ├── aes.rs    AES-CTS (RFC 3962 CS3) encrypt/decrypt
+    │   └── encrypt.rs EncryptedData envelope (RFC 3962/8009) + random helpers
     ├── asn1.rs       DER encode/decode for Kerberos ASN.1 messages
     ├── keytab.rs     Keytab file parser (FILE v2)
     ├── messages.rs   Protocol constants and key usage values

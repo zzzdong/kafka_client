@@ -36,7 +36,6 @@ pub const TAG_ENC_TGS_REP_PART: u8 = 0x7A; // [APPLICATION 26]
 pub const KEY_USAGE_PA_ENC_TIMESTAMP: u32 = 1;
 pub const KEY_USAGE_AS_REP_ENC_PART: u32 = 3;
 pub const KEY_USAGE_TGS_REQ_PA_TGS_REQ: u32 = 7;
-#[allow(dead_code)]
 pub const KEY_USAGE_TGS_REP_ENC_PART: u32 = 8;
 
 /// 密钥用法 — AP-REQ Authenticator (RFC 4120 §7.5.1, 编号 11)
