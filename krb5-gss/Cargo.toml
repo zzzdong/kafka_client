@@ -24,6 +24,8 @@ sha2 = "0.11"
 cfg-if = "1"
 # Constant-time comparisons for MAC/signature verification
 subtle = "2"
+# Zeroization of credential / session key material on drop (R-07)
+zeroize = "1"
 # Error handling
 thiserror = "2"
 # Cross-platform secure random (used for confounders, nonces, subkeys)

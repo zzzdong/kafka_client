@@ -1,9 +1,12 @@
 //! Keytab (FILE v2) parser: extracts the long-term key for a principal from a keytab file.
+use std::fmt;
+
 use crate::error::{KerberosError, Result};
 use crate::kerberos::crypto::Etype;
+use crate::secret::{Redacted, wipe};
 use std::fs;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeytabEntry {
     pub principal: String,
     pub realm: String,
@@ -13,6 +16,29 @@ pub struct KeytabEntry {
     pub key: Vec<u8>,
 }
 
+// R-07: `key` is long-term credential material. Debug prints only its length and the
+// key is wiped on drop; do not re-add `#[derive(Debug)]` here.
+impl fmt::Debug for KeytabEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeytabEntry")
+            .field("principal", &self.principal)
+            .field("realm", &self.realm)
+            .field("timestamp", &self.timestamp)
+            .field("kvno", &self.kvno)
+            .field("etype", &self.etype)
+            .field("key", &Redacted(&self.key))
+            .finish()
+    }
+}
+
+impl Drop for KeytabEntry {
+    fn drop(&mut self) {
+        wipe(&mut self.key);
+    }
+}
+
+/// Parsed keytab entries. Debug is derived: entries redact their own key material, so
+/// the derived output cannot leak key bytes. Dropping each [`KeytabEntry`] wipes its key.
 #[derive(Debug, Clone, Default)]
 pub struct Keytab {
     pub entries: Vec<KeytabEntry>,
@@ -135,6 +161,23 @@ fn read_str(buf: &[u8], off: &mut usize) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn secret_bytes() -> Vec<u8> {
+        (0..32u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(0x5A))
+            .collect()
+    }
+
+    fn sample_entry() -> KeytabEntry {
+        KeytabEntry {
+            principal: "client".into(),
+            realm: "EXAMPLE.COM".into(),
+            timestamp: 1_700_000_000,
+            kvno: 3,
+            etype: Etype::Aes256CtsHmacSha196,
+            key: secret_bytes(),
+        }
+    }
+
     #[test]
     fn parse_empty_is_error() {
         assert!(Keytab::parse(&[]).is_err());
@@ -145,5 +188,44 @@ mod tests {
         // 仅有 magic、无条目
         let kt = Keytab::parse(&[0x05, 0x02]).unwrap();
         assert!(kt.entries.is_empty());
+    }
+
+    #[test]
+    fn keytab_entry_debug_redacts_key() {
+        let entry = sample_entry();
+        let secret = secret_bytes();
+        let debug = format!("{entry:?}");
+        assert!(debug.contains("<redacted: 32 bytes>"), "got: {debug}");
+        assert!(debug.contains("principal: \"client\""), "got: {debug}");
+        assert!(!debug.contains(&format!("{secret:?}")));
+        let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!debug.contains(&hex), "Debug leaked hex: {debug}");
+    }
+
+    #[test]
+    fn keytab_debug_redacts_entries() {
+        let kt = Keytab {
+            entries: vec![sample_entry()],
+        };
+        let secret = secret_bytes();
+        let debug = format!("{kt:?}");
+        assert!(debug.contains("<redacted: 32 bytes>"), "got: {debug}");
+        assert!(!debug.contains(&format!("{secret:?}")));
+        let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!debug.contains(&hex), "Debug leaked hex: {debug}");
+    }
+
+    #[test]
+    fn keytab_entry_clone_survives_drop() {
+        let entry = sample_entry();
+        let cloned = entry.clone();
+        drop(entry);
+        assert_eq!(cloned.key, secret_bytes());
+        assert_eq!(cloned.principal, "client");
+        // Still usable after the original was dropped/zeroized.
+        let kt = Keytab {
+            entries: vec![cloned],
+        };
+        assert!(kt.find("client", "EXAMPLE.COM").is_some());
     }
 }

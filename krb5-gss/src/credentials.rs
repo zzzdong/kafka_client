@@ -1,8 +1,16 @@
+use std::fmt;
+
 /// Kerberos credentials model (distinct from SASL username/password).
 ///
 /// The authentication subject in Kerberos is a **principal + keytab / credential cache**;
 /// there is no password concept (passwords are only used by `kinit` to obtain a TGT).
-#[derive(Debug, Clone)]
+///
+/// This type only carries identity metadata and *paths* (keytab / ccache); the long-term
+/// keys themselves stay inside the keytab file and are parsed into [`crate::kerberos::keytab::KeytabEntry`]
+/// values, which redact and zeroize their key bytes (R-07). `Debug` is implemented
+/// manually (rather than derived) so that any future secret-bearing field must be
+/// deliberately added to the redacting formatter instead of being printed by accident.
+#[derive(Clone)]
 pub struct KerberosCredentials {
     /// Client principal, e.g. `client@EXAMPLE.COM` or `user@EXAMPLE.COM`.
     pub principal: String,
@@ -20,6 +28,19 @@ pub struct KerberosCredentials {
     /// `service/host`). If set, `sasl_authenticate_gssapi` will prefer this
     /// value over the connection IP.
     pub broker_hostname: Option<String>,
+}
+
+impl fmt::Debug for KerberosCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KerberosCredentials")
+            .field("principal", &self.principal)
+            .field("service_name", &self.service_name)
+            .field("realm", &self.realm)
+            .field("keytab_path", &self.keytab_path)
+            .field("ccache_path", &self.ccache_path)
+            .field("broker_hostname", &self.broker_hostname)
+            .finish()
+    }
 }
 
 impl KerberosCredentials {

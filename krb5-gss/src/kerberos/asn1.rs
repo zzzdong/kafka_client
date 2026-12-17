@@ -7,7 +7,10 @@
 //! Note: real-world interoperability requires byte-level comparison with real KDC messages
 //! (no KDC available in this environment). The roundtrip tests below only prove that encoding
 //! and decoding are inverse operations, not that the wire format is fully conformant.
+use std::fmt;
+
 use crate::error::{KerberosError, Result};
+use crate::secret::{Redacted, wipe};
 
 // ----------------------------- DER 基础 -----------------------------
 
@@ -65,30 +68,71 @@ fn take_tlv(data: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     }
     let tag = data[0];
     let (len, l) = read_len(&data[1..])?;
-    if data.len() < 1 + l + len {
+    // `len` is peer-controlled and may be as large as `usize::MAX`; every addition
+    // must be checked so a malformed frame returns `Asn1` instead of panicking in
+    // debug builds (overflow checks) or wrapping in release builds.
+    let content_start = 1usize
+        .checked_add(l)
+        .ok_or_else(|| KerberosError::Asn1("TLV header length overflow".into()))?;
+    let content_end = content_start
+        .checked_add(len)
+        .ok_or_else(|| KerberosError::Asn1("TLV length overflow".into()))?;
+    if content_end > data.len() {
         return Err(KerberosError::Asn1("truncated TLV".into()));
     }
-    let content = &data[1 + l..1 + l + len];
-    let rest = &data[1 + l + len..];
+    let content = &data[content_start..content_end];
+    let rest = &data[content_end..];
     Ok((tag, content, rest))
 }
 
 /// 读取 DER 长度字段, 返回 (长度, 占用字节数)。
+///
+/// 只接受正式 DER 长度编码。下列情形一律拒绝 (返回 [`KerberosError::Asn1`])：
+/// - **indefinite length** (`0x80`)：BER 专有，DER 禁止；接受它会让长度字段失去
+///   意义并导致后续解析与真实数据边界不一致；
+/// - 长度字段超过 `usize` 的字节宽度：继续 `<< 8` 会在 debug 构建触发 shift
+///   overflow panic；
+/// - 长度字段本身被截断；
+/// - 非最短编码（长格式用于 < 0x80 的长度，或长格式带前导 0x00）。
 pub(crate) fn read_len(data: &[u8]) -> Result<(usize, usize)> {
-    if data.is_empty() {
-        return Err(KerberosError::Asn1("truncated length".into()));
-    }
-    let first = data[0];
+    let first = *data
+        .first()
+        .ok_or_else(|| KerberosError::Asn1("truncated length".into()))?;
     if first < 0x80 {
         Ok((first as usize, 1))
     } else {
         let nbytes = (first & 0x7f) as usize;
-        if data.len() < 1 + nbytes {
-            return Err(KerberosError::Asn1("truncated length".into()));
+        // 0x80 = indefinite length: not allowed in DER (BER only).
+        if nbytes == 0 {
+            return Err(KerberosError::Asn1(
+                "indefinite length (0x80) is not allowed in DER".into(),
+            ));
+        }
+        // A length field wider than the platform word cannot be represented; reject
+        // before shifting to avoid debug-build shift overflow.
+        const USIZE_BYTES: usize = std::mem::size_of::<usize>();
+        if nbytes > USIZE_BYTES {
+            return Err(KerberosError::Asn1(format!(
+                "length field too wide: {nbytes} bytes (max {USIZE_BYTES})"
+            )));
+        }
+        let bytes = data
+            .get(1..1 + nbytes)
+            .ok_or_else(|| KerberosError::Asn1("truncated length".into()))?;
+        // DER requires the shortest possible encoding.
+        if bytes[0] == 0x00 {
+            return Err(KerberosError::Asn1(
+                "non-minimal length encoding (leading zero)".into(),
+            ));
         }
         let mut len = 0usize;
-        for i in 0..nbytes {
-            len = (len << 8) | data[1 + i] as usize;
+        for &b in bytes {
+            len = (len << 8) | b as usize;
+        }
+        if len < 0x80 {
+            return Err(KerberosError::Asn1(
+                "non-minimal length encoding (long form for short length)".into(),
+            ));
         }
         Ok((len, 1 + nbytes))
     }
@@ -133,15 +177,36 @@ pub(crate) fn encode_int(v: i32) -> Vec<u8> {
     }
 }
 
+/// 解码 DER INTEGER 内容。
+///
+/// 只接受最短编码且不超过 8 字节（必须能放进 `i64`）。历史上这里对任意长度
+/// 循环左移，超长输入在 debug 构建会触发 overflow panic；现在超长/非最短编码
+/// 一律返回 [`KerberosError::Asn1`]。
 fn decode_int(content: &[u8]) -> Result<i64> {
     if content.is_empty() {
         return Err(KerberosError::Asn1("empty INTEGER".into()));
     }
-    let mut v: i64 = if content[0] & 0x80 != 0 { -1 } else { 0 };
-    for &b in content {
-        v = (v << 8) | b as i64;
+    if content.len() > std::mem::size_of::<i64>() {
+        return Err(KerberosError::Asn1(format!(
+            "INTEGER too large: {} bytes (max 8)",
+            content.len()
+        )));
     }
-    Ok(v)
+    // DER requires the shortest possible two's-complement encoding.
+    if content.len() > 1
+        && ((content[0] == 0x00 && content[1] & 0x80 == 0)
+            || (content[0] == 0xFF && content[1] & 0x80 != 0))
+    {
+        return Err(KerberosError::Asn1("non-minimal INTEGER encoding".into()));
+    }
+    let mut raw: u64 = 0;
+    for &b in content {
+        raw = (raw << 8) | u64::from(b);
+    }
+    // Sign-extend from the encoded width to i64 without overflowing: shift the
+    // sign bit into place, cast, then arithmetic-shift back.
+    let shift = 64 - content.len() * 8;
+    Ok(((raw << shift) as i64) >> shift)
 }
 
 /// 从 EXPLICIT 标签包裹的 context 字段中提取 INTEGER 值。
@@ -174,7 +239,7 @@ pub struct Ticket {
     pub enc_part: EncryptedData,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Authenticator {
     pub authenticator_vno: i32,
     pub crealm: String,
@@ -187,18 +252,75 @@ pub struct Authenticator {
     pub seq_number: Option<u32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EncryptionKey {
     pub keytype: i32,
     pub keyvalue: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EncApRepPart {
     pub ctime: String,
     pub cusec: i32,
     pub subkey: Option<EncryptionKey>,
     pub seq_number: Option<u32>,
+}
+
+// ----------------------------- 脱敏 Debug / 密钥零化 (R-07) -----------------------------
+//
+// 这些类型直接或间接持有 Kerberos 密钥材料：Debug 只允许打印长度，Drop 时零化。
+// 注意不要给 `EncryptionKey` 重新加 `#[derive(Debug)]`，否则会绕过下面的脱敏实现。
+
+impl fmt::Debug for EncryptionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptionKey")
+            .field("keytype", &self.keytype)
+            .field("keyvalue", &Redacted(&self.keyvalue))
+            .finish()
+    }
+}
+
+impl Drop for EncryptionKey {
+    fn drop(&mut self) {
+        wipe(&mut self.keyvalue);
+    }
+}
+
+impl EncryptionKey {
+    /// 消费密钥并取出原始字节（所有权转移给调用方）。
+    ///
+    /// 因为 `EncryptionKey` 实现了 `Drop`，不能直接 `struct.field` 移动字段；
+    /// 用 `mem::take` 把字节移出，Drop 时只会零化已经空掉的缓冲。
+    pub fn into_keyvalue(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.keyvalue)
+    }
+}
+
+impl fmt::Debug for Authenticator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Authenticator")
+            .field("authenticator_vno", &self.authenticator_vno)
+            .field("crealm", &self.crealm)
+            .field("cname", &self.cname)
+            // Checksums are not secret, but they are opaque binary blobs; print only size.
+            .field("cksum", &self.cksum.as_ref().map(Vec::len))
+            .field("cusec", &self.cusec)
+            .field("ctime", &self.ctime)
+            .field("subkey", &self.subkey)
+            .field("seq_number", &self.seq_number)
+            .finish()
+    }
+}
+
+impl fmt::Debug for EncApRepPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncApRepPart")
+            .field("ctime", &self.ctime)
+            .field("cusec", &self.cusec)
+            .field("subkey", &self.subkey)
+            .field("seq_number", &self.seq_number)
+            .finish()
+    }
 }
 
 // ----------------------------- 编码 -----------------------------
@@ -548,7 +670,7 @@ pub struct KdcRep {
 }
 
 /// EncKdcRepPart: AS-REP 与 TGS-REP 的加密部分结构相同 (仅 APPLICATION tag 不同)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EncKdcRepPart {
     pub key: EncryptionKey,
     pub nonce: i32,
@@ -558,6 +680,21 @@ pub struct EncKdcRepPart {
     pub endtime: String,
     pub srealm: String,
     pub sname: PrincipalName,
+}
+
+impl fmt::Debug for EncKdcRepPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncKdcRepPart")
+            .field("key", &self.key)
+            .field("nonce", &self.nonce)
+            .field("flags", &self.flags)
+            .field("authtime", &self.authtime)
+            .field("starttime", &self.starttime)
+            .field("endtime", &self.endtime)
+            .field("srealm", &self.srealm)
+            .field("sname", &self.sname)
+            .finish()
+    }
 }
 
 // ----------------------------- KDC 编码 -----------------------------
@@ -947,5 +1084,311 @@ mod tests {
         let (dec_ticket, dec_auth) = decode_ap_req(&der).unwrap();
         assert_eq!(dec_ticket.realm, "EXAMPLE.COM");
         assert_eq!(dec_auth.cipher, vec![0x22; 24]);
+    }
+
+    // ==================== R-01: 畸形长度 / 溢出不得 panic ====================
+
+    /// 构造一个 32 字节、易于识别且不会出现在普通文本里的密钥。
+    fn secret_bytes() -> Vec<u8> {
+        (0..32u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(0x5A))
+            .collect()
+    }
+
+    /// 断言 `debug` 输出不含密钥的十进制 / 十六进制 / base64 表示。
+    fn assert_secret_not_leaked(debug: &str, secret: &[u8]) {
+        let decimal = format!("{secret:?}");
+        assert!(
+            !debug.contains(&decimal),
+            "Debug leaked decimal bytes: {debug}"
+        );
+        let hex_lower: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(
+            !debug.contains(&hex_lower),
+            "Debug leaked lowercase hex: {debug}"
+        );
+        let hex_upper: String = secret.iter().map(|b| format!("{b:02X}")).collect();
+        assert!(
+            !debug.contains(&hex_upper),
+            "Debug leaked uppercase hex: {debug}"
+        );
+        let b64 = base64_encode(secret);
+        assert!(!debug.contains(&b64), "Debug leaked base64: {debug}");
+    }
+
+    /// 测试用最小 base64 编码器（避免为一条断言引入 dev-dependency）。
+    fn base64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn read_len_rejects_indefinite_length() {
+        // 0x80 = indefinite length; DER only allows definite lengths.
+        for data in [vec![0x80u8], vec![0x80, 0x00, 0x00]] {
+            let err = read_len(&data).unwrap_err();
+            assert!(
+                matches!(err, KerberosError::Asn1(_)),
+                "expected Asn1 error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_len_rejects_oversized_length_field() {
+        // nbytes > size_of::<usize>(): shifting would overflow in debug builds.
+        let nbytes = std::mem::size_of::<usize>() + 1;
+        let mut data = vec![0x80 | nbytes as u8];
+        data.extend(std::iter::repeat_n(0x01u8, nbytes));
+        assert!(matches!(read_len(&data), Err(KerberosError::Asn1(_))));
+    }
+
+    #[test]
+    fn read_len_rejects_non_minimal_encodings() {
+        // Long form for a value < 0x80.
+        assert!(read_len(&[0x81, 0x7F]).is_err());
+        // Long form with a leading zero byte.
+        assert!(read_len(&[0x82, 0x00, 0x80]).is_err());
+        assert!(read_len(&[0x84, 0x00, 0xFF, 0xFF, 0xFF]).is_err());
+    }
+
+    #[test]
+    fn read_len_rejects_truncated_length_field() {
+        assert!(read_len(&[]).is_err());
+        assert!(read_len(&[0x82, 0x01]).is_err());
+        assert!(read_len(&[0x84, 0xFF, 0xFF, 0xFF]).is_err());
+    }
+
+    #[test]
+    fn read_len_accepts_well_formed_short_and_long_forms() {
+        assert_eq!(read_len(&[0x00]).unwrap(), (0, 1));
+        assert_eq!(read_len(&[0x7F]).unwrap(), (0x7F, 1));
+        assert_eq!(read_len(&[0x81, 0x80]).unwrap(), (0x80, 2));
+        assert_eq!(read_len(&[0x82, 0x01, 0x00]).unwrap(), (0x100, 3));
+        assert_eq!(
+            read_len(&[0x84, 0x7F, 0xFF, 0xFF, 0xFF]).unwrap(),
+            (0x7FFF_FFFF, 5)
+        );
+    }
+
+    #[test]
+    fn take_tlv_rejects_overflowing_and_truncated_lengths() {
+        // 8-byte length = usize::MAX: `1 + l + len` overflows; must be an error, not a panic.
+        let mut huge = vec![0x30u8, 0x88];
+        huge.extend([0xFFu8; 8]);
+        assert!(matches!(take_tlv(&huge), Err(KerberosError::Asn1(_))));
+
+        // 4-byte length = 4 GiB with only few bytes present: truncation.
+        let huge4 = vec![0x30u8, 0x84, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(matches!(take_tlv(&huge4), Err(KerberosError::Asn1(_))));
+
+        // Indefinite length.
+        assert!(matches!(
+            take_tlv(&[0x30, 0x80, 0x00, 0x00]),
+            Err(KerberosError::Asn1(_))
+        ));
+
+        // Declared length longer than remaining data.
+        assert!(matches!(
+            take_tlv(&[0x30, 0x05, 0x01, 0x02]),
+            Err(KerberosError::Asn1(_))
+        ));
+
+        // Empty and only-tag inputs.
+        assert!(matches!(take_tlv(&[]), Err(KerberosError::Asn1(_))));
+        assert!(matches!(take_tlv(&[0x30]), Err(KerberosError::Asn1(_))));
+    }
+
+    #[test]
+    fn decode_int_rejects_oversized_and_non_minimal_encodings() {
+        // More than 8 bytes cannot fit in i64.
+        assert!(matches!(decode_int(&[0u8; 9]), Err(KerberosError::Asn1(_))));
+        // Non-minimal positive/negative encodings.
+        assert!(decode_int(&[0x00, 0x01]).is_err());
+        assert!(decode_int(&[0xFF, 0xFF]).is_err());
+        assert!(decode_int(&[0x00, 0x7F]).is_err());
+        assert!(decode_int(&[0xFF, 0x80]).is_err());
+        // Empty INTEGER.
+        assert!(decode_int(&[]).is_err());
+    }
+
+    #[test]
+    fn decode_int_handles_boundaries_without_overflow() {
+        assert_eq!(decode_int(&[0x00]).unwrap(), 0);
+        assert_eq!(decode_int(&[0x7F]).unwrap(), 127);
+        assert_eq!(decode_int(&[0x80]).unwrap(), -128);
+        assert_eq!(decode_int(&[0xFF]).unwrap(), -1);
+        assert_eq!(
+            decode_int(&[0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).unwrap(),
+            i64::MAX
+        );
+        assert_eq!(
+            decode_int(&[0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).unwrap(),
+            i64::MIN
+        );
+        // 8-byte value with sign bit clear.
+        assert_eq!(
+            decode_int(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).unwrap(),
+            0x00FF_FFFF_FFFF_FFFF
+        );
+    }
+
+    #[test]
+    fn public_decoders_reject_malformed_lengths_without_panicking() {
+        // Each input is a malformed TLV header; every public decoder must return Err.
+        let malformed: Vec<Vec<u8>> = vec![
+            vec![0x30, 0x80, 0x00, 0x00],
+            vec![0x30, 0x84, 0xFF, 0xFF, 0xFF, 0xFF],
+            vec![0x30, 0x88, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            vec![0x30, 0x82, 0x00, 0x80],
+            vec![0x30, 0x05, 0x01],
+            vec![0x30],
+            vec![],
+        ];
+        for input in &malformed {
+            assert!(decode_principal_name(input).is_err());
+            assert!(decode_enc_data(input).is_err());
+            assert!(decode_ticket(input).is_err());
+            assert!(decode_authenticator(input).is_err());
+            assert!(decode_enc_key(input).is_err());
+            assert!(decode_enc_ap_rep_part(input).is_err());
+            assert!(decode_ap_req(input).is_err());
+            assert!(decode_ap_rep(input).is_err());
+            assert!(decode_kdc_rep(input, 0x6B).is_err());
+            assert!(decode_krb_error(input).is_err());
+            assert!(decode_enc_kdc_rep_part(input).is_err());
+        }
+        // Enormous length declared inside an otherwise valid application wrapper.
+        let mut wrapped = vec![0x6Eu8, 0x88];
+        wrapped.extend([0xFFu8; 8]);
+        assert!(decode_ap_req(&wrapped).is_err());
+    }
+
+    // ==================== R-07: 密钥 Debug 脱敏 / Drop 后仍可用 ====================
+
+    #[test]
+    fn encryption_key_debug_redacts_key_and_reports_length() {
+        let secret = secret_bytes();
+        let key = EncryptionKey {
+            keytype: 18,
+            keyvalue: secret.clone(),
+        };
+        let debug = format!("{key:?}");
+        assert!(debug.contains("<redacted: 32 bytes>"), "got: {debug}");
+        assert!(debug.contains("keytype: 18"), "got: {debug}");
+        assert_secret_not_leaked(&debug, &secret);
+    }
+
+    #[test]
+    fn authenticator_debug_redacts_subkey() {
+        let secret = secret_bytes();
+        let auth = Authenticator {
+            authenticator_vno: 5,
+            crealm: "EXAMPLE.COM".into(),
+            cname: sample_principal(),
+            cksum: Some(vec![0xAB; 24]),
+            cusec: 123,
+            ctime: "20260713101112Z".into(),
+            subkey: Some(EncryptionKey {
+                keytype: 18,
+                keyvalue: secret.clone(),
+            }),
+            seq_number: Some(1),
+        };
+        let debug = format!("{auth:?}");
+        assert!(debug.contains("subkey: Some(EncryptionKey"), "got: {debug}");
+        assert_secret_not_leaked(&debug, &secret);
+    }
+
+    #[test]
+    fn enc_ap_rep_part_debug_redacts_subkey() {
+        let secret = secret_bytes();
+        let part = EncApRepPart {
+            ctime: "20260713101112Z".into(),
+            cusec: 7,
+            subkey: Some(EncryptionKey {
+                keytype: 18,
+                keyvalue: secret.clone(),
+            }),
+            seq_number: Some(9),
+        };
+        let debug = format!("{part:?}");
+        assert_secret_not_leaked(&debug, &secret);
+    }
+
+    #[test]
+    fn enc_kdc_rep_part_debug_redacts_key() {
+        let secret = secret_bytes();
+        let part = EncKdcRepPart {
+            key: EncryptionKey {
+                keytype: 18,
+                keyvalue: secret.clone(),
+            },
+            nonce: 42,
+            flags: 0,
+            authtime: "20260713101112Z".into(),
+            starttime: None,
+            endtime: "20260714101112Z".into(),
+            srealm: "EXAMPLE.COM".into(),
+            sname: sample_principal(),
+        };
+        let debug = format!("{part:?}");
+        assert_secret_not_leaked(&debug, &secret);
+    }
+
+    #[test]
+    fn encryption_key_clone_survives_drop_and_roundtrips() {
+        let secret = secret_bytes();
+        let key = EncryptionKey {
+            keytype: 18,
+            keyvalue: secret.clone(),
+        };
+        let cloned = key.clone();
+        drop(key); // original zeroizes its buffer; clone must remain intact
+        assert_eq!(cloned.keyvalue, secret);
+        let der = encode_enc_key(&cloned);
+        let decoded = decode_enc_key(&der).unwrap();
+        assert_eq!(decoded.keyvalue, secret);
+        // Clones are independent: dropping the decoded copy leaves `cloned` usable.
+        drop(decoded);
+        assert_eq!(encode_enc_key(&cloned), der);
+    }
+
+    #[test]
+    fn encryption_key_into_keyvalue_transfers_ownership() {
+        let secret = secret_bytes();
+        let key = EncryptionKey {
+            keytype: 18,
+            keyvalue: secret.clone(),
+        };
+        let raw = key.into_keyvalue();
+        assert_eq!(raw, secret);
+        // The returned buffer is still usable after the key's Drop has run.
+        let rebuilt = EncryptionKey {
+            keytype: 18,
+            keyvalue: raw,
+        };
+        let decoded = decode_enc_key(&encode_enc_key(&rebuilt)).unwrap();
+        assert_eq!(decoded.keyvalue, secret);
     }
 }

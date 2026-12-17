@@ -34,6 +34,7 @@ pub mod credentials;
 pub mod error;
 pub mod gss;
 pub mod kerberos;
+mod secret;
 
 pub use client::Krb5Client;
 pub use credentials::KerberosCredentials;

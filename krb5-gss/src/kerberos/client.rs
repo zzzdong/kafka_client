@@ -19,6 +19,9 @@ use crate::kerberos::messages::{
     PADATA_ENC_TIMESTAMP, PADATA_TGS_REQ, PVNO, TAG_AS_REP, TAG_AS_REQ, TAG_TGS_REP, TAG_TGS_REQ,
 };
 use crate::kerberos::transport::KdcTransport;
+use crate::secret::{Redacted, wipe};
+use std::fmt;
+use zeroize::Zeroizing;
 
 /// PA-PAC-REQUEST padata value: `SEQUENCE { [0] include-pac BOOLEAN TRUE }`.
 /// DER encoding: `30 05 a0 03 01 01 ff`. Sent in AS-REQ/TGS-REQ to ask the KDC to
@@ -70,10 +73,37 @@ pub struct AcquiredTicket {
     pub endtime: String,
 }
 
+// R-07: `session_key` is secret. Debug prints only its length; Drop wipes it. The
+// public field type stays `Vec<u8>` (no API break). Consumers that need to move the
+// key out must take it via `std::mem::take` (see `NativeGssContext::from_acquired`)
+// or `AcquiredTicket`'s clone.
+impl fmt::Debug for AcquiredTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcquiredTicket")
+            .field(
+                "ticket_der",
+                &format_args!("{} bytes", self.ticket_der.len()),
+            )
+            .field("session_etype", &self.session_etype)
+            .field("session_key", &Redacted(&self.session_key))
+            .field("cname", &self.cname)
+            .field("crealm", &self.crealm)
+            .field("endtime", &self.endtime)
+            .finish()
+    }
+}
+
+impl Drop for AcquiredTicket {
+    fn drop(&mut self) {
+        wipe(&mut self.session_key);
+    }
+}
+
 /// Temporary holder for the TGT decrypted from AS-REP (input to TGS-REQ).
 struct Tgt {
     ticket_der: Vec<u8>,
-    session_key: Vec<u8>,
+    /// TGT session key; `Zeroizing` wipes it on drop.
+    session_key: Zeroizing<Vec<u8>>,
     session_etype: Etype,
     /// TGS service sname (krbtgt/REALM).
     #[allow(dead_code)]
@@ -330,7 +360,6 @@ impl KerberosClient {
                 Ok(plain) => {
                     let enc_part = decode_enc_kdc_rep_part(&plain)?;
                     expected.validate(&enc_part)?;
-                    let session_key = enc_part.key.keyvalue;
                     let session_etype =
                         Etype::from_u32(enc_part.key.keytype as u32).ok_or_else(|| {
                             KerberosError::Protocol(format!(
@@ -338,6 +367,7 @@ impl KerberosClient {
                                 enc_part.key.keytype
                             ))
                         })?;
+                    let session_key = Zeroizing::new(enc_part.key.into_keyvalue());
                     return Ok(Tgt {
                         ticket_der: kdc_rep.ticket_der,
                         session_key,
@@ -484,7 +514,7 @@ impl KerberosClient {
         Ok(AcquiredTicket {
             ticket_der,
             session_etype: s_etype,
-            session_key: enc_part.key.keyvalue,
+            session_key: enc_part.key.into_keyvalue(),
             cname: self.cname.clone(),
             crealm: self.realm.clone(),
             endtime: enc_part.endtime,
@@ -748,5 +778,50 @@ mod tests {
         part.nonce = 7;
         part.sname.name_string[1] = "other.example.com".into();
         assert!(meta.validate(&part).is_err());
+    }
+
+    // ==================== R-07: AcquiredTicket 脱敏 / 零化 ====================
+
+    fn sample_acquired_ticket() -> AcquiredTicket {
+        AcquiredTicket {
+            ticket_der: vec![0x6E, 0x03, 0xAA, 0xBB, 0xCC],
+            session_etype: Etype::Aes256CtsHmacSha196,
+            session_key: (0..32u8)
+                .map(|i| i.wrapping_mul(7).wrapping_add(0x5A))
+                .collect(),
+            cname: PrincipalName {
+                name_type: 1,
+                name_string: vec!["client".into()],
+            },
+            crealm: "EXAMPLE.COM".into(),
+            endtime: "20260717000000Z".into(),
+        }
+    }
+
+    #[test]
+    fn acquired_ticket_debug_redacts_session_key() {
+        let ticket = sample_acquired_ticket();
+        let secret = ticket.session_key.clone();
+        let debug = format!("{ticket:?}");
+        assert!(debug.contains("<redacted: 32 bytes>"), "got: {debug}");
+        assert!(
+            debug.contains("session_etype: Aes256CtsHmacSha196"),
+            "got: {debug}"
+        );
+        assert!(!debug.contains(&format!("{secret:?}")));
+        let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!debug.contains(&hex), "Debug leaked hex: {debug}");
+    }
+
+    #[test]
+    fn acquired_ticket_clone_survives_drop() {
+        let ticket = sample_acquired_ticket();
+        let expected_key = ticket.session_key.clone();
+        let expected_der = ticket.ticket_der.clone();
+        let cloned = ticket.clone();
+        drop(ticket); // original wipes its session key
+        assert_eq!(cloned.session_key, expected_key);
+        assert_eq!(cloned.ticket_der, expected_der);
+        assert_eq!(cloned.cname.name_string, vec!["client".to_string()]);
     }
 }
