@@ -66,18 +66,18 @@
 | C-08 | P0 | 无 leader/offset 时 poll 永久阻塞 | 已确认 | Fixed |
 | C-09 | P0 | rebalance 清空 member_id，FatalError 不恢复 | 已确认 | Fixed |
 | C-10 | P0 | CI/README 的 MSRV 与版本已过期（会直接红） | 已确认 | Fixed |
-| C-11 | P1 | SendBatch 失败不可观测，pending 与 records 可错位 | 已确认 | 部分修复（对齐） |
+| C-11 | P1 | SendBatch 失败不可观测，pending 与 records 可错位 | 已确认 | Fixed (0.9) |
 | C-12 | P1 | `with_linger(0)` 使后台任务 panic | 已确认 | Fixed |
-| R-01 | P1 | 协议解码多处无边界检查，可 panic | 已确认 | Fixed (0.8.1) |
+| R-01 | P1 | 协议解码多处无边界检查，可 panic | 已确认 | Fixed (0.8.1 + 0.9 ASN.1 残留) |
 | R-02 | P1 | record batch 解压炸弹 + `Vec::with_capacity` OOM | 已确认 | Fixed (0.8.1) |
-| R-03 | P1 | GSS_WRAP 的 EC 可越界切片且非常量时间比较 | 已确认 | 部分修复（EC/ct_eq；SND_SEQ 待补） |
+| R-03 | P1 | GSS_WRAP 的 EC 可越界切片且非常量时间比较 | 已确认 | Fixed (0.9) |
 | R-04 | P1 | keytab 多 enctype 时按错误长度解密可 panic | 部分确认 | Fixed (0.8.1) |
 | R-05 | P1 | KDC 连接与读写无超时 | 已确认 | Fixed (0.8.1) |
-| R-06 | P1 | SASL PLAIN 允许明文传输，无门禁 | 已确认 | Open |
-| R-07 | P1 | 凭据/密钥 Debug 泄漏，缺少 zeroize | 已确认 | Open |
-| R-08 | P1 | TLS 忽略 native certs 错误；mTLS 半配置静默降级 | 已确认 | 部分修复（错误上报；mTLS 严格校验 0.9） |
+| R-06 | P1 | SASL PLAIN 允许明文传输，无门禁 | 已确认 | Fixed (0.9) |
+| R-07 | P1 | 凭据/密钥 Debug 泄漏，缺少 zeroize | 已确认 | Fixed (0.9) |
+| R-08 | P1 | TLS 忽略 native certs 错误；mTLS 半配置静默降级 | 已确认 | Fixed (0.9) |
 | R-09 | P1 | Kerberos 未校验 AS-REP/TGS-REP nonce 与 sname | 已确认 | Fixed (0.8.1) |
-| R-10 | P1 | SCRAM 迭代次数无上限，无 channel binding | 已确认 | 部分修复（上限；channel binding 待定） |
+| R-10 | P1 | SCRAM 迭代次数无上限，无 channel binding | 已确认 | Fixed (0.9，注：Kafka 4.4 broker 未实现 `-PLUS`) |
 | P-01 | P1 | derive 的 tagged field 编码生成坏帧 | 已确认（潜伏） | Fixed (0.8.1) |
 | P-02 | P1 | `default = ...` 属性整体失效 | 已确认 | Fixed (0.8.1) |
 | P-03 | P1 | 旧版可空 String/Bytes 误按 i32 判定 | 已确认（旧 broker） | Fixed (0.8.1) |
@@ -153,5 +153,66 @@ C-01 ~ C-10 已在基线提交之后修复；C-11 的 pending/records 对齐与 
 验证：`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace` 全部通过；
 另在本地 Kafka 4.4（PLAINTEXT）回归了普通 produce/consume、acks=0 与事务 commit。
 
-后续 0.9 继续：R-06（PLAIN 门禁）、R-07（凭据 zeroize/脱敏）、R-03 的 SND_SEQ、
-R-08 的 mTLS 严格校验、R-10 的 channel binding、C-11 的失败可观测性，以及 P2 架构改造。
+0.9 已继续完成 R-06（PLAIN 门禁）、R-07（凭据 zeroize/脱敏）、R-03 的 SND_SEQ、
+R-08 的 mTLS 严格校验、R-10 的 channel binding、C-11 的失败可观测性，详见下节；
+P2 架构改造转入 0.10。
+
+## 0.9.0 修复记录（commit `70d544f`）
+
+0.9.0 完成本批次剩余全部 P1 项（本地 tag `v0.9.0` 指向 `70d544f`；未推送/未 publish）：
+
+| 范围 | 提交 |
+|---|---|
+| R-01 的 ASN.1 残留、R-03 的 SND_SEQ、R-07 的 krb5-gss 脱敏/zeroize | `750a966` |
+| C-11：`send_batch` 逐记录 `RecordDelivery` 句柄与 `PendingRecord` 结构配对 | `97e5e99` |
+| R-06 PLAIN 门禁、R-07 主 crate、R-08 mTLS 严格校验、R-10 `-PLUS` channel binding | `9107e5f` |
+| 版本与 CHANGELOG | `70d544f` |
+| CI：musl 测试二进制改用 Cargo JSON 产物路径 | `583762b` |
+
+（本文件的状态表与记录更新见随后的 docs 提交；源码提交以表中 hash 为准。）
+
+### 验收与设计说明
+
+- **R-06**：`ClientConfig::validate` 在 DNS/建连前拒绝非 TLS 的 PLAIN；
+  低层 `connection::Builder` 做同样的防御性检查；显式
+  `allow_plaintext_sasl` 才放行并 `warn!`。SCRAM/GSSAPI 明文不受影响。
+  本地/CI 的 SASL_PLAINTEXT 测试均显式 opt-in。
+- **R-07**：`SaslCredentials` 手写脱敏 `Debug` 并在 drop 时 zeroize；SCRAM
+  的 password/salted password/AuthMessage 与派生密钥用 `Zeroizing`；PLAIN
+  握手缓冲在构造请求后清零。`krb5-gss` 新增 `secret::Redacted`/`wipe`
+  统一脱敏与擦除，密钥类型（KeytabEntry、EncryptionKey、AcquiredTicket、
+  上下文 session key 等）不再经 `Debug` 泄漏。
+- **R-08**：mTLS 只配 cert 或只配 key 直接报错（不再静默
+  `with_no_client_auth`）；空 domain、CA/客户端证书/私钥读取失败均带
+  路径信息；native 根证书为空时把首个加载错误带入错误消息。
+- **R-03**：WRAP 与 MIC 共用接收方向 SND_SEQ，验签/解密通过后才推进；
+  回放、倒退、序号耗尽均 fail-closed；`verify_mic_token` 改为 `&mut self`。
+- **R-10**：实现 `SCRAM-SHA-256-PLUS`/`SCRAM-SHA-512-PLUS`，使用 RFC 5929
+  `tls-server-end-point`；`NetworkStream` 新增 `tls_server_end_point()`，
+  按证书签名算法选择 SHA-256/384/512（SHA-1/MD5 回退 SHA-256）。
+  注意：Kafka 4.4 的 `ScramMechanism` 仅支持 `SCRAM-SHA-256/512`，
+  因此 `-PLUS` 只能与声明支持该机制的 broker/代理配合使用；单元测试覆盖
+  GS2 头、`c=` 绑定输入、服务端签名校验与畸形证书回退，未能做真实 broker
+  E2E（对端不支持）。
+- **C-11**：`PendingRecord { record, delivery }` 从类型上保证记录与回执
+  1:1；`send_batch` 原子入缓冲并返回 `Vec<RecordDelivery>`；所有失败路径
+  （无 leader、broker 错误、拆批后单条过大、事务 abort、关闭）均向句柄
+  写入 `Err`，`flush/commit/close` 在存在记录失败时返回首个错误。
+
+验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace`（kafka_client 99 单测、krb5-gss 127 单测）全部通过；
+在本地 Kafka 4.4（PLAINTEXT，单 broker）回归 `producer_api`（6）、`transactions`（3）、
+`producer_acks`（4）、`produce_consume`（4）、`consumer_api`（3）、`consumer_group`（3）、
+`consumer_seek`（1）、`large_batch`（1）、`multi_topic`（1）、`offset_commit`（1）、
+`offset_reset`（1）、`produce_with_keys`（1）、`cluster`（4）；另在内网 SASL/PLAIN
+broker 验证 `auth`（2，含 PLAIN 显式 opt-in 成功与错误凭据被拒）。
+`admin` 的 1 个用例与 `reproduce_0x7b` 的 2 个用例失败为环境差异：前者断言
+docker-compose 设置的 `offsets.topic.replication.factor=3`（本机 broker 为 1），
+后者需要 Kerberos KDC 容器/keytab，均与本次改动无关。
+
+### 仍未完成（转入 0.10）
+
+- R-10 的完全 SASLprep（当前仍为简单转义）与真实 broker 的 `-PLUS` 互操作验证；
+- R-03 的握手期 WRAP 协商 token 是否计入首条 SND_SEQ（需真实 broker 抓包确认）；
+- R-07 的派生临时密钥（`dk_for` 等）零化、`handshake` 中请求 `Bytes` 副本的清理；
+- P2 架构项：D-01~D-07、Q-01~Q-08、P-04/P-05。

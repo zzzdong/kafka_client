@@ -141,6 +141,11 @@ let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .await?;
 ```
 
+For TLS connections, `SaslMechanismType::ScramSha256Plus` /
+`ScramSha512Plus` enable SCRAM channel binding (`tls-server-end-point`,
+RFC 5929) and must be combined with `with_sasl_tls`. Apache Kafka's stock
+broker currently advertises only the non-`-PLUS` SCRAM mechanisms.
+
 ### Kerberos (SASL/GSSAPI) Authentication
 
 Kafka calls this mechanism "GSSAPI" on the wire, but it is backed by Kerberos — the client acquires

@@ -2,9 +2,9 @@
 
 以下问题均在基线提交 `a9d69db` 上复核。行号以该提交为准。
 
-> **状态（2026-12-17）**：C-01 ~ C-10 已在 `86631de` 修复并通过本地 Kafka
-> 4.4 实测；C-11 仅完成 pending/records 对齐，失败可观测性仍待改进；
-> 详见 [README.md](README.md#p0-修复记录2026-12-17working-tree)。
+> **状态（2026-12-17，0.9.0 `70d544f`）**：C-01 ~ C-12 已全部修复并在本地
+> Kafka 4.4 实测；C-11 在 0.9.0 由逐记录 `RecordDelivery` 句柄完成失败可观测性；
+> 详见 [README.md](README.md#090-修复记录commit-70d544f)。
 
 ## C-01 commit/abort 前不 flush 缓冲
 
