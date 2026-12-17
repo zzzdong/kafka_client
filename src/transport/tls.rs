@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{self, ClientConfig};
+use tracing::warn;
 
 /// TLS configuration.
 ///
@@ -77,6 +78,15 @@ impl TlsNetworkStream {
             }
         } else {
             let native_certs = rustls_native_certs::load_native_certs();
+            for error in &native_certs.errors {
+                warn!("Failed to load a native root certificate: {}", error);
+            }
+            if native_certs.certs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no native root certificates could be loaded",
+                ));
+            }
             for cert in native_certs.certs {
                 root_certs
                     .add(cert)

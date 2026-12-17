@@ -155,7 +155,7 @@ pub fn gss_unwrap_wrap_token(
             etype,
             session_key,
             &crypto::usage_constant(seal_usage, 0xAA),
-        );
+        )?;
         let iv = vec![0u8; 16];
         let plain = crypto::cts_decrypt_for(etype, &kc_enc, &iv, &rotated)?;
 
@@ -226,7 +226,7 @@ pub fn gss_unwrap_wrap_token(
             etype,
             session_key,
             &crypto::usage_constant(seal_usage, 0x99),
-        );
+        )?;
 
         // checksum input = payload || header_with_EC=0_RRC=0
         let mut cksum_input = Vec::with_capacity(payload_len + 16);
@@ -236,9 +236,17 @@ pub fn gss_unwrap_wrap_token(
         cksum_input.extend_from_slice(&token[8..16]); // seqnum
 
         let computed_hmac = crypto::hmac_for(etype, &kc, &cksum_input);
+        // The peer controls EC; it must equal the MAC length for this etype.
+        // Slicing by an unchecked EC could panic, and comparing only EC bytes
+        // would let the peer weaken the checksum.
+        if ec != etype.mac_len() || computed_hmac.len() < ec {
+            return Err(KerberosError::Gss(format!(
+                "WRAP checksum size {ec} does not match MAC length {}",
+                etype.mac_len()
+            )));
+        }
         let computed_cksum = &computed_hmac[..ec];
-
-        if computed_cksum != received_cksum {
+        if !crypto::ct_eq(computed_cksum, received_cksum) {
             return Err(KerberosError::Gss(format!(
                 "WRAP checksum mismatch: expected {:02x?}, got {:02x?}",
                 &computed_cksum[..8],
@@ -274,7 +282,7 @@ pub fn gss_wrap_token(
         etype,
         session_key,
         &crypto::usage_constant(GSS_USAGE_INITIATOR_SEAL, 0x99),
-    );
+    )?;
 
     let ec = etype.mac_len(); // 12 bytes (96-bit HMAC) for all supported etypes
 
@@ -339,7 +347,7 @@ pub fn gss_mic_token(
     } else {
         GSS_USAGE_INITIATOR_SIGN
     };
-    let kc = crypto::dk_for(etype, session_key, &crypto::usage_constant(usage, 0x99));
+    let kc = crypto::dk_for(etype, session_key, &crypto::usage_constant(usage, 0x99))?;
     let ec = etype.mac_len();
     let flags: u8 = if is_acceptor { 0x01 } else { 0x00 };
 
@@ -402,7 +410,7 @@ pub fn verify_gss_mic_token(
     } else {
         GSS_USAGE_INITIATOR_SIGN
     };
-    let kc = crypto::dk_for(etype, session_key, &crypto::usage_constant(usage, 0x99));
+    let kc = crypto::dk_for(etype, session_key, &crypto::usage_constant(usage, 0x99))?;
 
     // Checksum = HMAC(Ks, data || header[0..16])[0..h] per RFC 4121 §4.2.4
     let mut cksum_input = Vec::new();
@@ -411,7 +419,7 @@ pub fn verify_gss_mic_token(
     let computed_hmac = crypto::hmac_for(etype, &kc, &cksum_input);
     let computed_cksum = &computed_hmac[..etype.mac_len()];
 
-    if computed_cksum != received_cksum {
+    if !crypto::ct_eq(computed_cksum, received_cksum) {
         return Err(KerberosError::Gss("MIC token checksum mismatch".into()));
     }
     Ok(seqnum)
@@ -461,8 +469,10 @@ pub fn gss_wrap_token_confidential(
     // Confounder (16 random bytes)
     let mut confounder = vec![0u8; 16];
     if getrandom::fill(&mut confounder).is_err() {
-        // Fallback: deterministic (still better than failing entirely)
-        confounder = vec![0xBBu8; 16];
+        // A predictable confounder breaks WRAP confidentiality; fail closed.
+        return Err(KerberosError::Gss(
+            "failed to generate random WRAP confounder".into(),
+        ));
     }
 
     // Plaintext = confounder || payload || embedded_header
@@ -472,7 +482,7 @@ pub fn gss_wrap_token_confidential(
     plaintext.extend_from_slice(&emb_hdr);
 
     // Ke = DK(session_key, usage | 0xAA)
-    let ke = crypto::dk_for(etype, session_key, &crypto::usage_constant(usage, 0xAA));
+    let ke = crypto::dk_for(etype, session_key, &crypto::usage_constant(usage, 0xAA))?;
 
     // AES-CTS encrypt (IV=0)
     let iv = vec![0u8; 16];
@@ -1620,7 +1630,8 @@ mod tests {
             etype,
             session_key,
             &crypto::usage_constant(super::GSS_USAGE_ACCEPTOR_SEAL, 0x99),
-        );
+        )
+        .unwrap();
 
         // checksum input: payload || header_with_EC=0
         let mut cksum_input = Vec::new();
@@ -1686,7 +1697,8 @@ mod tests {
             etype,
             session_key,
             &crypto::usage_constant(super::GSS_USAGE_ACCEPTOR_SEAL, 0xAA),
-        );
+        )
+        .unwrap();
 
         // AES-CTS 加密 (IV = 0)
         let iv = vec![0u8; 16];
@@ -1714,6 +1726,19 @@ mod tests {
             t
         };
         assert!(unwrap_gss_token(&old_style).is_err());
+    }
+
+    #[test]
+    fn wrap_unwrap_rejects_ec_mismatch_without_panicking() {
+        let etype = Etype::Aes256CtsHmacSha196;
+        let key = vec![0x42u8; 32];
+        let token = gss_wrap_token(etype, &key, 1, 1024, 7).unwrap();
+
+        for bogus_ec in [1u16, u16::MAX] {
+            let mut tampered = token.clone();
+            tampered[4..6].copy_from_slice(&bogus_ec.to_be_bytes());
+            assert!(gss_unwrap_wrap_token(etype, &key, &tampered).is_err());
+        }
     }
 
     /// 验证标准 GSS 循环 (`step`) 驱动完整 3 轮握手, 与 `initial_token`/`handle_challenge` 等价。

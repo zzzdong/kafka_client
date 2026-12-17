@@ -15,10 +15,14 @@
 use crate::error::Result;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 /// Maximum accepted KDC response body size (16 MiB) to guard against an unbounded
 /// allocation (and thus a DoS) if a (malicious/faulty) KDC returns a huge length prefix.
 const MAX_KDC_RESPONSE_LEN: usize = 16 * 1024 * 1024;
+
+/// Default per-step timeout for the built-in KDC TCP transport.
+pub const DEFAULT_KDC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Boxed future: allows `KdcTransport` to be used as a `dyn` trait object without extra dependencies.
 ///
@@ -56,6 +60,7 @@ if #[cfg(feature = "tokio-transport")] {
 pub struct TokioKdcTransport {
     host: String,
     port: u16,
+    timeout: Duration,
 }
 
 impl TokioKdcTransport {
@@ -64,7 +69,14 @@ impl TokioKdcTransport {
         Self {
             host: host.to_string(),
             port,
+            timeout: DEFAULT_KDC_TIMEOUT,
         }
+    }
+
+    /// Override the connect/write/read timeout (default 10s per step).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -74,28 +86,53 @@ impl KdcTransport for TokioKdcTransport {
 
         let host = self.host.clone();
         let port = self.port;
+        let timeout = self.timeout;
         let req = req.to_vec();
 
         Box::pin(async move {
             let addr = format!("{}:{}", host, port);
-            let mut stream = tokio::net::TcpStream::connect(&addr).await.map_err(|e| {
+            let mut stream = tokio::time::timeout(
+                timeout,
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await
+            .map_err(|_| {
+                crate::error::KerberosError::Protocol(format!(
+                    "KDC TCP connect to {addr} timed out after {timeout:?}"
+                ))
+            })?
+            .map_err(|e| {
                 crate::error::KerberosError::Protocol(format!("KDC TCP connect to {addr}: {e}"))
             })?;
 
             let mut framed = (req.len() as u32).to_be_bytes().to_vec();
             framed.extend_from_slice(&req);
-            stream.write_all(&framed).await.map_err(|e| {
-                crate::error::KerberosError::Protocol(format!(
-                    "KDC send failed ({}:{}): {e}",
-                    host, port
-                ))
-            })?;
+            tokio::time::timeout(timeout, stream.write_all(&framed))
+                .await
+                .map_err(|_| {
+                    crate::error::KerberosError::Protocol(format!(
+                        "KDC send to {host}:{port} timed out after {timeout:?}"
+                    ))
+                })?
+                .map_err(|e| {
+                    crate::error::KerberosError::Protocol(format!(
+                        "KDC send failed ({host}:{port}): {e}"
+                    ))
+                })?;
 
             let mut len_buf = [0u8; 4];
-            stream.read_exact(&mut len_buf).await.map_err(|e| {
-                let msg = format!("KDC read length failed: {e} (sent {} bytes)", req.len());
-                crate::error::KerberosError::Protocol(msg)
-            })?;
+            tokio::time::timeout(timeout, stream.read_exact(&mut len_buf))
+                .await
+                .map_err(|_| {
+                    crate::error::KerberosError::Protocol(format!(
+                        "KDC read timed out after {timeout:?} (sent {} bytes)",
+                        req.len()
+                    ))
+                })?
+                .map_err(|e| {
+                    let msg = format!("KDC read length failed: {e} (sent {} bytes)", req.len());
+                    crate::error::KerberosError::Protocol(msg)
+                })?;
             let resp_len = u32::from_be_bytes(len_buf) as usize;
             if resp_len > MAX_KDC_RESPONSE_LEN {
                 return Err(crate::error::KerberosError::Protocol(format!(
@@ -104,9 +141,18 @@ impl KdcTransport for TokioKdcTransport {
             }
 
             let mut resp = vec![0u8; resp_len];
-            stream.read_exact(&mut resp).await.map_err(|e| {
-                crate::error::KerberosError::Protocol(format!("KDC read response failed: {e}"))
-            })?;
+            tokio::time::timeout(timeout, stream.read_exact(&mut resp))
+                .await
+                .map_err(|_| {
+                    crate::error::KerberosError::Protocol(format!(
+                        "KDC response read timed out after {timeout:?}"
+                    ))
+                })?
+                .map_err(|e| {
+                    crate::error::KerberosError::Protocol(format!(
+                        "KDC read response failed: {e}"
+                    ))
+                })?;
 
             Ok(resp)
         })

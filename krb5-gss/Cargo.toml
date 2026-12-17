@@ -22,12 +22,14 @@ sha1 = "0.11"
 sha2 = "0.11"
 # Feature gating
 cfg-if = "1"
+# Constant-time comparisons for MAC/signature verification
+subtle = "2"
 # Error handling
 thiserror = "2"
 # Cross-platform secure random (used for confounders, nonces, subkeys)
 getrandom = "0.4"
 # KDC network transport (built-in TokioKdcTransport)
-tokio = { version = "1", features = ["net", "io-util"], optional = true }
+tokio = { version = "1", features = ["net", "io-util", "time"], optional = true }
 
 [features]
 default = ["tokio-transport"]

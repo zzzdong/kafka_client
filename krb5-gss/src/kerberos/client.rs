@@ -7,9 +7,9 @@
 use crate::credentials::KerberosCredentials;
 use crate::error::{KerberosError, Result};
 use crate::kerberos::asn1::{
-    Authenticator, EncryptedData, KdcReqBody, PaData, PrincipalName, decode_enc_kdc_rep_part,
-    decode_kdc_rep, decode_krb_error, encode_ap_req, encode_authenticator, encode_enc_data,
-    encode_kdc_req, encode_kdc_req_body, encode_pa_data,
+    Authenticator, EncKdcRepPart, EncryptedData, KdcReqBody, PaData, PrincipalName,
+    decode_enc_kdc_rep_part, decode_kdc_rep, decode_krb_error, encode_ap_req, encode_authenticator,
+    encode_enc_data, encode_kdc_req, encode_kdc_req_body, encode_pa_data,
 };
 use crate::kerberos::crypto::{self, Etype};
 use crate::kerberos::keytab::Keytab;
@@ -24,6 +24,38 @@ use crate::kerberos::transport::KdcTransport;
 /// DER encoding: `30 05 a0 03 01 01 ff`. Sent in AS-REQ/TGS-REQ to ask the KDC to
 /// include a PAC in the reply (required by Java/Kafka acceptors).
 const PAC_REQUEST_VALUE: &[u8] = &[0x30, 0x05, 0xa0, 0x03, 0x01, 0x01, 0xff];
+
+/// Metadata of an AS-REQ/TGS-REQ needed to validate the KDC reply
+/// (RFC 4120 §3.1.5 / §3.3.3: reply nonce and service principal must match).
+struct KdcRequestMeta {
+    nonce: i32,
+    sname: PrincipalName,
+}
+
+impl KdcRequestMeta {
+    fn validate(&self, enc_part: &EncKdcRepPart) -> Result<()> {
+        if enc_part.nonce != self.nonce {
+            return Err(KerberosError::Protocol(format!(
+                "KDC reply nonce {} does not match request nonce {}",
+                enc_part.nonce, self.nonce
+            )));
+        }
+        let same_name = enc_part.sname.name_string.len() == self.sname.name_string.len()
+            && enc_part
+                .sname
+                .name_string
+                .iter()
+                .zip(&self.sname.name_string)
+                .all(|(got, expected)| got.eq_ignore_ascii_case(expected));
+        if !same_name {
+            return Err(KerberosError::Protocol(format!(
+                "KDC reply sname {:?} does not match requested {:?}",
+                enc_part.sname.name_string, self.sname.name_string
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Service ticket + session key acquired from the KDC.
 #[derive(Clone)]
@@ -114,7 +146,7 @@ impl KerberosClient {
     ) -> Result<AcquiredTicket> {
         let tgt = self.as_req_step(transport).await?;
 
-        let tgs_req = self.build_tgs_req(&tgt, service)?;
+        let (tgs_req, meta) = self.build_tgs_req(&tgt, service)?;
         let tgs_rep = transport.exchange(&self.realm, &tgs_req).await?;
         // 检查 KRB-ERROR
         if tgs_rep.first().copied() == Some(0x7E) {
@@ -129,7 +161,7 @@ impl KerberosClient {
                 ));
             }
         }
-        self.parse_tgs_rep(&tgs_rep, tgt.session_etype, &tgt.session_key)
+        self.parse_tgs_rep(&tgs_rep, tgt.session_etype, &tgt.session_key, &meta)
     }
 
     /// AS-REQ: 先无 padata 发送，如果 AS-REP 则成功；
@@ -147,11 +179,11 @@ impl KerberosClient {
             })?;
 
         // 1. 发送 AS-REQ（带 PAC-REQUEST padata，同 kinit 行为）
-        let req1 = self.build_as_req()?;
+        let (req1, meta1) = self.build_as_req()?;
         let resp = transport.exchange(&self.realm, &req1).await?;
         let fb = resp.first().copied().unwrap_or(0);
         if fb == TAG_AS_REP {
-            return self.parse_as_rep_inner(&resp);
+            return self.parse_as_rep_inner(&resp, &meta1);
         }
         if fb == 0x7E {
             let err = decode_krb_error(&resp)
@@ -162,11 +194,11 @@ impl KerberosClient {
                     err.error_code
                 )));
             }
-            let req2 = self.build_as_req_auth(entry.etype, &entry.key, entry.kvno)?;
+            let (req2, meta2) = self.build_as_req_auth(entry.etype, &entry.key, entry.kvno)?;
             let resp2 = transport.exchange(&self.realm, &req2).await?;
             let fb2 = resp2.first().copied().unwrap_or(0);
             if fb2 == TAG_AS_REP {
-                return self.parse_as_rep_inner(&resp2);
+                return self.parse_as_rep_inner(&resp2, &meta2);
             }
             if fb2 == 0x7E
                 && let Ok(e2) = decode_krb_error(&resp2)
@@ -186,21 +218,22 @@ impl KerberosClient {
     }
 
     /// 构建 AS-REQ body (无 preauth / 有 preauth 版本共用 body 部分)。
-    fn build_as_req_body(&self) -> Vec<u8> {
+    fn build_as_req_body(&self) -> (Vec<u8>, KdcRequestMeta) {
         let till = chrono_like_add_days(1);
         let rtime = chrono_like_add_days(7);
         // 使用真正的随机 nonce 避免 KDC 回放缓存
         let nonce: i32 = random_nonce();
+        let sname = PrincipalName {
+            name_type: NT_SRV_INST,
+            name_string: vec!["krbtgt".to_string(), self.realm.clone()],
+        };
         // 同 kinit: forwardable=bit1, renewable=bit8
         let kdc_options = [0x40u8, 0x80, 0x00, 0x00];
         let body = KdcReqBody {
             kdc_options,
             cname: Some(self.cname.clone()),
             realm: self.realm.clone(),
-            sname: Some(PrincipalName {
-                name_type: NT_SRV_INST,
-                name_string: vec!["krbtgt".to_string(), self.realm.clone()],
-            }),
+            sname: Some(sname.clone()),
             from: None,
             till,
             rtime: Some(rtime),
@@ -208,29 +241,31 @@ impl KerberosClient {
             etype: vec![20, 19, 18, 17],
             addresses: None,
         };
-        encode_kdc_req_body(&body)
+        (encode_kdc_req_body(&body), KdcRequestMeta { nonce, sname })
     }
 
     /// 构建 AS-REQ (带 PA-PAC-REQUEST padata，对齐 kinit 行为)。
-    fn build_as_req(&self) -> Result<Vec<u8>> {
-        let body_der = self.build_as_req_body();
+    fn build_as_req(&self) -> Result<(Vec<u8>, KdcRequestMeta)> {
+        let (body_der, meta) = self.build_as_req_body();
         // PA-PAC-REQUEST (type=128): ask the KDC to include a PAC in the AS-REP (TGT).
         let pa = PaData {
             padata_type: 128,
             padata_value: PAC_REQUEST_VALUE.to_vec(),
         };
         let padasta_der = crate::kerberos::asn1::tlv_seq(&encode_pa_data(&pa));
-        Ok(encode_kdc_req(
-            PVNO,
-            MSG_AS_REQ,
-            TAG_AS_REQ,
-            Some(&padasta_der),
-            &body_der,
+        Ok((
+            encode_kdc_req(PVNO, MSG_AS_REQ, TAG_AS_REQ, Some(&padasta_der), &body_der),
+            meta,
         ))
     }
 
     /// 第二步: 带 PA-ENC-TIMESTAMP 的认证 AS-REQ (收到 preauth 需求后调用)。
-    fn build_as_req_auth(&self, etype: Etype, key: &[u8], kvno: u8) -> Result<Vec<u8>> {
+    fn build_as_req_auth(
+        &self,
+        etype: Etype,
+        key: &[u8],
+        kvno: u8,
+    ) -> Result<(Vec<u8>, KdcRequestMeta)> {
         let now_str = chrono_like_now();
         let pa_enc_ts_plain = {
             let mut inner = Vec::new();
@@ -252,18 +287,15 @@ impl KerberosClient {
             padata_value: encode_enc_data(&enc),
         };
         let padasta_der = crate::kerberos::asn1::tlv_seq(&encode_pa_data(&pa));
-        let body_der = self.build_as_req_body();
-        Ok(encode_kdc_req(
-            PVNO,
-            MSG_AS_REQ,
-            TAG_AS_REQ,
-            Some(&padasta_der),
-            &body_der,
+        let (body_der, meta) = self.build_as_req_body();
+        Ok((
+            encode_kdc_req(PVNO, MSG_AS_REQ, TAG_AS_REQ, Some(&padasta_der), &body_der),
+            meta,
         ))
     }
 
     /// 解析 AS-REP/KDC-REP 中的 enc-part, 返回 TGT。
-    fn parse_as_rep_inner(&self, as_rep: &[u8]) -> Result<Tgt> {
+    fn parse_as_rep_inner(&self, as_rep: &[u8], expected: &KdcRequestMeta) -> Result<Tgt> {
         let kdc_rep = decode_kdc_rep(as_rep, TAG_AS_REP)?;
         let enc_etype = Etype::from_u32(kdc_rep.enc_part.etype as u32).ok_or_else(|| {
             KerberosError::Protocol(format!("unsupported enc etype {}", kdc_rep.enc_part.etype))
@@ -273,13 +305,18 @@ impl KerberosClient {
             .keytab
             .entries
             .iter()
-            .filter(|e| e.principal == self.cname.name_string.join("/") && e.realm == self.realm)
+            .filter(|e| {
+                e.principal == self.cname.name_string.join("/")
+                    && e.realm == self.realm
+                    && e.etype == enc_etype
+            })
             .collect();
         if entries.is_empty() {
             return Err(KerberosError::Keytab(format!(
-                "no keytab entry for {}@{}",
+                "no keytab entry for {}@{} with etype {:?}",
                 self.cname.name_string.join("/"),
-                self.realm
+                self.realm,
+                enc_etype
             )));
         }
         let mut last_err = None;
@@ -292,6 +329,7 @@ impl KerberosClient {
             ) {
                 Ok(plain) => {
                     let enc_part = decode_enc_kdc_rep_part(&plain)?;
+                    expected.validate(&enc_part)?;
                     let session_key = enc_part.key.keyvalue;
                     let session_etype =
                         Etype::from_u32(enc_part.key.keytype as u32).ok_or_else(|| {
@@ -317,9 +355,13 @@ impl KerberosClient {
     }
 
     /// 构建 TGS-REQ: 用 TGT 向 TGS 服务请求 `service` 的服务票据。
-    fn build_tgs_req(&self, tgt: &Tgt, service: &str) -> Result<Vec<u8>> {
+    fn build_tgs_req(&self, tgt: &Tgt, service: &str) -> Result<(Vec<u8>, KdcRequestMeta)> {
         // 1) 先构建 KDC-REQ-BODY (需要 body_der 做 checksum)
         let (sname_type, sname_comps) = parse_service_name(service);
+        let sname = PrincipalName {
+            name_type: sname_type,
+            name_string: sname_comps,
+        };
         let till = chrono_like_add_days(1);
         let nonce: i32 = random_nonce();
         let body = KdcReqBody {
@@ -328,10 +370,7 @@ impl KerberosClient {
             kdc_options: [0x00, 0x01, 0x00, 0x00],
             cname: Some(self.cname.clone()),
             realm: self.realm.clone(),
-            sname: Some(PrincipalName {
-                name_type: sname_type,
-                name_string: sname_comps,
-            }),
+            sname: Some(sname.clone()),
             from: None,
             till: till.clone(),
             rtime: None,
@@ -348,9 +387,9 @@ impl KerberosClient {
             tgt.session_etype,
             &tgt.session_key,
             &crypto::usage_constant(6, 0x99),
-        );
+        )?;
         let cksum_full = crypto::hmac_for(tgt.session_etype, &cksum_key, &body_der);
-        let cksum_value = cksum_full[..12].to_vec(); // Truncate to 96 bits (output_size=12)
+        let cksum_value = cksum_full[..tgt.session_etype.mac_len()].to_vec();
         let cksumtype_val: i32 = match tgt.session_etype {
             crypto::Etype::Aes256CtsHmacSha196 => 0x0010,
             crypto::Etype::Aes128CtsHmacSha196 => 0x000F,
@@ -416,7 +455,7 @@ impl KerberosClient {
         // 5) 构建完整 KDC-REQ
         let req_der = encode_kdc_req(PVNO, MSG_TGS_REQ, TAG_TGS_REQ, Some(&pa_encoded), &body_der);
 
-        Ok(req_der)
+        Ok((req_der, KdcRequestMeta { nonce, sname }))
     }
 
     /// SHA-1 摘要 (供 Authenticator checksum 使用)。
@@ -426,6 +465,7 @@ impl KerberosClient {
         tgs_rep: &[u8],
         session_etype: Etype,
         session_key: &[u8],
+        expected: &KdcRequestMeta,
     ) -> Result<AcquiredTicket> {
         let kdc_rep = decode_kdc_rep(tgs_rep, TAG_TGS_REP)?;
         let plain = crypto::decrypt(
@@ -435,6 +475,7 @@ impl KerberosClient {
             &kdc_rep.enc_part.cipher,
         )?;
         let enc_part = decode_enc_kdc_rep_part(&plain)?;
+        expected.validate(&enc_part)?;
         let s_etype = Etype::from_u32(enc_part.key.keytype as u32).ok_or_else(|| {
             KerberosError::Protocol(format!("unsupported etype {}", enc_part.key.keytype))
         })?;
@@ -478,13 +519,13 @@ fn parse_service_name(service: &str) -> (i32, Vec<String>) {
 fn random_nonce() -> i32 {
     let mut buf = [0u8; 4];
     if getrandom::fill(&mut buf).is_ok() {
-        i32::from_be_bytes(buf).abs().max(1)
+        (i32::from_be_bytes(buf) & 0x7FFF_FFFF).max(1)
     } else {
-        let n = std::time::SystemTime::now()
+        (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i32)
-            .unwrap_or(0);
-        n.abs().max(1)
+            .map(|d| (d.as_nanos() as u64 & 0x7FFF_FFFF) as i32)
+            .unwrap_or(0))
+        .max(1)
     }
 }
 
@@ -516,7 +557,7 @@ mod tests {
     fn build_as_req_body_produces_valid_der() {
         let client =
             KerberosClient::new_for_test(&KerberosCredentials::new("client@EXAMPLE.COM")).unwrap();
-        let body_der = client.build_as_req_body();
+        let (body_der, _meta) = client.build_as_req_body();
         assert!(body_der.starts_with(&[0x30]));
         // 验证 body_der 长度合理
         assert!(body_der.len() > 40);
@@ -675,5 +716,37 @@ mod tests {
         assert_eq!(part.key.keyvalue, vec![0x42; 32]);
         assert_eq!(part.nonce, 42);
         assert_eq!(part.srealm, "EXAMPLE.COM");
+    }
+
+    #[test]
+    fn kdc_reply_nonce_and_sname_must_match_request() {
+        let meta = KdcRequestMeta {
+            nonce: 7,
+            sname: PrincipalName {
+                name_type: NT_SRV_HST,
+                name_string: vec!["kafka".into(), "broker.example.com".into()],
+            },
+        };
+        let mut part = EncKdcRepPart {
+            key: EncryptionKey {
+                keytype: 18,
+                keyvalue: vec![0xAA; 32],
+            },
+            nonce: 7,
+            flags: 0,
+            authtime: "20260713101112Z".into(),
+            starttime: None,
+            endtime: "20260714101112Z".into(),
+            srealm: "EXAMPLE.COM".into(),
+            sname: meta.sname.clone(),
+        };
+        assert!(meta.validate(&part).is_ok());
+
+        part.nonce = 8;
+        assert!(meta.validate(&part).is_err());
+
+        part.nonce = 7;
+        part.sname.name_string[1] = "other.example.com".into();
+        assert!(meta.validate(&part).is_err());
     }
 }

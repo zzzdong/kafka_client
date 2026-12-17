@@ -12,6 +12,12 @@ use aes::Aes256;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit as AesKeyInit};
 use cts::{CbcCs3, Decrypt as CtsDecrypt, Encrypt as CtsEncrypt, KeyIvInit as CtsKeyIvInit};
 use sha2::{Sha256, Sha384};
+use subtle::ConstantTimeEq;
+
+/// Constant-time byte comparison for MACs/checksums.
+pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && bool::from(left.ct_eq(right))
+}
 
 /// Kerberos encryption type (etype).
 ///
@@ -537,9 +543,10 @@ fn dk_aes_aes128(key: &[u8], constant: &[u8], out_len: usize) -> Vec<u8> {
 /// For RFC 3961 (etypes 17/18): output = key_len bytes (AES-based DR).
 /// For RFC 8009 (etypes 19/20): output length determined by suffix byte
 /// in the constant (last byte).
-pub fn dk_for(etype: Etype, key: &[u8], constant: &[u8]) -> Vec<u8> {
+pub fn dk_for(etype: Etype, key: &[u8], constant: &[u8]) -> Result<Vec<u8>> {
+    validate_key(etype, key)?;
     let kl = etype.key_len();
-    match etype {
+    Ok(match etype {
         Etype::Aes128CtsHmacSha196 => dk_aes_aes128(key, constant, kl),
         Etype::Aes256CtsHmacSha196 => dk_aes_aes(key, constant, kl),
         Etype::Aes128CtsHmacSha256128 | Etype::Aes256CtsHmacSha384192 => {
@@ -548,7 +555,24 @@ pub fn dk_for(etype: Etype, key: &[u8], constant: &[u8]) -> Vec<u8> {
             let out_bits = rfc8009_out_bits(etype, suffix);
             dk_rfc8009(etype, key, constant, out_bits)
         }
+    })
+}
+
+/// Validate that `key` has the length required by `etype`.
+///
+/// All key-derivation and encryption entry points go through this check so a
+/// keytab entry of the wrong enctype (or a peer-supplied subkey) produces an
+/// error instead of a panic inside the AES constructor.
+pub fn validate_key(etype: Etype, key: &[u8]) -> Result<()> {
+    if key.len() != etype.key_len() {
+        return Err(KerberosError::Crypto(format!(
+            "invalid key length {} for {:?} (expected {})",
+            key.len(),
+            etype,
+            etype.key_len()
+        )));
     }
+    Ok(())
 }
 
 /// RFC 3962 DK: n-fold(HMAC(key, constant), key_len * 8)
@@ -626,8 +650,8 @@ pub fn encrypt(etype: Etype, key: &[u8], usage: u32, plaintext: &[u8]) -> Result
     let mut basic_plaintext = confounder;
     basic_plaintext.extend_from_slice(plaintext);
 
-    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA));
-    let ki = dk_for(etype, key, &usage_constant(usage, 0x55));
+    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA))?;
+    let ki = dk_for(etype, key, &usage_constant(usage, 0x55))?;
 
     let mac = hmac_for(etype, &ki, &basic_plaintext);
 
@@ -646,8 +670,8 @@ pub fn encrypt_rfc3962(etype: Etype, key: &[u8], usage: u32, plaintext: &[u8]) -
     let mut basic_plaintext = confounder;
     basic_plaintext.extend_from_slice(plaintext);
 
-    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA));
-    let ki = dk_for(etype, key, &usage_constant(usage, 0x55));
+    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA))?;
+    let ki = dk_for(etype, key, &usage_constant(usage, 0x55))?;
 
     // 先加密
     let iv = vec![0u8; 16];
@@ -671,14 +695,14 @@ pub fn decrypt_rfc3962(etype: Etype, key: &[u8], usage: u32, data: &[u8]) -> Res
     let (cipher, mac) = data.split_at(data.len() - mac_len);
 
     // 先验 HMAC (对密文)
-    let ki = dk_for(etype, key, &usage_constant(usage, 0x55));
+    let ki = dk_for(etype, key, &usage_constant(usage, 0x55))?;
     let computed = hmac_for(etype, &ki, cipher);
-    if &computed[..mac_len] != mac {
+    if !ct_eq(&computed[..mac_len], mac) {
         return Err(KerberosError::Crypto("HMAC verification failed".into()));
     }
 
     // 再解密
-    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA));
+    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA))?;
     let iv = vec![0u8; 16];
     let basic_plaintext = cts_decrypt_for(etype, &ke, &iv, cipher)?;
 
@@ -708,8 +732,8 @@ pub fn encrypt_rfc8009(etype: Etype, key: &[u8], usage: u32, plaintext: &[u8]) -
     let mut data = confounder;
     data.extend_from_slice(plaintext);
 
-    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA));
-    let ki = dk_for(etype, key, &usage_constant(usage, 0x55));
+    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA))?;
+    let ki = dk_for(etype, key, &usage_constant(usage, 0x55))?;
 
     let iv = vec![0u8; 16];
     let cipher = cts_encrypt_for(etype, &ke, &iv, &data)?;
@@ -734,19 +758,19 @@ pub fn decrypt_rfc8009(etype: Etype, key: &[u8], usage: u32, data: &[u8]) -> Res
     }
     let (cipher, mac) = data.split_at(data.len() - h);
 
-    let ki = dk_for(etype, key, &usage_constant(usage, 0x55));
+    let ki = dk_for(etype, key, &usage_constant(usage, 0x55))?;
     let iv = vec![0u8; 16];
     let mut mac_input = Vec::with_capacity(16 + cipher.len());
     mac_input.extend_from_slice(&iv);
     mac_input.extend_from_slice(cipher);
     let computed = hmac_for(etype, &ki, &mac_input);
-    if &computed[..h] != mac {
+    if !ct_eq(&computed[..h], mac) {
         return Err(KerberosError::Crypto(
             "RFC 8009 HMAC verification failed".into(),
         ));
     }
 
-    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA));
+    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA))?;
     let plain = cts_decrypt_for(etype, &ke, &iv, cipher)?;
 
     if plain.len() < 16 {
@@ -767,13 +791,13 @@ pub fn decrypt(etype: Etype, key: &[u8], usage: u32, data: &[u8]) -> Result<Vec<
     }
     let (cipher, mac) = data.split_at(data.len() - mac_len);
 
-    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA));
+    let ke = dk_for(etype, key, &usage_constant(usage, 0xAA))?;
     let iv = vec![0u8; 16];
     let basic_plaintext = cts_decrypt_for(etype, &ke, &iv, cipher)?;
 
-    let ki = dk_for(etype, key, &usage_constant(usage, 0x55));
+    let ki = dk_for(etype, key, &usage_constant(usage, 0x55))?;
     let computed = hmac_for(etype, &ki, &basic_plaintext);
-    if &computed[..mac_len] != mac {
+    if !ct_eq(&computed[..mac_len], mac) {
         return Err(KerberosError::Crypto("HMAC verification failed".into()));
     }
 
@@ -1403,5 +1427,16 @@ mod tests {
         );
         let dec = cts_decrypt::<Aes128>(key, &iv, &output).unwrap();
         assert_eq!(dec, input, "AES-128-CTS 64-byte decrypt roundtrip");
+    }
+
+    #[test]
+    fn wrong_key_length_is_an_error_not_a_panic() {
+        let short_key = vec![0x11u8; 16];
+        assert!(validate_key(Etype::Aes256CtsHmacSha196, &short_key).is_err());
+        assert!(encrypt(Etype::Aes256CtsHmacSha196, &short_key, 1, b"data").is_err());
+
+        // Long enough ciphertext to pass the length check and reach DK.
+        let data = vec![0u8; Etype::Aes256CtsHmacSha196.mac_len() + 16];
+        assert!(decrypt(Etype::Aes256CtsHmacSha196, &short_key, 1, &data).is_err());
     }
 }

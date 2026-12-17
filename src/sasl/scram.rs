@@ -8,6 +8,13 @@ use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 
+/// Lower/upper bounds for the server-provided SCRAM iteration count.
+const MIN_SCRAM_ITERATIONS: u32 = 4096;
+const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+/// Upper bounds for server-provided salt / nonce (prevents memory/CPU abuse).
+const MAX_SCRAM_SALT_LEN: usize = 1024;
+const MAX_SCRAM_NONCE_LEN: usize = 1024;
+
 /// SCRAM state.
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum ScramState {
@@ -260,10 +267,28 @@ impl ScramMechanism {
             ));
         }
 
-        // Reject dangerously low iteration counts
-        if iterations < 4096 {
+        // Reject dangerously low iteration counts and absurdly expensive ones
+        // (a malicious/buggy server must not be able to pin CPU in PBKDF2).
+        if iterations < MIN_SCRAM_ITERATIONS {
             return Err(SaslError::InvalidChallenge(format!(
-                "Iteration count {iterations} too low (minimum 4096)"
+                "Iteration count {iterations} too low (minimum {MIN_SCRAM_ITERATIONS})"
+            )));
+        }
+        if iterations > MAX_SCRAM_ITERATIONS {
+            return Err(SaslError::InvalidChallenge(format!(
+                "Iteration count {iterations} too high (maximum {MAX_SCRAM_ITERATIONS})"
+            )));
+        }
+        if salt.len() > MAX_SCRAM_SALT_LEN {
+            return Err(SaslError::InvalidChallenge(format!(
+                "Salt length {} too large (maximum {MAX_SCRAM_SALT_LEN})",
+                salt.len()
+            )));
+        }
+        if nonce.len() > MAX_SCRAM_NONCE_LEN {
+            return Err(SaslError::InvalidChallenge(format!(
+                "Server nonce length {} too large (maximum {MAX_SCRAM_NONCE_LEN})",
+                nonce.len()
             )));
         }
 
@@ -657,5 +682,19 @@ mod tests {
             cf_str.contains("n=u=3Dser"),
             "equals sign should be escaped: {cf_str}"
         );
+    }
+
+    #[test]
+    fn rejects_absurd_server_parameters() {
+        let mut m = ScramMechanism::new_sha256();
+        m.client_first(&sha256_creds()).unwrap();
+        let nonce = m.client_nonce.clone();
+
+        let too_high = format!("r={nonce}server,s=c2FsdA==,i={}", MAX_SCRAM_ITERATIONS + 1);
+        assert!(m.parse_server_first(&too_high).is_err());
+
+        let too_much_salt = general_purpose::STANDARD.encode(vec![0u8; MAX_SCRAM_SALT_LEN + 1]);
+        let huge_salt = format!("r={nonce}server,s={too_much_salt},i=4096");
+        assert!(m.parse_server_first(&huge_salt).is_err());
     }
 }

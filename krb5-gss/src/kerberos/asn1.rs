@@ -153,7 +153,7 @@ fn decode_ctx_int(data: &[u8]) -> Result<i64> {
 
 // ----------------------------- 结构定义 -----------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrincipalName {
     pub name_type: i32,
     pub name_string: Vec<String>,
