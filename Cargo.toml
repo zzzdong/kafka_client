@@ -1,6 +1,6 @@
 [package]
 name = "kafka_client"
-version = "0.8.1"
+version = "0.9.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -51,7 +51,7 @@ tracing = "0.1"
 kafka-client-protocol = { version = "0.2.3", path = "kafka-client-protocol" }
 kafka-client-protocol-core = { version = "0.2.3", path = "kafka-client-protocol-core" }
 # Kerberos / SASL GSSAPI
-krb5-gss = { version = "0.2.0", path = "krb5-gss" }
+krb5-gss = { version = "0.3.0", path = "krb5-gss" }
 
 # UUID
 uuid = { workspace = true }

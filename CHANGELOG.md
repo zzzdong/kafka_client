@@ -1,6 +1,56 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.0] - 2026-12-17
+
+Remaining P1 items from the 2026-12-17 review. This release contains
+intentional breaking changes (pre-1.0 semver).
+
+### Added
+
+- **SCRAM channel binding** (R-10): `SCRAM-SHA-256-PLUS` and
+  `SCRAM-SHA-512-PLUS` with RFC 5929 `tls-server-end-point` channel binding.
+  New `SaslMechanismType::{ScramSha256Plus, ScramSha512Plus}` and
+  `SaslCredentials::{scram_sha256_plus, scram_sha512_plus}`; the TLS
+  transport derives the binding from the peer certificate (signature-hash
+  aware, SHA-256 fallback). `-PLUS` is rejected without a TLS connection.
+  Kafka's stock broker only implements `SCRAM-SHA-256/512`, so `-PLUS` only
+  works with brokers/proxies that advertise it.
+- **`RecordDelivery`** (C-11): `Producer::send_batch` now returns one
+  delivery handle per buffered record. `RecordDelivery` is a `Future`
+  yielding `Result<RecordMetadata>` (also available as
+  `await_metadata()`); failed flushes, missing leaders, transaction aborts
+  and oversized records now surface as per-record errors instead of a
+  warning log. Insertion is atomic: on `Err` nothing is buffered.
+- `ClientConfig::allow_plaintext_sasl` field and
+  `ClientBuilder::allow_plaintext_sasl()` /
+  `ClientConfig::with_plaintext_sasl_allowed()` opt-in methods.
+- `ClientConfig::validate()` — configuration validation before any network
+  I/O (also used by `Client::connect`).
+
+### Changed
+
+- **Breaking (security)**: SASL/PLAIN over a non-TLS transport is now
+  rejected by default, both in `ClientConfig::validate` and in the
+  low-level connection `Builder`. Opt in with `allow_plaintext_sasl`; the
+  opt-in logs a warning. SCRAM and GSSAPI over plaintext are unaffected.
+- **Breaking (security)**: incomplete mTLS configuration (only
+  `client_cert_path` or only `client_key_path`) is now an error instead of
+  silently falling back to no client authentication. An empty TLS `domain`
+  is rejected, and CA/client cert/key read errors name the offending path.
+- **Breaking**: `Producer::send_batch` returns
+  `Result<Vec<RecordDelivery>>` instead of `Result<usize>`.
+  `flush()`/`commit_transaction()`/`close()` now return an error when at
+  least one buffered record failed (previously a fully failed flush could
+  report success).
+- **Behavior (Kerberos/GSS)**: per-message `SND_SEQ` is enforced for WRAP
+  and MIC tokens (shared receive direction). Replayed, out-of-order or
+  exhausted sequence numbers are rejected; `NativeGssContext::verify_mic_token`
+  now takes `&mut self` and advances the receive sequence.
+- **Behavior (Kerberos/ASN.1)**: DER length and INTEGER decoding is strict
+  (indefinite length, non-minimal encodings, over-wide length fields and
+  truncation are rejected with `KerberosError::Asn1`).
+- Dependency/version: `krb5-gss` is now 0.3.0 (redacted `Debug` for
+  credential/key types, `zeroize` on drop, stricter error variants).
 
 ### Fixed
 
@@ -10,6 +60,23 @@
   `target/<triple>/debug/build/<pkg>/<hash>/out/`, which made the glob fail.
   `scripts/build-test-binary.sh` (shared by CI and `tests/run-all-tests.sh`)
   now asks Cargo for the exact path via `--message-format=json`.
+- **R-01 residual**: ASN.1 length parsing in `krb5-gss` (`read_len`,
+  `take_tlv`, `decode_int`, `unwrap_gss_token`) no longer panics or wraps
+  on malformed KDC/GSS tokens; all `1 + length` arithmetic is checked.
+- **R-03**: GSS SND_SEQ replay/ordering validation (WRAP and MIC) with
+  checked overflow; WRAP negotiation payloads shorter than 4 bytes no
+  longer panic.
+- **R-07**: credential and key types no longer leak secrets through
+  `Debug`; `SaslCredentials`, SCRAM state (`password`, salted password,
+  AuthMessage, derived keys/proofs), `KeytabEntry`, `EncryptionKey`,
+  `AcquiredTicket` and context session keys are zeroized on drop (best
+  effort).
+- **R-08**: native root-certificate load failures are surfaced when the
+  trust store ends up empty; mTLS half-configuration and file errors are
+  actionable.
+- **C-11**: pending/delivery channels are structurally paired with their
+  records; `send()` and `send_batch()` can no longer misalign on the same
+  partition, and batch failures are observable.
 
 ## [0.8.1] - 2026-12-17
 
