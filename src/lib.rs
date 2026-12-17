@@ -645,7 +645,8 @@ mod tests {
             builder
                 .config
                 .bootstrap_servers
-                .contains(&"localhost:9092".to_string())
+                .iter()
+                .any(|server| server == "localhost:9092")
         );
     }
 }

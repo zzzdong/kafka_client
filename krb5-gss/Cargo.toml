@@ -24,8 +24,6 @@ sha2 = "0.11"
 cfg-if = "1"
 # Error handling
 thiserror = "2"
-# Logging / diagnostics
-tracing = "0.1"
 # Cross-platform secure random (used for confounders, nonces, subkeys)
 getrandom = "0.4"
 # KDC network transport (built-in TokioKdcTransport)

@@ -800,7 +800,7 @@ mod tests {
         encode_varint(&mut buf, i64::MAX);
         encode_varint(&mut buf, i64::MIN);
 
-        let mut bytes = Bytes::from(buf.freeze());
+        let mut bytes = buf.freeze();
         assert_eq!(decode_varint(&mut bytes).unwrap(), 0);
         assert_eq!(decode_varint(&mut bytes).unwrap(), -1);
         assert_eq!(decode_varint(&mut bytes).unwrap(), 1);

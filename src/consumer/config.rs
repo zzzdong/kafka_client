@@ -221,6 +221,34 @@ impl Default for ConsumerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoOffsetReset {
+    Earliest,
+    Latest,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionAssignmentStrategy {
+    /// Range assignment — each topic's partitions are divided contiguously
+    /// among members. May cause uneven distribution when topics have
+    /// different partition counts.
+    Range,
+    /// Round-robin assignment — partitions are distributed evenly across
+    /// members in cyclic order.
+    RoundRobin,
+    /// Sticky assignment — partitions are balanced while minimizing movement
+    /// from each member's previous assignment across rebalances.
+    Sticky,
+    /// Cooperative sticky assignment (simplified).
+    ///
+    /// Uses the same sticky balancing as [`Sticky`](Self::Sticky) with the
+    /// classic JoinGroup/SyncGroup protocol. The incremental (KIP-429)
+    /// two-phase rebalance protocol is not implemented, so members still
+    /// stop consuming during the rebalance.
+    CooperativeSticky,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,32 +280,4 @@ mod tests {
         let config = ConsumerConfig::new().with_at_least_once();
         assert!(config.enable_at_least_once);
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoOffsetReset {
-    Earliest,
-    Latest,
-    None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartitionAssignmentStrategy {
-    /// Range assignment — each topic's partitions are divided contiguously
-    /// among members. May cause uneven distribution when topics have
-    /// different partition counts.
-    Range,
-    /// Round-robin assignment — partitions are distributed evenly across
-    /// members in cyclic order.
-    RoundRobin,
-    /// Sticky assignment — partitions are balanced while minimizing movement
-    /// from each member's previous assignment across rebalances.
-    Sticky,
-    /// Cooperative sticky assignment (simplified).
-    ///
-    /// Uses the same sticky balancing as [`Sticky`](Self::Sticky) with the
-    /// classic JoinGroup/SyncGroup protocol. The incremental (KIP-429)
-    /// two-phase rebalance protocol is not implemented, so members still
-    /// stop consuming during the rebalance.
-    CooperativeSticky,
 }

@@ -6,7 +6,6 @@ rust-version.workspace = true
 authors.workspace = true
 description = "A pure Rust Kafka client library with SASL authentication support"
 documentation = "https://docs.rs/kafka_client"
-homepage = "https://github.com/zzzdong/kafka_client"
 repository.workspace = true
 readme = "README.md"
 keywords = ["kafka", "client", "async", "sasl", "tls"]
@@ -45,10 +44,6 @@ thiserror = { workspace = true }
 
 # 日志
 tracing = "0.1"
-
-# 序列化
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 # 协议
 kafka-client-protocol = { version = "0.2.3", path = "kafka-client-protocol" }

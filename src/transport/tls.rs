@@ -84,7 +84,17 @@ impl TlsNetworkStream {
             }
         }
 
-        let config_builder = ClientConfig::builder().with_root_certificates(root_certs);
+        // Resolve the crypto provider explicitly: rustls 0.23.49 deprecated
+        // `ClientConfig::builder()` in favour of `builder_with_provider()`.
+        // Prefer a provider installed by the application, otherwise use the
+        // crate-feature default (aws-lc-rs).
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let config_builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            .with_root_certificates(root_certs);
 
         let client_config = if let (Some(cert_path), Some(key_path)) =
             (&config.client_cert_path, &config.client_key_path)

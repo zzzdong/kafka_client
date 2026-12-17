@@ -1052,8 +1052,6 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
- "serde",
- "serde_json",
  "sha2",
  "subtle",
  "thiserror",
@@ -1078,7 +1076,6 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
