@@ -6,6 +6,10 @@
 //! exponential backoff and the enqueue-anchored delivery deadline. Producer
 //! code that needs the decision calls `error.is_retryable()` directly instead
 //! of keeping a second classification table here.
+//!
+//! [`ProducerConfig::retries`](super::ProducerConfig::retries) counts retries
+//! **after** the initial attempt; [`fresh_chunk_attempts`] turns it into the
+//! total attempt budget for a chunk that has not been attempted yet.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +37,18 @@ pub(crate) fn delivery_deadline(enqueued_at: Instant, delivery_timeout_ms: u64) 
 pub(crate) fn remaining_until(deadline: Instant) -> Option<Duration> {
     let now = Instant::now();
     (now < deadline).then(|| deadline.saturating_duration_since(now))
+}
+
+/// Total send attempts allowed for a chunk that has not been attempted yet.
+///
+/// `retries` counts retries **after** the initial attempt: `retries = 0` means
+/// one initial attempt and no retries, `retries = 1` means the initial attempt
+/// plus exactly one retry. A `MESSAGE_TOO_LARGE` split starts fresh chunks, so
+/// each half gets this full budget. The addition saturates at `u32::MAX`; the
+/// idempotent default `retries = i32::MAX` stays well below that, and every
+/// attempt is additionally bounded by the chunk's delivery deadline.
+pub(crate) fn fresh_chunk_attempts(retries: u32) -> u32 {
+    retries.saturating_add(1)
 }
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
@@ -99,5 +115,30 @@ mod tests {
         assert!(deadline > enqueued);
         assert!(remaining_until(deadline).is_some());
         assert!(remaining_until(enqueued).is_none());
+    }
+
+    #[test]
+    fn retry_budget_counts_retries_after_the_initial_attempt() {
+        assert_eq!(
+            fresh_chunk_attempts(0),
+            1,
+            "retries=0 must make exactly one attempt and never retry"
+        );
+        assert_eq!(
+            fresh_chunk_attempts(1),
+            2,
+            "retries=1 is the initial attempt plus exactly one retry"
+        );
+        assert_eq!(fresh_chunk_attempts(2), 3);
+        assert_eq!(
+            fresh_chunk_attempts(i32::MAX as u32),
+            i32::MAX as u32 + 1,
+            "the idempotent default keeps a bounded, non-overflowing budget"
+        );
+        assert_eq!(
+            fresh_chunk_attempts(u32::MAX),
+            u32::MAX,
+            "the budget saturates instead of overflowing"
+        );
     }
 }

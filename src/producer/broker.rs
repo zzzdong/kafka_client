@@ -49,6 +49,28 @@
 //! After the response, each partition is judged against its own deadline.
 //! Retries and metadata refreshes are bounded by the chunk deadline measured
 //! from enqueue time.
+//!
+//! # Retries and stale metadata
+//!
+//! [`ProducerConfig::retries`] counts retries **after** the initial send
+//! attempt: the aggregated per-broker request is the initial attempt, so a
+//! failed partition gets at most `retries` further attempts in the
+//! per-partition retry tree (`retries = 0` means no retry). A
+//! `MESSAGE_TOO_LARGE` split starts fresh chunks, each with its own initial
+//! attempt plus `retries` retries.
+//!
+//! When a retryable failure indicates stale metadata (`PartitionNotFound` /
+//! `TopicNotFound` or a broker code in
+//! [`KafkaError::broker_code_needs_metadata_refresh`], such as
+//! `UNKNOWN_TOPIC_ID` after a topic delete/recreate, `NOT_LEADER_OR_FOLLOWER`
+//! or `LEADER_NOT_AVAILABLE`), the retry tree forces one deadline-bounded
+//! metadata refresh before the next attempt; the next attempt re-resolves the
+//! topic id from current metadata and the leader from the refreshed cache. A
+//! failed or timed-out refresh never replaces the original produce error. The
+//! retry tree only refreshes before an attempt that will actually follow (not
+//! after the last allowed attempt or once the deadline has expired); the
+//! aggregated first-round refresh is best-effort even when `retries = 0`, so
+//! the next send can route with fresh metadata.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -71,7 +93,9 @@ use kafka_client_protocol_core::record_batch::attributes;
 
 use super::accumulator::{PartitionChunk, PartitionKey, split_chunk};
 use super::config::ProducerConfig;
-use super::retry::{delivery_deadline, now_millis, remaining_until, retry_delay};
+use super::retry::{
+    delivery_deadline, fresh_chunk_attempts, now_millis, remaining_until, retry_delay,
+};
 use super::txn::{
     ProducerIdentity, SequenceNumbers, SharedProducer, is_identity_error_code, lock_shared,
     mark_txn_failed, record_identity_failure, rollback_sequence_if_generation,
@@ -596,6 +620,31 @@ fn is_leader_error(error: &KafkaError) -> bool {
     }
 }
 
+/// Whether a retryable failure means the cached metadata may be stale, so the
+/// retry tree should force a metadata refresh before the next attempt.
+///
+/// * Metadata misses ([`KafkaError::PartitionNotFound`] /
+///   [`KafkaError::TopicNotFound`]) and broker codes in
+///   [`KafkaError::broker_code_needs_metadata_refresh`] (for example
+///   `UNKNOWN_TOPIC_ID`, `INCONSISTENT_TOPIC_ID`, `NOT_LEADER_OR_FOLLOWER`,
+///   `LEADER_NOT_AVAILABLE`, `UNKNOWN_TOPIC_OR_PARTITION`) need fresh
+///   metadata to re-resolve the topic id and partition leader.
+/// * `UNKNOWN_SERVER_ERROR` (`-1`) is transient during leader movement and is
+///   refreshed best-effort as well.
+/// * Retryable transport/connection/protocol failures refresh best-effort: the
+///   cached leader may be unreachable or have been replaced.
+/// * Other retryable broker codes (`REBALANCE_IN_PROGRESS`, ...) are retried
+///   without a metadata refresh.
+pub(crate) fn needs_metadata_refresh_before_retry(error: &KafkaError) -> bool {
+    match error {
+        KafkaError::PartitionNotFound(_, _) | KafkaError::TopicNotFound(_) => true,
+        KafkaError::ProduceError(code) => {
+            KafkaError::broker_code_needs_metadata_refresh(*code) || *code == UNKNOWN_SERVER_ERROR
+        }
+        _ => error.is_retryable(),
+    }
+}
+
 /// Resolve a partition leader, refreshing metadata (bounded by `deadline`).
 pub(crate) async fn resolve_leader(
     cluster: &Arc<ClusterClient>,
@@ -677,13 +726,34 @@ pub(crate) trait ChunkTransport {
         identity: &'a ProducerIdentity,
         maybe_accepted: bool,
     ) -> Pin<Box<dyn Future<Output = AttemptOutcome> + Send + 'a>>;
+
+    /// Best-effort metadata refresh before the next retry attempt, bounded by
+    /// `deadline`.
+    ///
+    /// The retry tree calls this only when the last retryable failure
+    /// indicates stale metadata (see
+    /// [`needs_metadata_refresh_before_retry`]) and another attempt will
+    /// follow. The next [`send_attempt`](Self::send_attempt) must re-resolve
+    /// the topic id and leader from the refreshed metadata. Implementations
+    /// log refresh failures/timeouts; the retry tree keeps the original
+    /// produce error and respects the chunk deadline either way. The default
+    /// implementation is a no-op for tests that do not exercise refresh
+    /// behaviour.
+    fn refresh_metadata<'a>(
+        &'a self,
+        _deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 /// Real transport: one single-partition ProduceRequest attempt with the
 /// current identity snapshot, bounded by the chunk's enqueue-anchored
-/// deadline. Retryable errors refresh metadata (bounded) before returning, and
-/// every attempt re-resolves the topic id from the current metadata cache so a
-/// retry after a metadata refresh carries a recreated topic's new id.
+/// deadline. Every attempt re-resolves the topic id from the current metadata
+/// cache so a retry after a metadata refresh carries a recreated topic's new
+/// id; retryable failures are returned to the retry tree, which refreshes
+/// metadata (bounded by the chunk deadline) when the failure indicates stale
+/// metadata and re-resolves the leader before the next attempt.
 struct KafkaChunkTransport {
     cluster: Arc<ClusterClient>,
     config: ProducerConfig,
@@ -776,7 +846,9 @@ impl ChunkTransport for KafkaChunkTransport {
                 },
                 Ok(Err(error)) => match &error {
                     KafkaError::PartitionNotFound(_, _) | KafkaError::TopicNotFound(_) => {
-                        // Leader lookup failed before any request was sent.
+                        // Leader lookup failed before any request was sent. The
+                        // retry tree refreshes metadata before the next attempt
+                        // and may retry with the recreated topic/leader.
                         AttemptOutcome::Retryable {
                             error,
                             maybe_accepted,
@@ -789,7 +861,9 @@ impl ChunkTransport for KafkaChunkTransport {
                         }
                     }
                     _ if error.is_retryable() => {
-                        let _ = timeout_at(deadline, self.cluster.refresh_metadata()).await;
+                        // Transport/connection failure: the request may have
+                        // reached the broker; the retry tree refreshes metadata
+                        // before the next attempt.
                         AttemptOutcome::Retryable {
                             error,
                             maybe_accepted: true,
@@ -826,10 +900,10 @@ impl ChunkTransport for KafkaChunkTransport {
                                     AttemptOutcome::IdentityBroken(error)
                                 }
                                 ErrorDisposition::Retryable => {
-                                    let _ =
-                                        timeout_at(deadline, self.cluster.refresh_metadata()).await;
                                     // Explicit broker rejection: this attempt
-                                    // was not appended.
+                                    // was not appended. The retry tree refreshes
+                                    // metadata before the next attempt when the
+                                    // code indicates stale metadata/topic id.
                                     AttemptOutcome::Retryable {
                                         error,
                                         maybe_accepted: false,
@@ -842,10 +916,48 @@ impl ChunkTransport for KafkaChunkTransport {
             }
         })
     }
+
+    fn refresh_metadata<'a>(
+        &'a self,
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            match timeout_at(deadline, self.cluster.refresh_metadata()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    debug!("Metadata refresh before producer retry failed: {}", error);
+                }
+                Err(_) => {
+                    debug!("Metadata refresh before producer retry timed out");
+                }
+            }
+        })
+    }
 }
 
-/// Deliver a chunk, retrying transient failures and recursively splitting on
-/// `MESSAGE_TOO_LARGE`.
+/// Why a chunk enters the per-partition retry/split tree after the aggregated
+/// per-broker request.
+#[derive(Debug)]
+enum RetryEntry {
+    /// The aggregated (initial) attempt failed with this error. At most
+    /// `config.retries` further attempts remain.
+    AfterAggregate { error: KafkaError },
+    /// The aggregated attempt was rejected with `MESSAGE_TOO_LARGE`; split the
+    /// chunk without resending the oversized batch. Each half is a fresh chunk
+    /// with its own `1 + retries` budget.
+    SplitTooLarge,
+}
+
+/// A chunk handed to the per-partition retry/split tree, with the reason it is
+/// there.
+struct RetryTask {
+    task: ChunkTask,
+    entry: RetryEntry,
+}
+
+/// Deliver a fresh chunk: one initial attempt plus up to `config.retries`
+/// retries (so `retries = 0` makes exactly one attempt and never retries),
+/// recursively splitting on `MESSAGE_TOO_LARGE`.
 ///
 /// Returns the number of resolved records (delivered + failed) and one
 /// [`FailedChunk`] per failed chunk/subchunk. All record deliveries are
@@ -858,61 +970,149 @@ pub(crate) fn deliver_chunk_tree<'a, T: ChunkTransport + Send + Sync + 'a>(
     config: &'a ProducerConfig,
     task: ChunkTask,
 ) -> Pin<Box<dyn Future<Output = ChunkOutcome> + Send + 'a>> {
-    Box::pin(async move {
-        let len = task.chunk.len();
-        let deadline = task.chunk.deadline(config.delivery_timeout_ms);
-        let mut maybe_accepted = task.maybe_accepted;
-        let mut last_error: Option<KafkaError> = None;
+    Box::pin(deliver_chunk_tree_with_budget(
+        transport,
+        shared,
+        sequences,
+        config,
+        task,
+        fresh_chunk_attempts(config.retries),
+        None,
+    ))
+}
 
-        // Another chunk already doomed the transaction: fail fast instead of
-        // sending more records into a transaction that must be aborted.
-        // Clone the fatal error out of the lock before handling the failure
-        // (which re-locks the shared state).
-        let txn_fatal = if task.transactional {
-            lock_shared(shared).txn_fatal.clone()
+/// Deliver a chunk with an explicit total-attempt budget and an optional error
+/// from an attempt that already happened outside this tree.
+///
+/// `attempts` is the total number of `send_attempt` calls this invocation may
+/// make. A fresh chunk gets `1 + retries`; a chunk whose aggregated attempt
+/// already failed gets `retries` (so `retries = 0` makes no further attempt and
+/// reports `prior_error`). When the deadline expires before or between
+/// attempts, the last real failure is kept (a fresh chunk that never attempted
+/// anything reports [`KafkaError::RequestTimeout`]); a failed or timed-out
+/// metadata refresh never replaces that failure. The failure class still comes
+/// from `maybe_accepted`, so sequence/identity safety is unchanged.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_chunk_tree_with_budget<T: ChunkTransport + Send + Sync>(
+    transport: &T,
+    shared: &SharedProducer,
+    sequences: &SequenceNumbers,
+    config: &ProducerConfig,
+    task: ChunkTask,
+    attempts: u32,
+    prior_error: Option<KafkaError>,
+) -> ChunkOutcome {
+    let len = task.chunk.len();
+    let deadline = task.chunk.deadline(config.delivery_timeout_ms);
+    let mut maybe_accepted = task.maybe_accepted;
+    let mut last_error: Option<KafkaError> = prior_error;
+
+    // Another chunk already doomed the transaction: fail fast instead of
+    // sending more records into a transaction that must be aborted.
+    // Clone the fatal error out of the lock before handling the failure
+    // (which re-locks the shared state).
+    let txn_fatal = if task.transactional {
+        lock_shared(shared).txn_fatal.clone()
+    } else {
+        None
+    };
+    if let Some(fatal) = txn_fatal {
+        // The chunk's own sequence is rolled back only if it was never
+        // accepted; the transaction is aborted anyway.
+        let class = if maybe_accepted {
+            FailureClass::Ambiguous
         } else {
-            None
+            FailureClass::NotAccepted
         };
-        if let Some(fatal) = txn_fatal {
-            // The chunk's own sequence is rolled back only if it was never
-            // accepted; the transaction is aborted anyway.
-            let class = if maybe_accepted {
-                FailureClass::Ambiguous
-            } else {
-                FailureClass::NotAccepted
-            };
-            return finish_chunk_failure(shared, sequences, task, fatal, class);
+        return finish_chunk_failure(shared, sequences, task, fatal, class);
+    }
+
+    for attempt in 0..attempts {
+        if remaining_until(deadline).is_none() {
+            // No time left for another attempt. Keep the last real failure when
+            // there is one (for example a PartitionNotFound followed by a
+            // metadata refresh that consumed the budget, or the aggregated
+            // failure when `retries = 0`); a chunk that never got to attempt
+            // anything reports RequestTimeout.
+            last_error.get_or_insert(KafkaError::RequestTimeout);
+            break;
         }
 
-        for attempt in 0..config.retries.max(1) {
-            if remaining_until(deadline).is_none() {
-                last_error = Some(KafkaError::RequestTimeout);
-                break;
+        // Read the latest identity on every attempt and make sure the
+        // generation this chunk reserved under is still current. The lock
+        // is released before any failure handling (which re-locks the
+        // shared state).
+        let identity = {
+            let sh = lock_shared(shared);
+            if sh.idempotent
+                && (sh.generation != task.generation || !sh.initialized || sh.needs_reinit)
+            {
+                None
+            } else {
+                Some(ProducerIdentity {
+                    idempotent: sh.idempotent,
+                    producer_id: sh.producer_id,
+                    producer_epoch: sh.producer_epoch,
+                    transactional: task.transactional,
+                })
             }
+        };
+        let Some(identity) = identity else {
+            // Identity reset / not ready: never send this chunk's old
+            // sequence range under a newer identity and never reuse it.
+            let error = KafkaError::ProduceError(KafkaErrorCode::UNKNOWN_PRODUCER_ID);
+            return finish_chunk_failure(shared, sequences, task, error, FailureClass::Ambiguous);
+        };
 
-            // Read the latest identity on every attempt and make sure the
-            // generation this chunk reserved under is still current. The lock
-            // is released before any failure handling (which re-locks the
-            // shared state).
-            let identity = {
-                let sh = lock_shared(shared);
-                if sh.idempotent
-                    && (sh.generation != task.generation || !sh.initialized || sh.needs_reinit)
-                {
-                    None
-                } else {
-                    Some(ProducerIdentity {
-                        idempotent: sh.idempotent,
-                        producer_id: sh.producer_id,
-                        producer_epoch: sh.producer_epoch,
-                        transactional: task.transactional,
-                    })
+        let outcome = transport
+            .send_attempt(&task.chunk, task.base_sequence, &identity, maybe_accepted)
+            .await;
+
+        match outcome {
+            AttemptOutcome::Delivered { offset, timestamp } => {
+                let metadata = success_metadata(&task.chunk, offset, timestamp);
+                task.chunk.resolve(&metadata);
+                return ChunkOutcome {
+                    resolved: len,
+                    errors: Vec::new(),
+                };
+            }
+            AttemptOutcome::Duplicate { timestamp } => {
+                // Only reachable when `maybe_accepted` was true (the
+                // transport only returns Duplicate for a retry of the
+                // same pending chunk); the batch is already in the log.
+                let metadata = success_metadata(&task.chunk, -1, timestamp);
+                task.chunk.resolve(&metadata);
+                return ChunkOutcome {
+                    resolved: len,
+                    errors: Vec::new(),
+                };
+            }
+            AttemptOutcome::Rejected {
+                error,
+                message_too_large,
+            } => {
+                if message_too_large && len > 1 {
+                    return split_and_deliver(transport, shared, sequences, config, task).await;
                 }
-            };
-            let Some(identity) = identity else {
-                // Identity reset / not ready: never send this chunk's old
-                // sequence range under a newer identity and never reuse it.
-                let error = KafkaError::ProduceError(KafkaErrorCode::UNKNOWN_PRODUCER_ID);
+                return finish_chunk_failure(
+                    shared,
+                    sequences,
+                    task,
+                    error,
+                    FailureClass::NotAccepted,
+                );
+            }
+            AttemptOutcome::IdentityBroken(error) => {
+                return finish_chunk_failure(
+                    shared,
+                    sequences,
+                    task,
+                    error,
+                    FailureClass::IdentityBroken,
+                );
+            }
+            AttemptOutcome::Ambiguous(error) => {
                 return finish_chunk_failure(
                     shared,
                     sequences,
@@ -920,91 +1120,49 @@ pub(crate) fn deliver_chunk_tree<'a, T: ChunkTransport + Send + Sync + 'a>(
                     error,
                     FailureClass::Ambiguous,
                 );
-            };
-
-            let outcome = transport
-                .send_attempt(&task.chunk, task.base_sequence, &identity, maybe_accepted)
-                .await;
-
-            match outcome {
-                AttemptOutcome::Delivered { offset, timestamp } => {
-                    let metadata = success_metadata(&task.chunk, offset, timestamp);
-                    task.chunk.resolve(&metadata);
-                    return ChunkOutcome {
-                        resolved: len,
-                        errors: Vec::new(),
-                    };
+            }
+            AttemptOutcome::Retryable {
+                error,
+                maybe_accepted: sent,
+            } => {
+                maybe_accepted = maybe_accepted || sent;
+                let refresh = needs_metadata_refresh_before_retry(&error);
+                last_error = Some(error);
+                // This was the last allowed attempt: no retry, so no refresh.
+                if attempt + 1 >= attempts {
+                    break;
                 }
-                AttemptOutcome::Duplicate { timestamp } => {
-                    // Only reachable when `maybe_accepted` was true (the
-                    // transport only returns Duplicate for a retry of the
-                    // same pending chunk); the batch is already in the log.
-                    let metadata = success_metadata(&task.chunk, -1, timestamp);
-                    task.chunk.resolve(&metadata);
-                    return ChunkOutcome {
-                        resolved: len,
-                        errors: Vec::new(),
-                    };
+                // Back off first so a metadata refresh happens as late as
+                // possible before the next attempt (a recreated topic/leader
+                // has more time to appear), then force one deadline-bounded
+                // refresh when the failure indicates stale metadata.
+                let Some(remaining) = remaining_until(deadline) else {
+                    break;
+                };
+                tokio::time::sleep(retry_delay(attempt).min(remaining)).await;
+                if remaining_until(deadline).is_none() {
+                    break;
                 }
-                AttemptOutcome::Rejected {
-                    error,
-                    message_too_large,
-                } => {
-                    if message_too_large && len > 1 {
-                        return split_and_deliver(transport, shared, sequences, config, task).await;
-                    }
-                    return finish_chunk_failure(
-                        shared,
-                        sequences,
-                        task,
-                        error,
-                        FailureClass::NotAccepted,
-                    );
-                }
-                AttemptOutcome::IdentityBroken(error) => {
-                    return finish_chunk_failure(
-                        shared,
-                        sequences,
-                        task,
-                        error,
-                        FailureClass::IdentityBroken,
-                    );
-                }
-                AttemptOutcome::Ambiguous(error) => {
-                    return finish_chunk_failure(
-                        shared,
-                        sequences,
-                        task,
-                        error,
-                        FailureClass::Ambiguous,
-                    );
-                }
-                AttemptOutcome::Retryable {
-                    error,
-                    maybe_accepted: sent,
-                } => {
-                    maybe_accepted = maybe_accepted || sent;
-                    last_error = Some(error);
-                    if attempt + 1 >= config.retries.max(1) {
-                        break;
-                    }
-                    if let Some(remaining) = remaining_until(deadline) {
-                        tokio::time::sleep(retry_delay(attempt).min(remaining)).await;
-                    }
+                if refresh {
+                    // A failed refresh is logged by the transport and never
+                    // replaces the produce error; a refresh that times out
+                    // consumes the remaining budget and the loop exits with
+                    // that original error.
+                    transport.refresh_metadata(deadline).await;
                 }
             }
         }
+    }
 
-        let error = last_error.unwrap_or(KafkaError::RequestTimeout);
-        // Retry exhaustion: if an attempt may have reached the broker, the
-        // outcome is ambiguous and the sequence must not be reused.
-        let class = if maybe_accepted {
-            FailureClass::Ambiguous
-        } else {
-            FailureClass::NotAccepted
-        };
-        finish_chunk_failure(shared, sequences, task, error, class)
-    })
+    let error = last_error.unwrap_or(KafkaError::RequestTimeout);
+    // Retry exhaustion: if an attempt may have reached the broker, the
+    // outcome is ambiguous and the sequence must not be reused.
+    let class = if maybe_accepted {
+        FailureClass::Ambiguous
+    } else {
+        FailureClass::NotAccepted
+    };
+    finish_chunk_failure(shared, sequences, task, error, class)
 }
 
 /// Split on `MESSAGE_TOO_LARGE` and deliver the two halves as a serial tree:
@@ -1082,8 +1240,20 @@ fn split_and_deliver<'a, T: ChunkTransport + Send + Sync + 'a>(
 ///
 /// The first attempt is the single aggregated request built by the actor. Any
 /// partition that needs a retry (explicit retriable broker error, missing
-/// partition result, transport error) is handed to the per-partition retry /
-/// split tree ([`deliver_chunk_tree`]).
+/// partition result, transport error) or a `MESSAGE_TOO_LARGE` split is handed
+/// to the per-partition retry / split tree. Because the aggregated request was
+/// the chunk's initial attempt, a failed partition gets at most
+/// `config.retries` further attempts ([`deliver_chunk_tree_with_budget`]);
+/// `retries = 0` therefore fails without sending a second attempt. A
+/// `MESSAGE_TOO_LARGE` batch is split directly into fresh halves, each with
+/// its own initial attempt plus `retries` retries.
+///
+/// Stale-metadata failures refresh metadata (bounded by the request deadline)
+/// before the retry tree starts; the retry tree then refreshes metadata again
+/// between attempts when a retry fails with a metadata-related error, so a
+/// topic recreated during the send is picked up without waiting for the
+/// metadata TTL. The first-round refresh happens even when `retries = 0` (no
+/// retry follows) so the next send can use the fresh metadata.
 ///
 /// The aggregated request uses the **maximum** per-partition deadline; after
 /// the response, each partition is judged against its own deadline (a
@@ -1165,7 +1335,7 @@ pub(crate) async fn run_broker_batch(
         topic_ids: topic_ids.clone(),
         transactional_id: transactional_id.clone(),
     };
-    let mut retry_tasks: Vec<ChunkTask> = Vec::new();
+    let mut retry_tasks: Vec<RetryTask> = Vec::new();
     // Metadata is refreshed at most once before handing rejected partitions to
     // the per-partition retry tree, so the retry attempts re-resolve topic ids
     // and leaders from fresh metadata within this same send.
@@ -1209,9 +1379,14 @@ pub(crate) async fn run_broker_batch(
                             }
                             ErrorDisposition::Rejected { message_too_large } => {
                                 if message_too_large && task.chunk.len() > 1 {
-                                    // Explicit rejection: not accepted; split
-                                    // in the retry tree.
-                                    retry_tasks.push(task);
+                                    // Explicit rejection: not accepted. Split
+                                    // the batch directly instead of resending
+                                    // the same oversized chunk; each half gets a
+                                    // fresh initial-attempt-plus-retries budget.
+                                    retry_tasks.push(RetryTask {
+                                        task,
+                                        entry: RetryEntry::SplitTooLarge,
+                                    });
                                 } else {
                                     let outcome = finish_chunk_failure(
                                         &shared,
@@ -1246,14 +1421,19 @@ pub(crate) async fn run_broker_batch(
                                 // the refreshed topic id/leader and self-heals
                                 // inside this send.
                                 if !metadata_refreshed
-                                    && KafkaError::broker_code_needs_metadata_refresh(code)
+                                    && needs_metadata_refresh_before_retry(&error)
                                 {
                                     metadata_refreshed = true;
                                     let _ =
                                         timeout_at(request_deadline, cluster.refresh_metadata())
                                             .await;
                                 }
-                                retry_tasks.push(task);
+                                // The aggregated attempt was this chunk's initial
+                                // attempt: only `config.retries` retries remain.
+                                retry_tasks.push(RetryTask {
+                                    task,
+                                    entry: RetryEntry::AfterAggregate { error },
+                                });
                             }
                         }
                     }
@@ -1262,7 +1442,12 @@ pub(crate) async fn run_broker_batch(
                         // possibly accepted when retrying.
                         let mut task = task;
                         task.maybe_accepted = true;
-                        retry_tasks.push(task);
+                        retry_tasks.push(RetryTask {
+                            task,
+                            entry: RetryEntry::AfterAggregate {
+                                error: KafkaError::ProduceError(UNKNOWN_SERVER_ERROR),
+                            },
+                        });
                     }
                 }
             }
@@ -1276,12 +1461,19 @@ pub(crate) async fn run_broker_batch(
                     | KafkaError::InvalidConfiguration(_)
             );
             if error.is_retryable() {
-                if is_leader_error(&error) {
-                    let _ = timeout_at(request_deadline, cluster.refresh_metadata()).await;
-                }
+                // Any retryable aggregate failure may mean the cached leader is
+                // unreachable or has moved (stale metadata, metadata miss after
+                // a recreate, connection loss): refresh once, bounded by the
+                // request deadline, before the retry tree starts.
+                let _ = timeout_at(request_deadline, cluster.refresh_metadata()).await;
                 for mut task in tasks {
                     task.maybe_accepted = !not_sent;
-                    retry_tasks.push(task);
+                    retry_tasks.push(RetryTask {
+                        task,
+                        entry: RetryEntry::AfterAggregate {
+                            error: error.clone(),
+                        },
+                    });
                 }
             } else {
                 let class = if not_sent {
@@ -1303,7 +1495,12 @@ pub(crate) async fn run_broker_batch(
             // own (now expired) deadline and reports an ambiguous failure.
             for mut task in tasks {
                 task.maybe_accepted = true;
-                retry_tasks.push(task);
+                retry_tasks.push(RetryTask {
+                    task,
+                    entry: RetryEntry::AfterAggregate {
+                        error: KafkaError::RequestTimeout,
+                    },
+                });
             }
         }
     }
@@ -1311,9 +1508,12 @@ pub(crate) async fn run_broker_batch(
     // Retry: regroup per partition (one chunk per partition at a time) and
     // deliver through the retry/split tree; partitions run concurrently.
     if !retry_tasks.is_empty() {
-        let mut by_partition: BTreeMap<PartitionKey, VecDeque<ChunkTask>> = BTreeMap::new();
-        for task in retry_tasks {
-            by_partition.entry(task.key()).or_default().push_back(task);
+        let mut by_partition: BTreeMap<PartitionKey, VecDeque<RetryTask>> = BTreeMap::new();
+        for retry in retry_tasks {
+            by_partition
+                .entry(retry.task.key())
+                .or_default()
+                .push_back(retry);
         }
         let futures = by_partition.into_values().map(|mut queue| {
             let transport = &transport;
@@ -1323,9 +1523,27 @@ pub(crate) async fn run_broker_batch(
             async move {
                 let mut resolved = 0usize;
                 let mut errors: Vec<FailedChunk> = Vec::new();
-                while let Some(task) = queue.pop_front() {
-                    let outcome =
-                        deliver_chunk_tree(transport, shared, sequences, config, task).await;
+                while let Some(RetryTask { task, entry }) = queue.pop_front() {
+                    let outcome = match entry {
+                        RetryEntry::SplitTooLarge => {
+                            split_and_deliver(transport, shared, sequences, config, task).await
+                        }
+                        RetryEntry::AfterAggregate { error } => {
+                            // The initial attempt already happened in the
+                            // aggregated request: at most `config.retries`
+                            // further attempts remain (`0` = fail now).
+                            deliver_chunk_tree_with_budget(
+                                transport,
+                                shared,
+                                sequences,
+                                config,
+                                task,
+                                config.retries,
+                                Some(error),
+                            )
+                            .await
+                        }
+                    };
                     resolved += outcome.resolved;
                     errors.extend(outcome.errors);
                 }
@@ -1779,9 +1997,22 @@ mod tests {
         )
     }
 
+    /// How the mock's `refresh_metadata` behaves.
+    #[derive(Clone, Copy)]
+    enum MockRefresh {
+        /// Complete immediately (successful refresh).
+        Ok,
+        /// Block until the retry deadline: models a refresh that hangs and is
+        /// cut off by the deadline.
+        HangUntilDeadline,
+    }
+
     struct MockTransport {
         script: Mutex<VecDeque<AttemptOutcome>>,
         calls: Mutex<Vec<(usize, i32, bool)>>,
+        refreshes: Mutex<usize>,
+        refresh_at_send: Mutex<Vec<usize>>,
+        refresh: MockRefresh,
     }
 
     impl MockTransport {
@@ -1789,11 +2020,31 @@ mod tests {
             Self {
                 script: Mutex::new(script.into()),
                 calls: Mutex::new(Vec::new()),
+                refreshes: Mutex::new(0),
+                refresh_at_send: Mutex::new(Vec::new()),
+                refresh: MockRefresh::Ok,
             }
+        }
+
+        fn with_refresh(mut self, refresh: MockRefresh) -> Self {
+            self.refresh = refresh;
+            self
         }
 
         fn calls(&self) -> Vec<(usize, i32, bool)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        /// Number of metadata refresh calls requested by the retry tree.
+        fn refreshes(&self) -> usize {
+            *self.refreshes.lock().unwrap()
+        }
+
+        /// For each send attempt, how many metadata refreshes had happened
+        /// before it. Proves a refresh happens between attempts (before the
+        /// retry), not after it.
+        fn refresh_at_send(&self) -> Vec<usize> {
+            self.refresh_at_send.lock().unwrap().clone()
         }
     }
 
@@ -1805,6 +2056,8 @@ mod tests {
             _identity: &'a ProducerIdentity,
             maybe_accepted: bool,
         ) -> Pin<Box<dyn Future<Output = AttemptOutcome> + Send + 'a>> {
+            let refreshes = *self.refreshes.lock().unwrap();
+            self.refresh_at_send.lock().unwrap().push(refreshes);
             self.calls
                 .lock()
                 .unwrap()
@@ -1816,6 +2069,19 @@ mod tests {
                 .pop_front()
                 .expect("mock script exhausted");
             Box::pin(async move { outcome })
+        }
+
+        fn refresh_metadata<'a>(
+            &'a self,
+            deadline: Instant,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            *self.refreshes.lock().unwrap() += 1;
+            let refresh = self.refresh;
+            Box::pin(async move {
+                if matches!(refresh, MockRefresh::HangUntilDeadline) {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            })
         }
     }
 
@@ -2194,9 +2460,18 @@ mod tests {
                 )),
                 maybe_accepted: true,
             },
+            AttemptOutcome::Retryable {
+                error: KafkaError::io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                )),
+                maybe_accepted: true,
+            },
         ]);
         let outcome = deliver_chunk_tree(&transport, &shared, &sequences, &config, task).await;
-        assert_eq!(transport.calls().len(), 2);
+        // retries = 2 counts retries after the initial attempt: 1 + 2 = 3
+        // attempts in total before the failure is declared ambiguous.
+        assert_eq!(transport.calls().len(), 3);
         assert_eq!(outcome.resolved, 1);
         assert_eq!(outcome.errors.len(), 1);
         // Ambiguous: never roll back; reset identity instead.
@@ -2267,9 +2542,23 @@ mod tests {
                 error: KafkaError::PartitionNotFound("t".into(), 0),
                 maybe_accepted: false,
             },
+            AttemptOutcome::Retryable {
+                error: KafkaError::PartitionNotFound("t".into(), 0),
+                maybe_accepted: false,
+            },
         ]);
         let outcome = deliver_chunk_tree(&transport, &shared, &sequences, &config, task).await;
+        // retries = 2: initial attempt + two retries, each retry preceded by a
+        // metadata refresh for the metadata miss.
+        assert_eq!(transport.calls().len(), 3);
+        assert_eq!(transport.refresh_at_send(), vec![0, 1, 2]);
+        assert_eq!(transport.refreshes(), 2);
         assert_eq!(outcome.resolved, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(matches!(
+            &outcome.errors[0].error,
+            KafkaError::PartitionNotFound(..)
+        ));
         // Definitely never sent: roll back to base, identity still usable.
         assert_eq!(seq_of(&sequences, 0), Some(0));
         let sh = lock_shared(&shared);
@@ -2277,6 +2566,331 @@ mod tests {
         assert!(sh.initialized);
         drop(sh);
         let _ = collect_offsets(receivers);
+    }
+
+    #[tokio::test]
+    async fn retries_zero_attempts_once_without_retrying() {
+        // A non-idempotent producer may set retries = 0 (validate accepts it).
+        let (shared, sequences) = test_shared(false, false);
+        let (task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        let config = ProducerConfig::new()
+            .with_idempotence(false)
+            .with_retries(0)
+            .with_delivery_timeout(60_000);
+        let transport = MockTransport::new(vec![AttemptOutcome::Retryable {
+            error: KafkaError::PartitionNotFound("t".into(), 0),
+            maybe_accepted: false,
+        }]);
+        let outcome = deliver_chunk_tree(&transport, &shared, &sequences, &config, task).await;
+
+        assert_eq!(
+            transport.calls().len(),
+            1,
+            "retries=0 must make exactly one attempt and never retry"
+        );
+        assert_eq!(
+            transport.refreshes(),
+            0,
+            "no retry follows, so no metadata refresh is requested"
+        );
+        assert_eq!(outcome.resolved, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(
+            matches!(&outcome.errors[0].error, KafkaError::PartitionNotFound(..)),
+            "the first attempt's error is reported, got {:?}",
+            outcome.errors[0].error
+        );
+        let offsets = collect_offsets(receivers);
+        assert!(matches!(
+            &offsets[0],
+            Err(KafkaError::PartitionNotFound(..))
+        ));
+    }
+
+    #[tokio::test]
+    async fn retries_one_allows_exactly_one_retry() {
+        let (shared, sequences) = test_shared(true, false);
+        let (task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        let config = ProducerConfig::new()
+            .with_retries(1)
+            .with_delivery_timeout(60_000);
+        let transport = MockTransport::new(vec![
+            AttemptOutcome::Retryable {
+                error: KafkaError::PartitionNotFound("t".into(), 0),
+                maybe_accepted: false,
+            },
+            delivered(5),
+        ]);
+        let outcome = deliver_chunk_tree(&transport, &shared, &sequences, &config, task).await;
+
+        assert_eq!(
+            transport.calls(),
+            vec![(1, 0, false), (1, 0, false)],
+            "retries=1 = initial attempt + exactly one retry"
+        );
+        assert_eq!(
+            transport.refresh_at_send(),
+            vec![0, 1],
+            "the retry must be preceded by a metadata refresh"
+        );
+        assert_eq!(transport.refreshes(), 1);
+        assert_eq!(outcome.resolved, 1);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(seq_of(&sequences, 0), Some(1));
+        let offsets = collect_offsets(receivers);
+        assert_eq!(ok_offset(&offsets[0]), Some(5));
+    }
+
+    #[tokio::test]
+    async fn partition_not_found_and_topic_not_found_refresh_before_each_retry() {
+        let (shared, sequences) = test_shared(true, false);
+        let (task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        let config = ProducerConfig::new()
+            .with_retries(2)
+            .with_delivery_timeout(60_000);
+        // Both metadata-miss shapes are retried only after the metadata refresh
+        // has been requested; the third attempt then succeeds.
+        let transport = MockTransport::new(vec![
+            AttemptOutcome::Retryable {
+                error: KafkaError::PartitionNotFound("t".into(), 0),
+                maybe_accepted: false,
+            },
+            AttemptOutcome::Retryable {
+                error: KafkaError::TopicNotFound("t".into()),
+                maybe_accepted: false,
+            },
+            delivered(9),
+        ]);
+        let outcome = deliver_chunk_tree(&transport, &shared, &sequences, &config, task).await;
+
+        assert_eq!(transport.calls().len(), 3);
+        assert_eq!(
+            transport.refresh_at_send(),
+            vec![0, 1, 2],
+            "each retry attempt must follow a metadata refresh"
+        );
+        assert_eq!(transport.refreshes(), 2);
+        assert_eq!(outcome.resolved, 1);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(seq_of(&sequences, 0), Some(1));
+        let offsets = collect_offsets(receivers);
+        assert_eq!(ok_offset(&offsets[0]), Some(9));
+    }
+
+    #[tokio::test]
+    async fn aggregate_failure_with_retries_zero_does_not_send_a_second_attempt() {
+        let (shared, sequences) = test_shared(true, false);
+        let (mut task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        task.maybe_accepted = false;
+        let config = ProducerConfig::new()
+            .with_retries(0)
+            .with_delivery_timeout(60_000);
+        let transport = MockTransport::new(vec![]);
+        let outcome = deliver_chunk_tree_with_budget(
+            &transport,
+            &shared,
+            &sequences,
+            &config,
+            task,
+            config.retries,
+            Some(KafkaError::PartitionNotFound("t".into(), 0)),
+        )
+        .await;
+
+        assert!(
+            transport.calls().is_empty(),
+            "the aggregated request was already the initial attempt; retries=0 allows no second send"
+        );
+        assert_eq!(transport.refreshes(), 0);
+        assert_eq!(outcome.resolved, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(matches!(
+            &outcome.errors[0].error,
+            KafkaError::PartitionNotFound(..)
+        ));
+        assert_eq!(
+            seq_of(&sequences, 0),
+            Some(0),
+            "a definite rejection rolls the sequence back"
+        );
+        assert!(!lock_shared(&shared).needs_reinit);
+        let offsets = collect_offsets(receivers);
+        assert!(matches!(
+            &offsets[0],
+            Err(KafkaError::PartitionNotFound(..))
+        ));
+    }
+
+    #[tokio::test]
+    async fn aggregate_failure_with_retries_one_allows_exactly_one_further_attempt() {
+        let (shared, sequences) = test_shared(true, false);
+        let (mut task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        task.maybe_accepted = false;
+        let config = ProducerConfig::new()
+            .with_retries(1)
+            .with_delivery_timeout(60_000);
+        // The aggregated attempt already failed; the single remaining retry
+        // fails too, so the send reports that retry's error and does not
+        // refresh metadata again (no retry follows).
+        let transport = MockTransport::new(vec![AttemptOutcome::Retryable {
+            error: KafkaError::ProduceError(KafkaErrorCode::NOT_LEADER_OR_FOLLOWER),
+            maybe_accepted: false,
+        }]);
+        let outcome = deliver_chunk_tree_with_budget(
+            &transport,
+            &shared,
+            &sequences,
+            &config,
+            task,
+            config.retries,
+            Some(KafkaError::ProduceError(
+                KafkaErrorCode::LEADER_NOT_AVAILABLE,
+            )),
+        )
+        .await;
+
+        assert_eq!(
+            transport.calls().len(),
+            1,
+            "one initial aggregate attempt + exactly one retry = two sends total"
+        );
+        assert_eq!(
+            transport.refreshes(),
+            0,
+            "no refresh after the last allowed attempt"
+        );
+        assert_eq!(outcome.resolved, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(matches!(
+            &outcome.errors[0].error,
+            KafkaError::ProduceError(code) if *code == KafkaErrorCode::NOT_LEADER_OR_FOLLOWER
+        ));
+        assert_eq!(seq_of(&sequences, 0), Some(0));
+        let offsets = collect_offsets(receivers);
+        assert!(matches!(
+            &offsets[0],
+            Err(KafkaError::ProduceError(code)) if *code == KafkaErrorCode::NOT_LEADER_OR_FOLLOWER
+        ));
+    }
+
+    #[tokio::test]
+    async fn aggregate_ambiguous_failure_with_retries_zero_marks_reinit_without_retry() {
+        let (shared, sequences) = test_shared(true, false);
+        let (mut task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        task.maybe_accepted = true;
+        let config = ProducerConfig::new()
+            .with_retries(0)
+            .with_delivery_timeout(60_000);
+        let transport = MockTransport::new(vec![]);
+        let outcome = deliver_chunk_tree_with_budget(
+            &transport,
+            &shared,
+            &sequences,
+            &config,
+            task,
+            config.retries,
+            Some(KafkaError::RequestTimeout),
+        )
+        .await;
+
+        assert!(transport.calls().is_empty());
+        assert_eq!(outcome.resolved, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(matches!(
+            &outcome.errors[0].error,
+            KafkaError::RequestTimeout
+        ));
+        // The aggregated attempt may have reached the broker: the sequence
+        // must never be reused and the identity must be re-initialized.
+        assert!(
+            seq_of(&sequences, 0).is_none(),
+            "an ambiguous failure must clear, not roll back, sequence state"
+        );
+        let sh = lock_shared(&shared);
+        assert!(sh.needs_reinit);
+        assert!(!sh.initialized);
+        drop(sh);
+        let offsets = collect_offsets(receivers);
+        assert!(matches!(&offsets[0], Err(KafkaError::RequestTimeout)));
+    }
+
+    #[tokio::test]
+    async fn split_too_large_retry_entry_splits_without_resending_the_root() {
+        let (shared, sequences) = test_shared(true, false);
+        let (task, receivers) = make_task(&shared, &sequences, &["left", "right"], false);
+        assert_eq!(seq_of(&sequences, 0), Some(2));
+        let config = ProducerConfig::new()
+            .with_retries(0)
+            .with_delivery_timeout(60_000);
+        // The aggregated request already rejected the root with
+        // MESSAGE_TOO_LARGE; the retry entry splits it straight into the two
+        // fresh halves (each gets one attempt when retries=0) without sending
+        // the oversized batch again.
+        let transport = MockTransport::new(vec![delivered(10), delivered(11)]);
+        let outcome = split_and_deliver(&transport, &shared, &sequences, &config, task).await;
+
+        assert_eq!(
+            transport.calls(),
+            vec![(1, 0, false), (1, 1, false)],
+            "the oversized root must not be sent again"
+        );
+        assert_eq!(outcome.resolved, 2);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(seq_of(&sequences, 0), Some(2));
+        let offsets = collect_offsets(receivers);
+        assert_eq!(
+            offsets.iter().map(ok_offset).collect::<Vec<_>>(),
+            vec![Some(10), Some(11)]
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_timeout_keeps_original_error_and_respects_deadline() {
+        let (shared, sequences) = test_shared(true, false);
+        let (mut task, receivers) = make_task(&shared, &sequences, &["v"], false);
+        task.maybe_accepted = false;
+        // Long enough that the first backoff (100-200 ms) leaves time for the
+        // refresh; the mock refresh then blocks until the chunk deadline.
+        let config = ProducerConfig::new()
+            .with_retries(5)
+            .with_delivery_timeout(450);
+        let transport = MockTransport::new(vec![AttemptOutcome::Retryable {
+            error: KafkaError::PartitionNotFound("t".into(), 0),
+            maybe_accepted: false,
+        }])
+        .with_refresh(MockRefresh::HangUntilDeadline);
+        let started = Instant::now();
+        let outcome = deliver_chunk_tree(&transport, &shared, &sequences, &config, task).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            transport.calls().len(),
+            1,
+            "the expired deadline prevents another attempt"
+        );
+        assert_eq!(
+            transport.refreshes(),
+            1,
+            "one deadline-bounded refresh was attempted before the retry"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the refresh must be cut off by the chunk deadline, took {elapsed:?}"
+        );
+        assert_eq!(outcome.resolved, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(
+            matches!(&outcome.errors[0].error, KafkaError::PartitionNotFound(..)),
+            "a timed-out refresh must keep the original produce error, got {:?}",
+            outcome.errors[0].error
+        );
+        assert_eq!(seq_of(&sequences, 0), Some(0), "never sent -> rollback");
+        assert!(!lock_shared(&shared).needs_reinit);
+        let offsets = collect_offsets(receivers);
+        assert!(matches!(
+            &offsets[0],
+            Err(KafkaError::PartitionNotFound(..))
+        ));
     }
 
     #[tokio::test]
@@ -2654,6 +3268,48 @@ mod tests {
             std::io::ErrorKind::ConnectionReset,
             "reset",
         ))));
+    }
+
+    #[test]
+    fn retry_metadata_refresh_predicate_covers_stale_metadata_failures() {
+        for error in [
+            KafkaError::PartitionNotFound("t".into(), 0),
+            KafkaError::TopicNotFound("t".into()),
+            KafkaError::ProduceError(KafkaErrorCode::UNKNOWN_TOPIC_ID),
+            KafkaError::ProduceError(KafkaErrorCode::INCONSISTENT_TOPIC_ID),
+            KafkaError::ProduceError(KafkaErrorCode::LEADER_NOT_AVAILABLE),
+            KafkaError::ProduceError(KafkaErrorCode::NOT_LEADER_OR_FOLLOWER),
+            KafkaError::ProduceError(KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION),
+            KafkaError::ProduceError(KafkaErrorCode::REQUEST_TIMED_OUT),
+            KafkaError::ProduceError(UNKNOWN_SERVER_ERROR),
+            KafkaError::ConnectionClosed,
+            KafkaError::RequestTimeout,
+            KafkaError::io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
+        ] {
+            assert!(
+                needs_metadata_refresh_before_retry(&error),
+                "{error:?} must force a metadata refresh before retrying"
+            );
+        }
+        for error in [
+            KafkaError::ProduceError(KafkaErrorCode::INVALID_RECORD),
+            KafkaError::ProduceError(KafkaErrorCode::MESSAGE_TOO_LARGE),
+            KafkaError::ProduceError(KafkaErrorCode::REBALANCE_IN_PROGRESS),
+            KafkaError::InvalidConfiguration("bad".into()),
+            KafkaError::UnsupportedApi(35),
+            KafkaError::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frame too large",
+            )),
+        ] {
+            assert!(
+                !needs_metadata_refresh_before_retry(&error),
+                "{error:?} must not force a metadata refresh"
+            );
+        }
     }
 
     #[tokio::test]

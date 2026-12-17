@@ -31,7 +31,8 @@ pub(crate) const MAX_DELIVERY_TIMEOUT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The default is an idempotent producer (`acks = -1`, retries bounded by the
 /// delivery timeout), matching modern Kafka client defaults. Disable
 /// idempotence explicitly with [`with_idempotence(false)`](Self::with_idempotence)
-/// when you need `acks = 0/1` or an older broker.
+/// when you need `acks = 0/1` or an older broker. See [`retries`](Self::retries)
+/// for the retry-counting contract (`retries` excludes the initial attempt).
 #[derive(Debug, Clone)]
 pub struct ProducerConfig {
     /// Required acknowledgements from the broker.
@@ -46,7 +47,40 @@ pub struct ProducerConfig {
     pub timeout_ms: i32,
     /// Partition routing strategy used when a record has no explicit partition.
     pub routing: PartitionRouting,
-    /// Maximum number of retry attempts for a failed produce request.
+    /// Maximum number of retries for a failed send attempt.
+    ///
+    /// `retries` counts retries **after** the initial attempt, not the initial
+    /// attempt itself: `0` means a failed record is attempted exactly once and
+    /// never retried, while `1` allows exactly one additional attempt after the
+    /// initial one.
+    ///
+    /// * Buffered sends (`send` / `send_batch`): the aggregated per-broker
+    ///   `ProduceRequest` is the initial attempt. A partition that fails
+    ///   retryably then gets up to `retries` per-partition retry attempts; the
+    ///   retry tree refreshes metadata (bounded by the deadline) and
+    ///   re-resolves the topic id and leader before retrying when the failure
+    ///   indicates stale metadata.
+    /// * `MESSAGE_TOO_LARGE` splits: each smaller sub-batch is a fresh chunk
+    ///   with its own initial attempt plus `retries` retries.
+    /// * `send_direct`: always a single request, never retried, regardless of
+    ///   this value.
+    ///
+    /// Every retry is bounded by [`delivery_timeout_ms`](Self::delivery_timeout_ms)
+    /// (measured from enqueue) and by the exponential backoff. The
+    /// idempotent/transactional default is `i32::MAX` (effectively unbounded,
+    /// bounded by the delivery timeout). Idempotence requires `retries > 0`
+    /// (at least one retry; see [`validate`](Self::validate)).
+    ///
+    /// Transaction control-plane RPCs (`InitProducerId`, `AddPartitionsToTxn`,
+    /// `AddOffsetsToTxn`, `TxnOffsetCommit`, `EndTxn`) are not produce sends:
+    /// their loops perform `max(1, retries)` **total** attempts (at least one
+    /// attempt, bounded by `delivery_timeout_ms`), so `retries = 0` and
+    /// `retries = 1` both mean a single attempt with no retry for those RPCs.
+    /// A transactional producer configured with `retries = 1` therefore gets
+    /// one data-path retry after the initial send attempt, but only one attempt
+    /// for control-plane RPCs.
+    ///
+    /// Default: `i32::MAX` (bounded by `delivery_timeout_ms`).
     pub retries: u32,
     /// Maximum total time (ms) for a send operation, including retries.
     ///
@@ -54,7 +88,11 @@ pub struct ProducerConfig {
     /// submission, before partition selection, buffer-space waiting or
     /// `send_direct` setup), not when it is first sent, so time spent waiting
     /// for buffer space, a free partition slot or a leader counts against it.
-    /// Expired records fail with [`KafkaError::RequestTimeout`].
+    /// Records that expire while pending, buffered or waiting for a leader fail
+    /// with [`KafkaError::RequestTimeout`]. Once an attempt is in flight, the
+    /// retry tree also stops at the deadline: it reports the last retryable
+    /// failure (a failed or timed-out metadata refresh never replaces it), or
+    /// [`KafkaError::RequestTimeout`] when no attempt was made.
     ///
     /// Clamped to `MAX_DELIVERY_TIMEOUT_MS` (7 days) to keep deadline
     /// arithmetic panic-free.
@@ -175,8 +213,8 @@ impl ProducerConfig {
     /// Kafka 0.11. Idempotence implies `acks = -1` and effectively unbounded
     /// retries (bounded by the delivery timeout). Enabling idempotence resets
     /// `acks` to `-1` and `retries` to the maximum; an idempotent configuration
-    /// with `acks != -1` or `retries == 0` is rejected by
-    /// [`validate`](Self::validate).
+    /// with `acks != -1` or `retries == 0` (no retry after the initial attempt)
+    /// is rejected by [`validate`](Self::validate).
     pub fn with_idempotence(mut self, enabled: bool) -> Self {
         self.enable_idempotence = enabled;
         if enabled {
@@ -198,7 +236,12 @@ impl ProducerConfig {
         self
     }
 
-    /// Set the maximum number of retry attempts per request.
+    /// Set the maximum number of retries after the initial send attempt fails
+    /// (see [`retries`](Self::retries)).
+    ///
+    /// `0` disables retries (a failed record is attempted once); `1` allows
+    /// exactly one additional attempt after the initial one. Idempotent
+    /// producers require at least `1`.
     pub fn with_retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
@@ -233,7 +276,8 @@ impl ProducerConfig {
     /// * `acks` must be `-1`, `0` or `1`.
     /// * Idempotence: `enable_idempotence` requires `acks == -1` and
     ///   `retries > 0` (Kafka refuses an idempotent producer with `acks = 0/1`
-    ///   or no retries).
+    ///   or no retries; at least one retry after the initial attempt is
+    ///   required so an ambiguous failure can be resolved idempotently).
     /// * Transactions: a non-empty `transactional_id` requires idempotence to
     ///   be enabled (and therefore `acks == -1`); an empty `transactional_id`
     ///   is rejected.

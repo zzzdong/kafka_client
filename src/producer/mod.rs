@@ -26,7 +26,10 @@
 //! wait is bounded by `delivery_timeout_ms`). While such a call runs, new
 //! commands queue in the bounded command channel; data-plane completions queue
 //! in the completion channel and are drained afterwards. This is a known
-//! limitation of the current actor design (see the remediation report).
+//! limitation of the current actor design (see the remediation report). These
+//! control RPCs use `max(1, retries)` total attempts, which differs from the
+//! data-path retry contract described below (see
+//! [`ProducerConfig::retries`]).
 //!
 //! # Backpressure and bounded memory
 //!
@@ -44,7 +47,31 @@
 //! buffer budget, a free partition slot, a leader or retries all count against
 //! the record's deadline. A deadline timer wakes the actor even when the linger
 //! interval is much longer, expiring buffered, backlogged, pending and direct
-//! records with `KafkaError::RequestTimeout`.
+//! records with `KafkaError::RequestTimeout`. For an attempt already in flight,
+//! the retry tree also stops at the deadline: it reports the last retryable
+//! failure (a failed or timed-out metadata refresh never replaces it), or
+//! `KafkaError::RequestTimeout` when no attempt was made.
+//!
+//! # Retries and stale metadata
+//!
+//! [`ProducerConfig::retries`] counts retries **after** the initial attempt:
+//! `0` means a failed record is attempted once and never retried, `1` allows
+//! exactly one retry. For buffered sends the aggregated per-broker
+//! `ProduceRequest` is the initial attempt; failed partitions enter the
+//! per-partition retry tree with up to `retries` further attempts, while each
+//! `MESSAGE_TOO_LARGE` half starts a fresh initial-attempt-plus-retries budget.
+//! `send_direct` never retries. `retries = 0` is rejected for idempotent
+//! producers, whose default `i32::MAX` is bounded by `delivery_timeout_ms`.
+//!
+//! When a retryable failure indicates stale metadata (`PartitionNotFound` /
+//! `TopicNotFound`, or broker codes such as `UNKNOWN_TOPIC_ID`,
+//! `INCONSISTENT_TOPIC_ID`, `NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE`),
+//! the retry tree backs off, forces one deadline-bounded metadata refresh
+//! before the next attempt, and re-resolves the topic id and leader from the
+//! refreshed cache. A failed or timed-out refresh never replaces the original
+//! produce error. The retry tree only refreshes before an attempt that will
+//! actually follow; the aggregated first-round refresh is best-effort even
+//! when `retries = 0`, so the next send can route with fresh metadata.
 //!
 //! # Failure / sequence safety
 //!
