@@ -63,16 +63,13 @@ fn generate_encode_single(
 
                 quote! {
                     if #condition && !self.#field_name.is_default() {
+                        let mut field_buf = ::kafka_client_protocol_core::bytes::BytesMut::new();
+                        self.#field_name.flexible_encode(&mut field_buf, version)?;
                         encode_unsigned_varint(&mut tagged_buf, #tag);
-                        let len_pos = tagged_buf.len();
-                        tagged_buf.extend_from_slice(&[0u8; 5]);
-                        let start_len = tagged_buf.len();
-                        self.#field_name.flexible_encode(&mut tagged_buf, version)?;
-                        let data_len = (tagged_buf.len() - start_len) as u32;
-                        let len_bytes = varint_len(data_len);
-                        let mut len_buf = ::kafka_client_protocol_core::bytes::BytesMut::with_capacity(5);
-                        encode_unsigned_varint(&mut len_buf, data_len + 1);
-                        tagged_buf[len_pos..len_pos + len_bytes].copy_from_slice(&len_buf[..len_bytes]);
+                        // Kafka tagged fields use the raw byte length, not the
+                        // compact `len + 1` convention.
+                        encode_unsigned_varint(&mut tagged_buf, field_buf.len() as u32);
+                        tagged_buf.extend_from_slice(&field_buf);
                     }
                 }
             })

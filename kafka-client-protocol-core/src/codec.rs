@@ -5,6 +5,69 @@ use crate::error::{ProtocolError, ProtocolResult};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 // ============================================================================
+// 带边界检查的标量读取
+// ============================================================================
+
+/// Ensure `buf` has at least `needed` bytes, otherwise return the standard
+/// "insufficient data" error. All generated decoders go through these helpers
+/// instead of calling `bytes::Buf::get_*` directly.
+fn require(buf: &Bytes, needed: usize) -> ProtocolResult<()> {
+    if buf.remaining() < needed {
+        return Err(ProtocolError::insufficient_data(needed, buf.remaining()));
+    }
+    Ok(())
+}
+
+pub fn read_i8(buf: &mut Bytes) -> ProtocolResult<i8> {
+    require(buf, 1)?;
+    Ok(buf.get_i8())
+}
+
+pub fn read_u8(buf: &mut Bytes) -> ProtocolResult<u8> {
+    require(buf, 1)?;
+    Ok(buf.get_u8())
+}
+
+pub fn read_bool(buf: &mut Bytes) -> ProtocolResult<bool> {
+    Ok(read_i8(buf)? != 0)
+}
+
+pub fn read_i16(buf: &mut Bytes) -> ProtocolResult<i16> {
+    require(buf, 2)?;
+    Ok(buf.get_i16())
+}
+
+pub fn read_u16(buf: &mut Bytes) -> ProtocolResult<u16> {
+    require(buf, 2)?;
+    Ok(buf.get_u16())
+}
+
+pub fn read_i32(buf: &mut Bytes) -> ProtocolResult<i32> {
+    require(buf, 4)?;
+    Ok(buf.get_i32())
+}
+
+pub fn read_u32(buf: &mut Bytes) -> ProtocolResult<u32> {
+    require(buf, 4)?;
+    Ok(buf.get_u32())
+}
+
+pub fn read_i64(buf: &mut Bytes) -> ProtocolResult<i64> {
+    require(buf, 8)?;
+    Ok(buf.get_i64())
+}
+
+pub fn read_u64(buf: &mut Bytes) -> ProtocolResult<u64> {
+    require(buf, 8)?;
+    Ok(buf.get_u64())
+}
+
+pub fn read_f64(buf: &mut Bytes) -> ProtocolResult<f64> {
+    require(buf, 8)?;
+    Ok(buf.get_f64())
+}
+
+// ============================================================================
 // 变长整数
 // ============================================================================
 
@@ -17,19 +80,39 @@ pub fn encode_unsigned_varint(buf: &mut BytesMut, mut value: u32) {
     buf.put_u8(value as u8);
 }
 
-/// 解码无符号变长整数
+/// 解码无符号变长整数。
+///
+/// **Deprecated for untrusted input**: this panics on a truncated or
+/// malformed varint (it is kept for source compatibility). New code should
+/// use [`decode_unsigned_varint_checked`].
 pub fn decode_unsigned_varint(buf: &mut Bytes) -> u32 {
+    decode_unsigned_varint_checked(buf).expect("invalid unsigned varint")
+}
+
+/// 解码无符号变长整数，失败返回错误而不是 panic。
+///
+/// Kafka's unsigned varint is at most 5 bytes (32-bit value).
+pub fn decode_unsigned_varint_checked(buf: &mut Bytes) -> ProtocolResult<u32> {
     let mut value = 0u32;
-    let mut shift = 0;
-    loop {
+    for index in 0..5 {
+        if !buf.has_remaining() {
+            return Err(ProtocolError::insufficient_data(1, 0));
+        }
         let byte = buf.get_u8();
-        value |= ((byte & 0x7F) as u32) << shift;
-        shift += 7;
+        // The 5th byte may only carry the remaining 4 bits of a u32.
+        if index == 4 && (byte & 0x7F) > 0x0F {
+            return Err(ProtocolError::invalid_data(
+                "unsigned varint overflow (more than 32 bits)",
+            ));
+        }
+        value |= ((byte & 0x7F) as u32) << (index * 7);
         if byte & 0x80 == 0 {
-            break;
+            return Ok(value);
         }
     }
-    value
+    Err(ProtocolError::invalid_data(
+        "unsigned varint too long (more than 5 bytes)",
+    ))
 }
 
 /// 计算无符号变长整数编码长度
@@ -59,7 +142,9 @@ pub fn decode_string(buf: &mut Bytes) -> ProtocolResult<String> {
     }
     let len = buf.get_i16();
     if len < 0 {
-        return Ok(String::new());
+        return Err(ProtocolError::invalid_data(
+            "negative length for non-nullable string",
+        ));
     }
     if buf.remaining() < len as usize {
         return Err(ProtocolError::insufficient_data(
@@ -111,9 +196,11 @@ pub fn encode_compact_string(buf: &mut BytesMut, s: &str) {
 
 /// Compact 字符串解码
 pub fn decode_compact_string(buf: &mut Bytes) -> ProtocolResult<String> {
-    let len = decode_unsigned_varint(buf) as usize;
+    let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
-        return Ok(String::new());
+        return Err(ProtocolError::invalid_data(
+            "null compact string for non-nullable field",
+        ));
     }
     if buf.remaining() < len - 1 {
         return Err(ProtocolError::insufficient_data(len - 1, buf.remaining()));
@@ -137,7 +224,7 @@ pub fn encode_compact_nullable_string(buf: &mut BytesMut, s: &Option<String>) {
 
 /// Compact 可空字符串解码
 pub fn decode_compact_nullable_string(buf: &mut Bytes) -> ProtocolResult<Option<String>> {
-    let len = decode_unsigned_varint(buf) as usize;
+    let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
         return Ok(None);
     }
@@ -191,7 +278,9 @@ pub fn decode_bytes(buf: &mut Bytes) -> ProtocolResult<Bytes> {
     }
     let len = buf.get_i32();
     if len < 0 {
-        return Ok(Bytes::new());
+        return Err(ProtocolError::invalid_data(
+            "negative length for non-nullable bytes",
+        ));
     }
     if buf.remaining() < len as usize {
         return Err(ProtocolError::insufficient_data(
@@ -210,9 +299,11 @@ pub fn encode_compact_bytes(buf: &mut BytesMut, data: &[u8]) {
 
 /// Compact 字节数组解码
 pub fn decode_compact_bytes(buf: &mut Bytes) -> ProtocolResult<Bytes> {
-    let len = decode_unsigned_varint(buf) as usize;
+    let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
-        return Ok(Bytes::new());
+        return Err(ProtocolError::invalid_data(
+            "null compact bytes for non-nullable field",
+        ));
     }
     if buf.remaining() < len - 1 {
         return Err(ProtocolError::insufficient_data(len - 1, buf.remaining()));
@@ -263,7 +354,7 @@ where
     if count > buf.remaining() {
         return Err(ProtocolError::insufficient_data(count, buf.remaining()));
     }
-    let mut items = Vec::with_capacity(count);
+    let mut items = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         items.push(decode_item(buf)?);
     }
@@ -291,7 +382,7 @@ pub fn decode_compact_array<T, F>(buf: &mut Bytes, decode_item: F) -> ProtocolRe
 where
     F: Fn(&mut Bytes) -> ProtocolResult<T>,
 {
-    let len = decode_unsigned_varint(buf) as usize;
+    let len = decode_unsigned_varint_checked(buf)? as usize;
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -300,7 +391,7 @@ where
     if count > buf.remaining() {
         return Err(ProtocolError::insufficient_data(count, buf.remaining()));
     }
-    let mut items = Vec::with_capacity(count);
+    let mut items = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         items.push(decode_item(buf)?);
     }
@@ -329,4 +420,44 @@ where
         total += size_item(item);
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_varint_rejects_truncated_input() {
+        let mut buf = Bytes::from_static(&[0x80]);
+        assert!(decode_unsigned_varint_checked(&mut buf).is_err());
+    }
+
+    #[test]
+    fn checked_varint_rejects_too_many_bytes() {
+        let mut buf = Bytes::from_static(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]);
+        assert!(decode_unsigned_varint_checked(&mut buf).is_err());
+    }
+
+    #[test]
+    fn checked_varint_roundtrips() {
+        for value in [0, 1, 127, 128, 300, u32::MAX] {
+            let mut buf = BytesMut::new();
+            encode_unsigned_varint(&mut buf, value);
+            let mut bytes = buf.freeze();
+            assert_eq!(decode_unsigned_varint_checked(&mut bytes).unwrap(), value);
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn non_nullable_negative_lengths_are_errors() {
+        let mut string = Bytes::from_static(&[0xFF, 0xFF]);
+        assert!(decode_string(&mut string).is_err());
+
+        let mut bytes = Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(decode_bytes(&mut bytes).is_err());
+
+        let mut compact = Bytes::from_static(&[0x00]);
+        assert!(decode_compact_string(&mut compact).is_err());
+    }
 }

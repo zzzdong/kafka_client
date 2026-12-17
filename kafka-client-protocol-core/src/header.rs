@@ -2,8 +2,8 @@
 //! Kafka 协议头定义
 
 use crate::{
-    ProtocolError, ProtocolResult, decode_nullable_string, decode_unsigned_varint,
-    encode_nullable_string, encode_unsigned_varint,
+    ProtocolError, ProtocolResult, decode_nullable_string, decode_unsigned_varint_checked,
+    encode_nullable_string, encode_unsigned_varint, read_i16, read_i32,
 };
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -25,12 +25,9 @@ impl RequestHeaderV1 {
     }
 
     pub fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
-        if buf.remaining() < 6 {
-            return Err(ProtocolError::insufficient_data(6, buf.remaining()));
-        }
-        let api_key = buf.get_i16();
-        let api_version = buf.get_i16();
-        let correlation_id = buf.get_i32();
+        let api_key = read_i16(buf)?;
+        let api_version = read_i16(buf)?;
+        let correlation_id = read_i32(buf)?;
         let client_id = decode_nullable_string(buf)?;
 
         Ok(Self {
@@ -67,12 +64,9 @@ impl RequestHeaderV2 {
     }
 
     pub fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
-        if buf.remaining() < 6 {
-            return Err(ProtocolError::insufficient_data(6, buf.remaining()));
-        }
-        let api_key = buf.get_i16();
-        let api_version = buf.get_i16();
-        let correlation_id = buf.get_i32();
+        let api_key = read_i16(buf)?;
+        let api_version = read_i16(buf)?;
+        let correlation_id = read_i32(buf)?;
         let client_id = decode_nullable_string(buf)?;
 
         let tagged_fields = decode_tagged_fields(buf)?;
@@ -95,11 +89,8 @@ pub struct ResponseHeaderV0 {
 
 impl ResponseHeaderV0 {
     pub fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
-        if buf.remaining() < 4 {
-            return Err(ProtocolError::insufficient_data(4, buf.remaining()));
-        }
         Ok(Self {
-            correlation_id: buf.get_i32(),
+            correlation_id: read_i32(buf)?,
         })
     }
 }
@@ -113,10 +104,7 @@ pub struct ResponseHeaderV1 {
 
 impl ResponseHeaderV1 {
     pub fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
-        if buf.remaining() < 4 {
-            return Err(ProtocolError::insufficient_data(4, buf.remaining()));
-        }
-        let correlation_id = buf.get_i32();
+        let correlation_id = read_i32(buf)?;
         let tagged_fields = decode_tagged_fields(buf)?;
 
         Ok(Self {
@@ -141,8 +129,8 @@ impl TaggedField {
     }
 
     pub fn decode(buf: &mut Bytes) -> ProtocolResult<Self> {
-        let tag = decode_unsigned_varint(buf);
-        let len = decode_unsigned_varint(buf) as usize;
+        let tag = decode_unsigned_varint_checked(buf)?;
+        let len = decode_unsigned_varint_checked(buf)? as usize;
         let data = if len > 0 {
             if buf.remaining() < len {
                 return Err(ProtocolError::insufficient_data(len, buf.remaining()));
@@ -158,27 +146,42 @@ impl TaggedField {
 
 /// 解码 tagged fields
 pub fn decode_tagged_fields(buf: &mut Bytes) -> ProtocolResult<Vec<TaggedField>> {
-    let num_fields = decode_unsigned_varint(buf) as usize;
+    let num_fields = decode_unsigned_varint_checked(buf)? as usize;
     if num_fields > buf.remaining() {
         return Err(ProtocolError::invalid_data("Too many tagged fields"));
     }
-    let mut fields = Vec::with_capacity(num_fields);
+    let mut fields = Vec::with_capacity(num_fields.min(1024));
     for _ in 0..num_fields {
         fields.push(TaggedField::decode(buf)?);
     }
     Ok(fields)
 }
 
-/// 跳过 tagged fields（用于解码时忽略未知字段）
+/// 跳过 tagged fields（用于解码时忽略未知字段）。
+///
+/// Deprecated for untrusted input: errors are swallowed. Use
+/// [`try_skip_tagged_fields`] when the caller can propagate them.
 pub fn skip_tagged_fields(buf: &mut Bytes) {
-    let num_fields = decode_unsigned_varint(buf);
+    let _ = try_skip_tagged_fields(buf);
+}
+
+/// 跳过 tagged fields，返回解析错误（用于不可信输入）。
+pub fn try_skip_tagged_fields(buf: &mut Bytes) -> ProtocolResult<()> {
+    let num_fields = decode_unsigned_varint_checked(buf)?;
     for _ in 0..num_fields {
-        let _tag = decode_unsigned_varint(buf);
-        let len = decode_unsigned_varint(buf);
+        let _tag = decode_unsigned_varint_checked(buf)?;
+        let len = decode_unsigned_varint_checked(buf)?;
         if len > 0 {
-            let _ = buf.copy_to_bytes(len as usize);
+            if buf.remaining() < len as usize {
+                return Err(ProtocolError::insufficient_data(
+                    len as usize,
+                    buf.remaining(),
+                ));
+            }
+            buf.advance(len as usize);
         }
     }
+    Ok(())
 }
 
 /// 请求头枚举
@@ -268,5 +271,26 @@ impl ResponseHeader {
             ResponseHeader::V0(h) => h.correlation_id,
             ResponseHeader::V1(h) => h.correlation_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_request_header_is_an_error_not_a_panic() {
+        let mut buf = Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0]);
+        assert!(RequestHeaderV1::decode(&mut buf).is_err());
+
+        let mut buf = Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0]);
+        assert!(RequestHeaderV2::decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn truncated_tagged_field_is_an_error() {
+        // tag count = 1, tag = 0, length = 5, but no payload.
+        let mut buf = Bytes::from_static(&[1, 0, 5]);
+        assert!(decode_tagged_fields(&mut buf).is_err());
     }
 }

@@ -258,6 +258,17 @@ impl RecordBatch {
         let crc_snapshot = buf.slice(..);
         let crc = buf.get_u32();
 
+        // Validate the checksum before parsing (and before any decompression):
+        // malformed data must not be able to drive allocations or CPU work.
+        // CRC covers everything from `attributes` through the end of the batch.
+        let calculated_crc = Self::calculate_crc(&crc_snapshot[4..]);
+        if calculated_crc != crc {
+            return Err(ProtocolError::CrcMismatch {
+                expected: crc,
+                actual: calculated_crc,
+            });
+        }
+
         if buf.remaining() < 2 {
             return Err(ProtocolError::insufficient_data(2, buf.remaining()));
         }
@@ -307,6 +318,11 @@ impl RecordBatch {
             // 压缩：records 字段中包含压缩后的整块数据
             let compressed = buf.copy_to_bytes(buf.remaining());
             let decompressed = decompress_records(&compressed, compression_type)?;
+            if records_count as usize > decompressed.len() {
+                return Err(ProtocolError::invalid_data(
+                    "records count exceeds decompressed batch size",
+                ));
+            }
             Bytes::from(decompressed)
         } else {
             if records_count as usize > buf.remaining() {
@@ -315,16 +331,11 @@ impl RecordBatch {
             buf.copy_to_bytes(buf.remaining())
         };
         let mut records_buf = records_data;
-        let mut records = Vec::with_capacity(records_count as usize);
+        // Do not trust the wire count for the initial allocation; grow as
+        // records are actually decoded.
+        let mut records = Vec::with_capacity((records_count as usize).min(4096));
         for _ in 0..records_count {
             records.push(Record::decode(&mut records_buf)?);
-        }
-
-        // 验证 CRC（覆盖从 attributes 到 records 结束的所有数据）
-        let crc_data = &crc_snapshot[4..];
-        let calculated_crc = Self::calculate_crc(crc_data);
-        if calculated_crc != crc {
-            return Err(ProtocolError::invalid_data("CRC mismatch"));
         }
 
         Ok(RecordBatch {
@@ -709,23 +720,46 @@ fn decode_varint(buf: &mut Bytes) -> ProtocolResult<i64> {
 // 解压辅助函数
 // ============================================================================
 
+/// Hard cap for a single decompressed record batch. Compressed input is
+/// already bounded by the frame limit; this prevents a small "zip bomb" batch
+/// from expanding without bound during decode.
+const MAX_DECOMPRESSED_BATCH_BYTES: usize = 128 * 1024 * 1024;
+
+fn read_batch_limited<R: std::io::Read>(reader: R, compression: &str) -> ProtocolResult<Vec<u8>> {
+    use std::io::Read;
+    let mut decompressed = Vec::new();
+    reader
+        .take(MAX_DECOMPRESSED_BATCH_BYTES as u64 + 1)
+        .read_to_end(&mut decompressed)
+        .map_err(|e| {
+            ProtocolError::invalid_data(format!("{} decompress error: {}", compression, e))
+        })?;
+    if decompressed.len() > MAX_DECOMPRESSED_BATCH_BYTES {
+        return Err(ProtocolError::invalid_data(format!(
+            "{} decompressed batch exceeds {} bytes",
+            compression, MAX_DECOMPRESSED_BATCH_BYTES
+        )));
+    }
+    Ok(decompressed)
+}
+
 /// 解压 records 数据
 fn decompress_records(compressed: &[u8], compression: CompressionType) -> ProtocolResult<Vec<u8>> {
-    use std::io::Read;
     match compression {
         CompressionType::None => Ok(compressed.to_vec()),
         CompressionType::Gzip => {
-            let mut decoder = flate2::read::GzDecoder::new(compressed);
-            let mut decompressed = Vec::new();
-            decoder.read_to_end(&mut decompressed).map_err(|e| {
-                ProtocolError::invalid_data(format!("Gzip decompress error: {}", e))
-            })?;
-            Ok(decompressed)
+            read_batch_limited(flate2::read::GzDecoder::new(compressed), "Gzip")
         }
         CompressionType::Snappy => {
             let len = snap::raw::decompress_len(compressed).map_err(|e| {
                 ProtocolError::invalid_data(format!("Snappy decompress error: {}", e))
             })?;
+            if len > MAX_DECOMPRESSED_BATCH_BYTES {
+                return Err(ProtocolError::invalid_data(format!(
+                    "Snappy decompressed batch exceeds {} bytes",
+                    MAX_DECOMPRESSED_BATCH_BYTES
+                )));
+            }
             let mut output = vec![0u8; len];
             snap::raw::Decoder::new()
                 .decompress(compressed, &mut output)
@@ -735,20 +769,12 @@ fn decompress_records(compressed: &[u8], compression: CompressionType) -> Protoc
             Ok(output)
         }
         CompressionType::Lz4 => {
-            let mut decompressed = Vec::new();
-            lz4_flex::frame::FrameDecoder::new(compressed)
-                .read_to_end(&mut decompressed)
-                .map_err(|e| ProtocolError::invalid_data(format!("LZ4 decompress error: {}", e)))?;
-            Ok(decompressed)
+            read_batch_limited(lz4_flex::frame::FrameDecoder::new(compressed), "LZ4")
         }
         CompressionType::Zstd => {
-            let mut decoder = zstd::Decoder::new(compressed)
+            let decoder = zstd::Decoder::new(compressed)
                 .map_err(|e| ProtocolError::invalid_data(format!("Zstd init error: {}", e)))?;
-            let mut decompressed = Vec::new();
-            decoder.read_to_end(&mut decompressed).map_err(|e| {
-                ProtocolError::invalid_data(format!("Zstd decompress error: {}", e))
-            })?;
-            Ok(decompressed)
+            read_batch_limited(decoder, "Zstd")
         }
     }
 }
@@ -806,5 +832,19 @@ mod tests {
         assert_eq!(decode_varint(&mut bytes).unwrap(), 1);
         assert_eq!(decode_varint(&mut bytes).unwrap(), i64::MAX);
         assert_eq!(decode_varint(&mut bytes).unwrap(), i64::MIN);
+    }
+
+    #[test]
+    fn corrupt_crc_is_rejected() {
+        let mut batch = RecordBatch::new(0);
+        batch.add_record(Record::new(0, 0).with_value(b"payload".as_slice()));
+
+        let mut buf = BytesMut::new();
+        batch.encode(&mut buf, 0).unwrap();
+        let last = buf.len() - 1;
+        buf[last] ^= 0xFF;
+
+        let err = RecordBatch::decode(&mut buf.freeze(), 0).unwrap_err();
+        assert!(matches!(err, ProtocolError::CrcMismatch { .. }));
     }
 }

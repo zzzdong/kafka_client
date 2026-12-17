@@ -60,3 +60,105 @@ pub use kafka_client_protocol_core::header::{
     RequestHeader, RequestHeaderV1, RequestHeaderV2, ResponseHeader, ResponseHeaderV0,
     ResponseHeaderV1, TaggedField,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kafka_client_protocol_core::bytes::{Bytes, BytesMut};
+
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(
+        api_key = 999,
+        msg_type = "request",
+        valid_versions = "0-1",
+        flexible_versions = "1+"
+    )]
+    struct DefaultProbe {
+        #[kafka(versions = "0+")]
+        a: i32,
+        #[kafka(versions = "1+", default = -1)]
+        b: i32,
+        #[kafka(versions = "1+", default = true)]
+        flag: bool,
+    }
+
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(
+        api_key = 998,
+        msg_type = "request",
+        valid_versions = "0-1",
+        flexible_versions = "1+"
+    )]
+    struct NullableProbe {
+        #[kafka(versions = "0+", nullable_versions = "0+")]
+        s: Option<String>,
+    }
+
+    #[derive(KafkaMessage, Debug, Clone, Default, PartialEq)]
+    #[kafka(
+        api_key = 997,
+        msg_type = "request",
+        valid_versions = "0+",
+        flexible_versions = "0+"
+    )]
+    struct TaggedProbe {
+        #[kafka(versions = "0+")]
+        id: i32,
+        #[kafka(versions = "0+", tag = 0, tagged_versions = "0+")]
+        note: String,
+    }
+
+    #[test]
+    fn defaults_apply_for_older_versions() {
+        let mut body = Bytes::from_static(&[0, 0, 0, 7]);
+        let decoded = <DefaultProbe as Message>::decode(&mut body, 0).unwrap();
+        assert_eq!(decoded.a, 7);
+        assert_eq!(decoded.b, -1, "default = -1 must survive derive parsing");
+        assert!(decoded.flag, "default = true must survive derive parsing");
+    }
+
+    #[test]
+    fn defaults_do_not_override_present_versions() {
+        let mut body = Bytes::from_static(&[0, 0, 0, 7, 0, 0, 0, 9, 1]);
+        let decoded = <DefaultProbe as Message>::decode(&mut body, 1).unwrap();
+        assert_eq!(decoded.b, 9);
+        assert!(decoded.flag);
+    }
+
+    #[test]
+    fn legacy_nullable_string_uses_int16_length() {
+        let mut null = Bytes::from_static(&[0xFF, 0xFF]);
+        assert_eq!(
+            <NullableProbe as Message>::decode(&mut null, 0).unwrap().s,
+            None
+        );
+
+        let mut value = Bytes::from_static(&[0x00, 0x03, b'a', b'b', b'c']);
+        assert_eq!(
+            <NullableProbe as Message>::decode(&mut value, 0)
+                .unwrap()
+                .s
+                .as_deref(),
+            Some("abc")
+        );
+    }
+
+    #[test]
+    fn tagged_field_uses_raw_length_prefix() {
+        let probe = TaggedProbe {
+            id: 7,
+            note: "hello".to_string(),
+        };
+        let mut buf = BytesMut::new();
+        probe.flexible_encode(&mut buf, 0).unwrap();
+
+        // id(4) | tag-count(1) | tag(1) | len(1) | compact-string(1+5)
+        assert_eq!(
+            &buf[..],
+            &[
+                0, 0, 0, 7, 0x01, 0x00, 0x06, 0x06, b'h', b'e', b'l', b'l', b'o'
+            ]
+        );
+        assert_eq!(probe.flexible_size(0), buf.len());
+    }
+}

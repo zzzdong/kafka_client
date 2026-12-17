@@ -62,11 +62,14 @@ fn generate_size_field(field: &FieldInfo, flexible: bool) -> TokenStream {
     if field.tagged_versions.is_some() {
         if flexible {
             // Tagged 字段仅在 flexible 模式下编码
+            let tag = field.tag.expect("tagged field must have a tag");
             return quote! {
                 if #condition {
                     if !self.#field_name.is_default() {
-                        total += varint_len(self.#field_name.flexible_size(version) as u32 + 1);
-                        total += self.#field_name.flexible_size(version);
+                        let field_size = self.#field_name.flexible_size(version);
+                        total += varint_len(#tag);
+                        total += varint_len(field_size as u32);
+                        total += field_size;
                     }
                 }
             };

@@ -333,8 +333,11 @@ fn parse_kafka_attr(attr: &syn::Attribute, state: &mut FieldParseState) {
         } else if meta.path.is_ident("ignorable") {
             state.ignorable = true;
         } else if meta.path.is_ident("default") {
-            let value: syn::LitStr = meta.value()?.parse()?;
-            state.default = Some(value.value());
+            // The generator historically emitted unquoted literals
+            // (`default = -1`, `default = None`), so accept any expression and
+            // normalise it instead of requiring a string literal.
+            let value: syn::Expr = meta.value()?.parse()?;
+            state.default = Some(normalize_default_expr(&value));
         } else if meta.path.is_ident("map_key") {
             state.map_key = true;
         } else if meta.path.is_ident("about") {
@@ -346,4 +349,35 @@ fn parse_kafka_attr(attr: &syn::Attribute, state: &mut FieldParseState) {
         Ok(())
     })
     .ok();
+}
+
+fn normalize_default_expr(expr: &syn::Expr) -> String {
+    use syn::Expr;
+    match expr {
+        Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Str(s) => s.value(),
+            syn::Lit::Int(i) => i.base10_digits().to_string(),
+            syn::Lit::Bool(b) => b.value.to_string(),
+            syn::Lit::Float(f) => f.base10_digits().to_string(),
+            other => quote::ToTokens::to_token_stream(other).to_string(),
+        },
+        Expr::Path(path) => path
+            .path
+            .get_ident()
+            .map(|ident| ident.to_string())
+            .unwrap_or_else(|| "null".to_string()),
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            format!("-{}", normalize_default_expr(&unary.expr))
+        }
+        Expr::Call(call) => {
+            // `String::new()` (generated for `default = ""`).
+            let tokens = quote::ToTokens::to_token_stream(&call.func).to_string();
+            if tokens.replace(' ', "") == "String::new" {
+                String::new()
+            } else {
+                quote::ToTokens::to_token_stream(expr).to_string()
+            }
+        }
+        other => quote::ToTokens::to_token_stream(other).to_string(),
+    }
 }

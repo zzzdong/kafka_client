@@ -62,17 +62,30 @@ fn generate_decode_single(
 /// 生成默认值表达式
 fn generate_default_value(field: &FieldInfo) -> TokenStream {
     if let Some(default) = &field.default {
+        let inner_ty = FieldInfo::extract_option_inner(&field.ty);
+        let kind = inner_ty
+            .as_ref()
+            .map(|ty| {
+                quote::ToTokens::to_token_stream(ty)
+                    .to_string()
+                    .replace(' ', "")
+            })
+            .unwrap_or_else(|| field.type_str());
+
         if default == "null" || default == "None" {
-            return quote! { None };
+            return if field.is_option() {
+                quote! { None }
+            } else {
+                default_token("", &kind)
+            };
         }
-        if let Ok(v) = default.parse::<i64>() {
-            return quote! { #v };
-        }
-        if default == "true" || default == "false" {
-            let b = default == "true";
-            return quote! { #b };
-        }
-        return quote! { #default.to_string() };
+
+        let value = default_token(default, &kind);
+        return if field.is_option() {
+            quote! { Some(#value) }
+        } else {
+            value
+        };
     }
 
     // 根据类型生成默认值
@@ -93,6 +106,54 @@ fn generate_default_value(field: &FieldInfo) -> TokenStream {
     } else {
         quote! { Default::default() }
     }
+}
+
+/// Turn a normalised default string into a token expression for `kind`
+/// (`i32`, `String`, `Bytes`, `Vec<...>`, ...).
+fn default_token(default: &str, kind: &str) -> TokenStream {
+    if default.is_empty() {
+        return match kind {
+            "String" => quote! { String::new() },
+            "Bytes" => quote! { ::kafka_client_protocol_core::bytes::Bytes::new() },
+            k if k.starts_with("Vec<") => quote! { Vec::new() },
+            _ => quote! { Default::default() },
+        };
+    }
+    if default == "true" || default == "false" {
+        let value = default == "true";
+        return quote! { #value };
+    }
+    if let Ok(value) = default.parse::<i128>() {
+        let literal = proc_macro2::Literal::i128_unsuffixed(value);
+        return quote! { #literal };
+    }
+    if let Ok(value) = default.parse::<f64>() {
+        let literal = proc_macro2::Literal::f64_unsuffixed(value);
+        return quote! { #literal };
+    }
+    match kind {
+        "String" => quote! { #default.to_string() },
+        "Bytes" => quote! { ::kafka_client_protocol_core::bytes::Bytes::new() },
+        _ => quote! { Default::default() },
+    }
+}
+
+/// Map a Rust scalar type to the bounds-checked reader in
+/// `kafka_client_protocol_core::codec`.
+fn scalar_reader(ty: &str) -> Option<&'static str> {
+    Some(match ty {
+        "bool" => "read_bool",
+        "i8" => "read_i8",
+        "u8" => "read_u8",
+        "i16" => "read_i16",
+        "u16" => "read_u16",
+        "i32" => "read_i32",
+        "u32" => "read_u32",
+        "i64" => "read_i64",
+        "u64" => "read_u64",
+        "f64" => "read_f64",
+        _ => return None,
+    })
 }
 
 /// 生成字段解码体
@@ -157,7 +218,7 @@ fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
             // Fetch v12+: COMPACT_NULLABLE_RECORDS → uvint N+1
             return quote! {
                 if #null_condition {
-                    let len = decode_unsigned_varint(buf);
+                    let len = decode_unsigned_varint_checked(buf)?;
                     if len <= 1 {
                         None
                     } else {
@@ -169,7 +230,7 @@ fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
                         Some(#batch_decode)
                     }
                 } else {
-                    let len = decode_unsigned_varint(buf);
+                    let len = decode_unsigned_varint_checked(buf)?;
                     if len <= 1 {
                         None
                     } else {
@@ -201,6 +262,9 @@ fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
                         Some(#batch_decode)
                     }
                 } else {
+                    if buf.remaining() < 4 {
+                        return Err(::kafka_client_protocol_core::ProtocolError::insufficient_data(4, buf.remaining()));
+                    }
                     let len = buf.get_i32();
                     if len < 0 {
                         return Err(::kafka_client_protocol_core::ProtocolError::invalid_data("unexpected negative length for non-nullable records"));
@@ -243,15 +307,32 @@ fn generate_decode_body(field: &FieldInfo, flexible: bool) -> TokenStream {
                     }
                 };
             } else {
+                // Legacy nullable strings use an INT16 length; nullable
+                // bytes/arrays/structs use INT32. Peeking the wrong width
+                // turns `null` into `Some("")` (or consumes extra bytes).
+                let inner_ty = FieldInfo::extract_option_inner(&field.ty);
+                let is_string = inner_ty
+                    .as_ref()
+                    .map(|ty| quote::ToTokens::to_token_stream(ty).to_string() == "String")
+                    .unwrap_or(false);
+                let (peek, advance) = if is_string {
+                    (2usize, 2usize)
+                } else {
+                    (4usize, 4usize)
+                };
                 return quote! {
                     if #null_condition {
-                        let peek = if buf.remaining() >= 4 {
-                            i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]])
+                        let is_null = if buf.remaining() >= #peek {
+                            if #is_string {
+                                i16::from_be_bytes([buf[0], buf[1]]) == -1
+                            } else {
+                                i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) == -1
+                            }
                         } else {
-                            0
+                            false
                         };
-                        if peek == -1 {
-                            buf.advance(4);
+                        if is_null {
+                            buf.advance(#advance);
                             None
                         } else {
                             Some(#inner_decode)
@@ -317,26 +398,9 @@ fn generate_decode_body_inner(field: &FieldInfo, flexible: bool) -> TokenStream 
             };
             let fn_ident = syn::Ident::new(decode_fn, proc_macro2::Span::call_site());
             quote! { #fn_ident(buf)? }
-        } else if inner_ty_str == "bool" {
-            quote! { buf.get_i8() != 0 }
-        } else if inner_ty_str == "i8" {
-            quote! { buf.get_i8() }
-        } else if inner_ty_str == "i16" {
-            quote! { buf.get_i16() }
-        } else if inner_ty_str == "i32" {
-            quote! { buf.get_i32() }
-        } else if inner_ty_str == "i64" {
-            quote! { buf.get_i64() }
-        } else if inner_ty_str == "u8" {
-            quote! { buf.get_u8() }
-        } else if inner_ty_str == "u16" {
-            quote! { buf.get_u16() }
-        } else if inner_ty_str == "u32" {
-            quote! { buf.get_u32() }
-        } else if inner_ty_str == "u64" {
-            quote! { buf.get_u64() }
-        } else if inner_ty_str == "f64" {
-            quote! { buf.get_f64() }
+        } else if let Some(reader) = scalar_reader(&inner_ty_str) {
+            let ident = syn::Ident::new(reader, proc_macro2::Span::call_site());
+            quote! { #ident(buf)? }
         } else if inner_ty_str == "Uuid" {
             let decode_method = if flexible {
                 syn::Ident::new("flexible_decode", proc_macro2::Span::call_site())
