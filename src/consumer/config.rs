@@ -314,16 +314,28 @@ pub enum PartitionAssignmentStrategy {
     /// Round-robin assignment — partitions are distributed evenly across
     /// members in cyclic order.
     RoundRobin,
-    /// Sticky assignment — partitions are balanced while minimizing movement
-    /// from each member's previous assignment across rebalances.
-    Sticky,
-    /// Cooperative sticky assignment (simplified).
+    /// Eager sticky assignment — partitions are balanced while minimizing
+    /// movement from each member's previous assignment across rebalances.
     ///
-    /// Uses the same sticky balancing as [`Sticky`](Self::Sticky) with the
-    /// classic JoinGroup/SyncGroup protocol. The incremental (KIP-429)
-    /// two-phase rebalance protocol is not implemented, so members still
-    /// stop consuming during the rebalance.
-    CooperativeSticky,
+    /// The previous assignment is exchanged through the standard
+    /// `owned_partitions` field of the consumer protocol subscription
+    /// (`sticky` protocol name, matching Java's `StickyAssignor`). The assignor
+    /// is eager: members stop consuming during a rebalance.
+    ///
+    /// Wire compatibility with Java is standard, but cross-implementation
+    /// stickiness in a mixed group is not guaranteed: Java's eager
+    /// `StickyAssignor` carries its previous assignment in its own `user_data`
+    /// format and its standard `owned_partitions` is empty after eager
+    /// revocation, so only ownership reported through standard
+    /// `owned_partitions` is honored by this leader.
+    ///
+    /// KIP-429 incremental cooperative rebalancing is not implemented, so no
+    /// `cooperative-sticky` strategy is offered (a Java peer configured only
+    /// with `CooperativeStickyAssignor` shares no protocol with this client);
+    /// use `Sticky` for sticky balancing. A 0.11.0 breaking change removed the
+    /// former `CooperativeSticky` variant because it was only eager sticky
+    /// under a misleading name.
+    Sticky,
 }
 
 #[cfg(test)]
@@ -344,6 +356,10 @@ mod tests {
         assert!(config.enable_fetch_sessions);
         assert!(!config.enable_at_least_once);
         assert_eq!(config.retries, 3);
+        assert_eq!(
+            config.partition_assignment_strategy,
+            PartitionAssignmentStrategy::Range
+        );
     }
 
     #[test]
@@ -387,5 +403,17 @@ mod tests {
             .with_fetch_sessions(false);
         assert_eq!(config.max_poll_interval, Duration::from_secs(30));
         assert!(!config.enable_fetch_sessions);
+    }
+
+    #[test]
+    fn assignment_strategy_builder_supports_eager_strategies() {
+        for strategy in [
+            PartitionAssignmentStrategy::Range,
+            PartitionAssignmentStrategy::RoundRobin,
+            PartitionAssignmentStrategy::Sticky,
+        ] {
+            let config = ConsumerConfig::new().with_assignment_strategy(strategy);
+            assert_eq!(config.partition_assignment_strategy, strategy);
+        }
     }
 }

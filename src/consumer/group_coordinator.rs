@@ -16,15 +16,15 @@ use tracing::{debug, warn};
 use crate::cluster::ClusterClient;
 use crate::consumer::config::{ConsumerConfig, PartitionAssignmentStrategy};
 use crate::consumer::util::{
-    build_protocol_metadata, compute_all_assignments, find_coordinator_raw, map_heartbeat_error,
+    build_protocol_metadata, compute_all_assignments, decode_assignment, encode_assignment,
+    find_coordinator_raw, map_heartbeat_error,
 };
 use crate::error::{KafkaError, Result};
 use crate::protocol::{
-    ConsumerProtocolAssignment, HeartbeatRequest, JoinGroupRequest, JoinGroupRequestProtocol,
-    JoinGroupResponse, SyncGroupRequest, SyncGroupRequestAssignment, SyncGroupResponse,
+    HeartbeatRequest, JoinGroupRequest, JoinGroupRequestProtocol, JoinGroupResponse,
+    SyncGroupRequest, SyncGroupRequestAssignment, SyncGroupResponse,
 };
-use bytes::{Bytes, BytesMut};
-use kafka_client_protocol::{KafkaErrorCode, Message};
+use kafka_client_protocol::KafkaErrorCode;
 
 // ===========================================================================
 // Communication types
@@ -155,6 +155,19 @@ enum GroupState {
     Idle,
     Joining,
     Stable,
+}
+
+/// JoinGroup protocol name for the configured assignment strategy.
+///
+/// These names are the Java `PartitionAssignor` protocol names the broker uses
+/// to pick a common protocol for the group. Only eager assignors are exposed:
+/// `sticky` is the eager sticky assignor, not KIP-429 `cooperative-sticky`.
+fn protocol_name(strategy: PartitionAssignmentStrategy) -> &'static str {
+    match strategy {
+        PartitionAssignmentStrategy::Range => "range",
+        PartitionAssignmentStrategy::RoundRobin => "roundrobin",
+        PartitionAssignmentStrategy::Sticky => "sticky",
+    }
 }
 
 struct GroupCoordinator {
@@ -325,18 +338,26 @@ impl GroupCoordinator {
             }
         };
 
-        let protocol_metadata =
-            build_protocol_metadata(&self.subscribed_topics, &self.previous_assignment);
+        // Standard `i16 version + ConsumerProtocolSubscription` metadata: the
+        // previous assignment travels in `owned_partitions` while
+        // `generation_id` carries the member's current generation. On a
+        // rebalance this is the generation that produced `previous_assignment`.
+        let protocol_metadata = match build_protocol_metadata(
+            &self.subscribed_topics,
+            &self.previous_assignment,
+            self.generation_id,
+        ) {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                warn!("Failed to encode consumer protocol subscription metadata: {e}");
+                self.reset_state();
+                return;
+            }
+        };
 
         let mut retry_member_id = std::mem::take(&mut self.member_id);
         for _ in 0..10 {
-            let name = match self.config.partition_assignment_strategy {
-                PartitionAssignmentStrategy::Range => "range",
-                PartitionAssignmentStrategy::RoundRobin => "roundrobin",
-                PartitionAssignmentStrategy::Sticky => "sticky",
-                PartitionAssignmentStrategy::CooperativeSticky => "cooperative-sticky",
-            }
-            .to_string();
+            let name = protocol_name(self.config.partition_assignment_strategy).to_string();
 
             let request = JoinGroupRequest {
                 group_id: group_id.clone(),
@@ -444,16 +465,15 @@ impl GroupCoordinator {
             .members
             .iter()
             .map(|m| {
-                let assignment_bytes = all_assignments
+                // Every SyncGroup assignment is standard `i16 version` +
+                // ConsumerProtocolAssignment (v0; v1 if user_data is present).
+                // A member with no computed partitions still receives a valid
+                // empty assignment rather than zero bytes.
+                let assignment = all_assignments
                     .get(&m.member_id)
-                    .map(|a| {
-                        let mut buf = BytesMut::new();
-                        a.encode(&mut buf, 0).map_err(|e| {
-                            KafkaError::protocol_error("encoding ConsumerProtocolAssignment", e)
-                        })?;
-                        Ok::<_, KafkaError>(buf.freeze())
-                    })
-                    .unwrap_or(Ok(Bytes::new()))?;
+                    .cloned()
+                    .unwrap_or_default();
+                let assignment_bytes = encode_assignment(&assignment)?;
                 Ok(SyncGroupRequestAssignment {
                     member_id: m.member_id.clone(),
                     assignment: assignment_bytes,
@@ -482,9 +502,9 @@ impl GroupCoordinator {
             });
         }
 
-        let mut buf_data = sync_response.assignment;
-        let assignment_result = ConsumerProtocolAssignment::decode(&mut buf_data, 0)
-            .map_err(|e| KafkaError::protocol_error("decoding ConsumerProtocolAssignment", e))?;
+        // Both leader and followers decode the version-prefixed assignment the
+        // coordinator returned (v0/v1 from this client or Java peers).
+        let assignment_result = decode_assignment(&sync_response.assignment)?;
         let mut partitions: HashMap<String, Vec<i32>> = HashMap::new();
         for tp in assignment_result.assigned_partitions {
             partitions
@@ -560,5 +580,20 @@ impl GroupCoordinator {
         self.coordinator = None;
         self.previous_assignment.clear();
         self.state = GroupState::Idle;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_names_match_kafka_assignors() {
+        assert_eq!(protocol_name(PartitionAssignmentStrategy::Range), "range");
+        assert_eq!(
+            protocol_name(PartitionAssignmentStrategy::RoundRobin),
+            "roundrobin"
+        );
+        assert_eq!(protocol_name(PartitionAssignmentStrategy::Sticky), "sticky");
     }
 }

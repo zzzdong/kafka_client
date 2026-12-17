@@ -1,5 +1,4 @@
-use bytes::Buf;
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -9,12 +8,13 @@ use crate::cluster::ClusterClient;
 use crate::consumer::config::PartitionAssignmentStrategy;
 use crate::error::{KafkaError, ProtocolFailureKind, Result};
 use crate::protocol::{
-    ConsumerProtocolAssignment, FindCoordinatorRequest, FindCoordinatorResponse, JoinGroupResponse,
-    ListOffsetsPartition, ListOffsetsRequest, ListOffsetsTopic, OffsetFetchRequest,
-    OffsetFetchRequestGroup, OffsetFetchRequestTopic, OffsetFetchRequestTopics, TopicPartition,
+    ConsumerProtocolAssignment, ConsumerProtocolSubscription, FindCoordinatorRequest,
+    FindCoordinatorResponse, JoinGroupResponse, ListOffsetsPartition, ListOffsetsRequest,
+    ListOffsetsTopic, OffsetFetchRequest, OffsetFetchRequestGroup, OffsetFetchRequestTopic,
+    OffsetFetchRequestTopics, TopicPartition,
 };
-use kafka_client_protocol::KafkaErrorCode;
-use kafka_client_protocol::Message;
+use kafka_client_protocol::api::consumer_protocol_subscription::TopicPartition as SubscriptionTopicPartition;
+use kafka_client_protocol::{KafkaErrorCode, Message, ProtocolError};
 
 pub(crate) async fn find_coordinator_raw(
     cluster: &Arc<ClusterClient>,
@@ -64,103 +64,171 @@ pub(crate) async fn find_coordinator_raw(
         .ok_or(KafkaError::NoCoordinator)
 }
 
-/// Build the consumer protocol subscription metadata (version 2).
+/// `ConsumerProtocolSubscription` version emitted in JoinGroup metadata.
 ///
-/// The member's previous assignment is embedded in `user_data` so the group
-/// leader can run sticky balancing across rebalances.
+/// v2 carries everything this client needs: topics, the standard
+/// `owned_partitions` (the member's previous assignment) and `generation_id`.
+/// `user_data` is always `None` and no rack id (v3) is emitted, so v2 is the
+/// highest version required.
+const SUBSCRIPTION_VERSION: i16 = 2;
+
+/// Highest `ConsumerProtocolSubscription` version this client decodes.
+///
+/// v3 adds `rack_id`; newer versions are decoded as v3 (the known fields come
+/// first in every version) and any extra trailing fields are ignored.
+const MAX_SUBSCRIPTION_VERSION: i16 = 3;
+
+/// Highest `ConsumerProtocolAssignment` version this client decodes. v2/v3
+/// keep the v0/v1 fields, so Java peers using a newer wire version remain
+/// compatible; extra trailing bytes from future fields are ignored.
+const MAX_ASSIGNMENT_VERSION: i16 = 3;
+
+/// Encode a [`ConsumerProtocolSubscription`] with the Kafka wire prefix
+/// (`i16 version`). The generated `data` struct's own encode/decode methods
+/// deliberately exclude the version prefix.
+fn encode_subscription(subscription: &ConsumerProtocolSubscription, version: i16) -> Result<Bytes> {
+    let mut buf = BytesMut::new();
+    buf.put_i16(version);
+    subscription
+        .encode(&mut buf, version)
+        .map_err(|e| KafkaError::protocol_error("encoding ConsumerProtocolSubscription", e))?;
+    Ok(buf.freeze())
+}
+
+/// Decode a version-prefixed [`ConsumerProtocolSubscription`] as sent by
+/// consumers in JoinGroup metadata.
+///
+/// Handles v0 (no `owned_partitions`), v1 (owned partitions), v2
+/// (`generation_id`) and v3 (`rack_id`), plus future higher versions by
+/// clamping to v3 and tolerating trailing bytes. Negative, truncated or
+/// malformed payloads return a protocol-layer error and never panic.
+fn decode_subscription(metadata: &[u8]) -> Result<ConsumerProtocolSubscription> {
+    let mut buf = Bytes::copy_from_slice(metadata);
+    if buf.remaining() < 2 {
+        return Err(KafkaError::protocol_error(
+            "decoding ConsumerProtocolSubscription",
+            ProtocolError::insufficient_data(2, buf.remaining()),
+        ));
+    }
+    let wire_version = buf.get_i16();
+    if wire_version < 0 {
+        return Err(KafkaError::protocol_error(
+            "decoding ConsumerProtocolSubscription",
+            ProtocolError::invalid_data(format!(
+                "negative ConsumerProtocolSubscription version {wire_version}"
+            )),
+        ));
+    }
+    let version = wire_version.min(MAX_SUBSCRIPTION_VERSION);
+    ConsumerProtocolSubscription::decode(&mut buf, version)
+        .map_err(|e| KafkaError::protocol_error("decoding ConsumerProtocolSubscription", e))
+}
+
+/// Build the standard consumer protocol subscription metadata for JoinGroup.
+///
+/// The payload is `i16 version` followed by the version-2
+/// [`ConsumerProtocolSubscription`]: the subscribed topics, `user_data = None`,
+/// the member's previous assignment in the standard `owned_partitions` field
+/// and the member's current `generation_id`. Sticky assignment reads
+/// `owned_partitions`; nothing is smuggled through `user_data`. An empty
+/// previous assignment encodes as an empty `owned_partitions` array (not
+/// `-1`), matching the Java client.
+///
+/// Topics and `previous_assignment` are canonicalised (topics sorted; owned
+/// partitions sorted by topic then partition) like the Java client's
+/// `ConsumerProtocol.serializeSubscription`, so the encoding is deterministic.
 pub(crate) fn build_protocol_metadata(
     topics: &[String],
     previous_assignment: &HashMap<String, Vec<i32>>,
-) -> Bytes {
-    let mut buf = BytesMut::new();
-    use bytes::BufMut;
-    buf.put_i16(2);
-    buf.put_i32(topics.len() as i32);
-    for t in topics {
-        buf.put_i16(t.len() as i16);
-        buf.put_slice(t.as_bytes());
-    }
-    if previous_assignment.is_empty() {
-        buf.put_i32(-1);
-    } else {
-        let assignment = ConsumerProtocolAssignment {
-            assigned_partitions: previous_assignment
-                .iter()
-                .map(|(topic, partitions)| TopicPartition {
-                    topic: topic.clone(),
-                    partitions: partitions.clone(),
-                })
-                .collect(),
-            user_data: None,
-        };
-        let mut abuf = BytesMut::new();
-        let _ = assignment.encode(&mut abuf, 0);
-        buf.put_i32(abuf.len() as i32);
-        buf.put_slice(&abuf);
-    }
-    buf.put_i32(0); // owned partitions
-    buf.put_i32(-1); // generation id
-    buf.freeze()
+    generation_id: i32,
+) -> Result<Bytes> {
+    let mut topics = topics.to_vec();
+    topics.sort();
+
+    let mut owned_partitions: Vec<SubscriptionTopicPartition> = previous_assignment
+        .iter()
+        .map(|(topic, partitions)| {
+            let mut partitions = partitions.clone();
+            partitions.sort_unstable();
+            SubscriptionTopicPartition {
+                topic: topic.clone(),
+                partitions,
+            }
+        })
+        .collect();
+    owned_partitions.sort_by(|a, b| a.topic.cmp(&b.topic));
+
+    let subscription = ConsumerProtocolSubscription {
+        topics,
+        user_data: None,
+        owned_partitions,
+        generation_id,
+        rack_id: None,
+    };
+    encode_subscription(&subscription, SUBSCRIPTION_VERSION)
 }
 
-/// Extract a member's previous assignment from its subscription metadata.
-/// Returns an empty map on any malformed/absent payload.
+/// Extract a member's previous assignment (the standard `owned_partitions`
+/// field) from its `ConsumerProtocolSubscription` metadata.
+///
+/// Returns an empty map on any malformed/absent payload (and for a v0
+/// subscription, which has no owned partitions). The pre-0.11 non-standard
+/// `user_data` encoding is intentionally not read: 0.11 only trusts the
+/// standard `owned_partitions` field for sticky balancing.
 fn parse_previous_assignment(metadata: &[u8]) -> HashMap<String, Vec<i32>> {
-    fn read_i16(buf: &mut Bytes) -> Option<i16> {
-        if buf.len() < 2 {
-            None
-        } else {
-            Some(buf.get_i16())
+    match decode_subscription(metadata) {
+        Ok(subscription) => subscription
+            .owned_partitions
+            .into_iter()
+            .map(|tp| (tp.topic, tp.partitions))
+            .collect(),
+        Err(e) => {
+            tracing::debug!("ignoring malformed consumer subscription metadata: {e}");
+            HashMap::new()
         }
     }
-    fn read_i32(buf: &mut Bytes) -> Option<i32> {
-        if buf.len() < 4 {
-            None
-        } else {
-            Some(buf.get_i32())
-        }
-    }
+}
 
-    let mut buf = Bytes::from(metadata.to_vec());
-    if buf.len() < 2 {
-        return HashMap::new();
-    }
-    buf.advance(2); // subscription version
+/// Encode a [`ConsumerProtocolAssignment`] with the Kafka wire prefix
+/// (`i16 version`): v0 when there is no `user_data`, v1 when `user_data` is
+/// present. Java peers accept any version 0-3 here (their own serializer emits
+/// the highest version, v3, while the v0/v1 schema is unchanged).
+pub(crate) fn encode_assignment(assignment: &ConsumerProtocolAssignment) -> Result<Bytes> {
+    let version = if assignment.user_data.is_some() { 1 } else { 0 };
+    let mut buf = BytesMut::new();
+    buf.put_i16(version);
+    assignment
+        .encode(&mut buf, version)
+        .map_err(|e| KafkaError::protocol_error("encoding ConsumerProtocolAssignment", e))?;
+    Ok(buf.freeze())
+}
 
-    // topics: int32 count, then int16-length strings
-    let topic_count = match read_i32(&mut buf) {
-        Some(v) if v >= 0 => v as usize,
-        _ => return HashMap::new(),
-    };
-    for _ in 0..topic_count {
-        let len = match read_i16(&mut buf) {
-            Some(v) if v >= 0 => v as usize,
-            _ => return HashMap::new(),
-        };
-        if buf.len() < len {
-            return HashMap::new();
-        }
-        buf.advance(len);
+/// Decode a version-prefixed [`ConsumerProtocolAssignment`] as returned in a
+/// SyncGroup response.
+///
+/// Supports v0/v1 (produced by this client and Java peers) and clamps newer
+/// versions to the highest schema understood (v3); truncated or malformed
+/// payloads return a protocol-layer error and never panic.
+pub(crate) fn decode_assignment(assignment: &[u8]) -> Result<ConsumerProtocolAssignment> {
+    let mut buf = Bytes::copy_from_slice(assignment);
+    if buf.remaining() < 2 {
+        return Err(KafkaError::protocol_error(
+            "decoding ConsumerProtocolAssignment",
+            ProtocolError::insufficient_data(2, buf.remaining()),
+        ));
     }
-
-    // user_data: int32 length or -1
-    let ud_len = match read_i32(&mut buf) {
-        Some(v) => v,
-        None => return HashMap::new(),
-    };
-    if ud_len < 0 || buf.len() < ud_len as usize {
-        return HashMap::new();
+    let wire_version = buf.get_i16();
+    if wire_version < 0 {
+        return Err(KafkaError::protocol_error(
+            "decoding ConsumerProtocolAssignment",
+            ProtocolError::invalid_data(format!(
+                "negative ConsumerProtocolAssignment version {wire_version}"
+            )),
+        ));
     }
-    let mut ud = buf.split_to(ud_len as usize);
-    let Ok(assignment) = ConsumerProtocolAssignment::decode(&mut ud, 0) else {
-        return HashMap::new();
-    };
-
-    let mut result = HashMap::new();
-    for tp in assignment.assigned_partitions {
-        result.insert(tp.topic, tp.partitions);
-    }
-    result
+    let version = wire_version.min(MAX_ASSIGNMENT_VERSION);
+    ConsumerProtocolAssignment::decode(&mut buf, version)
+        .map_err(|e| KafkaError::protocol_error("decoding ConsumerProtocolAssignment", e))
 }
 
 /// Greedy sticky assignment: keep each member's previous partitions, assign
@@ -180,10 +248,12 @@ fn sticky_assign(
 
     // Seed with the previous assignment (only members still in the group).
     let mut owned_by: HashMap<(String, i32), String> = HashMap::new();
-    for (member, parts) in previous {
-        if !assignment.contains_key(member) {
+    // Iterate in the broker-reported member order (not HashMap order) so
+    // conflicting ownership claims resolve deterministically.
+    for member in members {
+        let Some(parts) = previous.get(member) else {
             continue;
-        }
+        };
         for p in parts {
             if all_partitions.contains(p) && !owned_by.contains_key(p) {
                 assignment.get_mut(member).unwrap().push(p.clone());
@@ -253,8 +323,10 @@ pub(crate) async fn compute_all_assignments(
         return Ok(HashMap::new());
     }
 
-    // Previous assignment per member (carried in subscription user_data),
-    // used by the sticky strategies to minimize partition movement.
+    // Previous assignment per member, read from the standard
+    // `owned_partitions` field of each member's ConsumerProtocolSubscription
+    // (works for our own v2 metadata and for Java clients' v1/v2/v3 metadata).
+    // It is used by the sticky strategy to minimize partition movement.
     let mut previous: HashMap<String, Vec<(String, i32)>> = HashMap::new();
     for m in &join_response.members {
         let parsed = parse_previous_assignment(&m.metadata);
@@ -311,16 +383,13 @@ pub(crate) async fn compute_all_assignments(
                         });
                 }
             }
-            // Sticky strategies are computed across all topics after this
-            // loop (they need the members' previous assignments).
-            PartitionAssignmentStrategy::Sticky
-            | PartitionAssignmentStrategy::CooperativeSticky => {}
+            // Sticky assignment is computed across all topics after this loop
+            // (it needs the members' previous owned partitions).
+            PartitionAssignmentStrategy::Sticky => {}
         }
     }
 
-    if strategy == PartitionAssignmentStrategy::Sticky
-        || strategy == PartitionAssignmentStrategy::CooperativeSticky
-    {
+    if strategy == PartitionAssignmentStrategy::Sticky {
         let mut all_partitions: Vec<(String, i32)> = Vec::new();
         for topic in topics {
             let partitions = cluster
@@ -341,13 +410,17 @@ pub(crate) async fn compute_all_assignments(
                 for (topic, partition) in parts {
                     by_topic.entry(topic).or_default().push(partition);
                 }
-                (
-                    member,
-                    by_topic
-                        .into_iter()
-                        .map(|(topic, partitions)| TopicPartition { topic, partitions })
-                        .collect(),
-                )
+                // Canonical order (topics sorted, partitions sorted) keeps the
+                // encoded assignment deterministic.
+                let mut tps: Vec<TopicPartition> = by_topic
+                    .into_iter()
+                    .map(|(topic, mut partitions)| {
+                        partitions.sort_unstable();
+                        TopicPartition { topic, partitions }
+                    })
+                    .collect();
+                tps.sort_by(|a, b| a.topic.cmp(&b.topic));
+                (member, tps)
             })
             .collect();
     }
@@ -691,8 +764,48 @@ mod tests {
     use super::*;
     use crate::consumer::positions::{EARLIEST_TIMESTAMP, LATEST_TIMESTAMP};
 
+    // Kafka 4.4.0 Java-generated goldens (see /tmp/consumer_goldens.txt),
+    // produced via MessageUtil.toVersionPrefixedBytes and
+    // ConsumerProtocol.serializeAssignment.
+    const GOLDEN_SUB_V2: &str =
+        "0002000000020002743100027432ffffffff000000010002743100000002000000000000000200000007";
+    const GOLDEN_SUB_V3: &str =
+        "00030000000100027431ffffffff000000010002743100000001000000010000000300067261636b2d31";
+    const GOLDEN_SUB_V1: &str = "00010000000100027431ffffffff00000001000274310000000100000000";
+    const GOLDEN_ASN_V0: &str = "00000000000100027431000000020000000000000001ffffffff";
+    const GOLDEN_ASN_V1: &str = "0001000000010002743100000002000000000000000100000003616263";
+
+    fn golden(hex: &str) -> Bytes {
+        Bytes::from(hex::decode(hex).expect("valid golden hex"))
+    }
+
     fn parts(ps: &[(i32, &str)]) -> Vec<(String, i32)> {
         ps.iter().map(|(p, t)| (t.to_string(), *p)).collect()
+    }
+
+    fn flatten(parsed: HashMap<String, Vec<i32>>) -> Vec<(String, i32)> {
+        parsed
+            .into_iter()
+            .flat_map(|(topic, partitions)| {
+                partitions
+                    .into_iter()
+                    .map(move |partition| (topic.clone(), partition))
+            })
+            .collect()
+    }
+
+    fn assignment_tp(topic: &str, partitions: &[i32]) -> TopicPartition {
+        TopicPartition {
+            topic: topic.to_string(),
+            partitions: partitions.to_vec(),
+        }
+    }
+
+    fn subscription_tp(topic: &str, partitions: &[i32]) -> SubscriptionTopicPartition {
+        SubscriptionTopicPartition {
+            topic: topic.to_string(),
+            partitions: partitions.to_vec(),
+        }
     }
 
     #[test]
@@ -764,25 +877,457 @@ mod tests {
     }
 
     #[test]
-    fn subscription_metadata_roundtrip_carries_previous_assignment() {
-        let mut previous = HashMap::new();
-        previous.insert("t".to_string(), vec![0, 2]);
-        let metadata = build_protocol_metadata(&["t".to_string()], &previous);
-        let parsed = parse_previous_assignment(&metadata);
-        assert_eq!(parsed.get("t"), Some(&vec![0, 2]));
+    fn sticky_conflicting_ownership_claims_never_duplicate_or_drop_partitions() {
+        let members = vec!["a".into(), "b".into()];
+        let all = parts(&[(0, "t"), (1, "t"), (2, "t"), (3, "t")]);
+        // Both members claim t:0 (e.g. stale ownership after a missed rebalance).
+        let previous = HashMap::from([
+            ("a".to_string(), parts(&[(0, "t"), (1, "t")])),
+            ("b".to_string(), parts(&[(0, "t"), (2, "t")])),
+        ]);
+
+        let assignment = sticky_assign(&members, &all, &previous);
+        let mut a = assignment["a"].clone();
+        a.sort();
+        let mut b = assignment["b"].clone();
+        b.sort();
+        // The broker member order resolves the conflicting claim in favour of
+        // the first claimant; every partition is assigned exactly once.
+        assert_eq!(a, parts(&[(0, "t"), (1, "t")]));
+        assert_eq!(b, parts(&[(2, "t"), (3, "t")]));
     }
 
     #[test]
-    fn subscription_metadata_without_assignment_parses_empty() {
-        let metadata = build_protocol_metadata(&["t".to_string()], &HashMap::new());
+    fn build_protocol_metadata_matches_java_v2_golden() {
+        let previous = HashMap::from([("t1".to_string(), vec![0, 2])]);
+        let metadata =
+            build_protocol_metadata(&["t1".to_string(), "t2".to_string()], &previous, 7).unwrap();
+        assert_eq!(
+            metadata,
+            golden(GOLDEN_SUB_V2),
+            "standard v2 subscription metadata must match Kafka 4.4 Java bytes"
+        );
+    }
+
+    #[test]
+    fn subscription_encoding_matches_java_v1_and_v3_goldens() {
+        let v1 = ConsumerProtocolSubscription {
+            topics: vec!["t1".to_string()],
+            user_data: None,
+            owned_partitions: vec![subscription_tp("t1", &[0])],
+            generation_id: -1,
+            rack_id: None,
+        };
+        assert_eq!(
+            encode_subscription(&v1, 1).unwrap(),
+            golden(GOLDEN_SUB_V1),
+            "v1 subscription encoding must match the Java golden"
+        );
+
+        let v3 = ConsumerProtocolSubscription {
+            topics: vec!["t1".to_string()],
+            user_data: None,
+            owned_partitions: vec![subscription_tp("t1", &[1])],
+            generation_id: 3,
+            rack_id: Some("rack-1".to_string()),
+        };
+        assert_eq!(
+            encode_subscription(&v3, 3).unwrap(),
+            golden(GOLDEN_SUB_V3),
+            "v3 subscription encoding (with rack_id) must match the Java golden"
+        );
+    }
+
+    #[test]
+    fn subscription_without_previous_assignment_encodes_empty_owned_array() {
+        let metadata = build_protocol_metadata(&["t1".to_string()], &HashMap::new(), 0).unwrap();
+        // version=2, topics=[t1], user_data=null, owned_partitions=[] (count 0,
+        // not the nullable -1), generation_id=0.
+        assert_eq!(
+            metadata,
+            golden("00020000000100027431ffffffff0000000000000000")
+        );
+        let decoded = decode_subscription(&metadata).unwrap();
+        assert!(decoded.owned_partitions.is_empty());
+        assert_eq!(decoded.generation_id, 0);
         assert!(parse_previous_assignment(&metadata).is_empty());
     }
 
     #[test]
-    fn malformed_subscription_metadata_parses_empty() {
-        assert!(parse_previous_assignment(&[]).is_empty());
-        assert!(parse_previous_assignment(&[0x00]).is_empty());
-        assert!(parse_previous_assignment(&[0x00, 0x02, 0xff]).is_empty());
+    fn subscription_metadata_roundtrip_carries_owned_partitions_and_generation() {
+        let previous = HashMap::from([
+            ("t2".to_string(), vec![3, 1]),
+            ("t1".to_string(), vec![2, 0]),
+        ]);
+        // Topics are passed out of order: the payload is canonicalised like
+        // Java's serializeSubscription.
+        let metadata =
+            build_protocol_metadata(&["t2".to_string(), "t1".to_string()], &previous, 42).unwrap();
+        let decoded = decode_subscription(&metadata).unwrap();
+        assert_eq!(decoded.topics, ["t1".to_string(), "t2".to_string()]);
+        assert_eq!(
+            decoded.user_data, None,
+            "the previous assignment must not be smuggled through user_data"
+        );
+        assert_eq!(decoded.generation_id, 42, "generation id passes through");
+        assert_eq!(
+            decoded.rack_id, None,
+            "this client emits v2 without rack_id"
+        );
+        assert_eq!(
+            decoded.owned_partitions,
+            vec![
+                subscription_tp("t1", &[0, 2]),
+                subscription_tp("t2", &[1, 3]),
+            ],
+            "owned partitions are canonically sorted and carry the previous assignment"
+        );
+
+        let parsed = parse_previous_assignment(&metadata);
+        assert_eq!(parsed.get("t1"), Some(&vec![0, 2]));
+        assert_eq!(parsed.get("t2"), Some(&vec![1, 3]));
+
+        // Decoding and re-encoding is byte-stable.
+        assert_eq!(
+            encode_subscription(&decoded, SUBSCRIPTION_VERSION).unwrap(),
+            metadata
+        );
+    }
+
+    #[test]
+    fn decode_subscription_parses_java_goldens() {
+        let v2 = decode_subscription(&golden(GOLDEN_SUB_V2)).unwrap();
+        assert_eq!(v2.topics, ["t1".to_string(), "t2".to_string()]);
+        assert_eq!(v2.user_data, None);
+        assert_eq!(v2.owned_partitions, vec![subscription_tp("t1", &[0, 2])]);
+        assert_eq!(v2.generation_id, 7);
+        assert_eq!(v2.rack_id, None);
+
+        let v3 = decode_subscription(&golden(GOLDEN_SUB_V3)).unwrap();
+        assert_eq!(v3.topics, ["t1".to_string()]);
+        assert_eq!(v3.owned_partitions, vec![subscription_tp("t1", &[1])]);
+        assert_eq!(v3.generation_id, 3);
+        assert_eq!(v3.rack_id.as_deref(), Some("rack-1"));
+
+        let v1 = decode_subscription(&golden(GOLDEN_SUB_V1)).unwrap();
+        assert_eq!(v1.topics, ["t1".to_string()]);
+        assert_eq!(v1.owned_partitions, vec![subscription_tp("t1", &[0])]);
+        assert_eq!(
+            v1.generation_id, -1,
+            "v1 has no generation_id; the protocol default is -1"
+        );
+        assert_eq!(v1.rack_id, None);
+
+        assert_eq!(
+            parse_previous_assignment(&golden(GOLDEN_SUB_V2)),
+            HashMap::from([("t1".to_string(), vec![0, 2])])
+        );
+        assert_eq!(
+            parse_previous_assignment(&golden(GOLDEN_SUB_V3)),
+            HashMap::from([("t1".to_string(), vec![1])])
+        );
+        assert_eq!(
+            parse_previous_assignment(&golden(GOLDEN_SUB_V1)),
+            HashMap::from([("t1".to_string(), vec![0])])
+        );
+    }
+
+    #[test]
+    fn v0_subscription_has_no_owned_partitions() {
+        // version=0, topics=[t1], user_data=null; v0 has no owned_partitions,
+        // generation_id or rack_id fields.
+        let v0 = golden("00000000000100027431ffffffff");
+        let decoded = decode_subscription(&v0).unwrap();
+        assert_eq!(decoded.topics, ["t1".to_string()]);
+        assert!(decoded.owned_partitions.is_empty());
+        assert_eq!(decoded.generation_id, -1);
+        assert_eq!(decoded.rack_id, None);
+        assert!(parse_previous_assignment(&v0).is_empty());
+    }
+
+    #[test]
+    fn legacy_user_data_assignment_is_not_treated_as_owned_partitions() {
+        // Pre-0.11 Rust metadata: version 2, topics=[t1], the previous
+        // assignment smuggled in user_data, owned_partitions empty,
+        // generation_id -1. It decodes safely, but 0.11 reads only the standard
+        // owned_partitions so sticky does not treat user_data as an assignment.
+        let legacy_assignment = ConsumerProtocolAssignment {
+            assigned_partitions: vec![assignment_tp("t1", &[0, 2])],
+            user_data: None,
+        };
+        let mut assignment_bytes = BytesMut::new();
+        legacy_assignment.encode(&mut assignment_bytes, 0).unwrap();
+
+        let mut legacy = BytesMut::new();
+        legacy.put_i16(2);
+        legacy.put_i32(1);
+        legacy.put_i16(2);
+        legacy.put_slice(b"t1");
+        legacy.put_i32(assignment_bytes.len() as i32);
+        legacy.put_slice(&assignment_bytes);
+        legacy.put_i32(0); // owned_partitions: empty
+        legacy.put_i32(-1); // generation_id: no generation
+        let legacy = legacy.freeze();
+
+        let decoded = decode_subscription(&legacy).unwrap();
+        assert_eq!(decoded.topics, ["t1".to_string()]);
+        assert_eq!(decoded.user_data, Some(assignment_bytes.freeze()));
+        assert!(decoded.owned_partitions.is_empty());
+        assert!(parse_previous_assignment(&legacy).is_empty());
+    }
+
+    #[test]
+    fn newer_subscription_versions_are_decoded_with_known_fields() {
+        // Wire version 4 (future): same known fields as v3 plus an unknown
+        // trailing field. The parser clamps to v3 and tolerates trailing bytes.
+        let mut bytes = golden(GOLDEN_SUB_V3).to_vec();
+        bytes[0..2].copy_from_slice(&4i16.to_be_bytes());
+        bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let decoded = decode_subscription(&bytes).unwrap();
+        assert_eq!(decoded.owned_partitions, vec![subscription_tp("t1", &[1])]);
+        assert_eq!(decoded.generation_id, 3);
+        assert_eq!(decoded.rack_id.as_deref(), Some("rack-1"));
+        assert_eq!(
+            parse_previous_assignment(&bytes),
+            HashMap::from([("t1".to_string(), vec![1])])
+        );
+    }
+
+    #[test]
+    fn malformed_subscription_metadata_is_rejected_safely() {
+        let malformed: Vec<&[u8]> = vec![
+            &[],
+            &[0x00],
+            &[0x00, 0x02, 0xff],
+            &[0xff, 0xff, 0x00, 0x00],             // negative version
+            &[0x00, 0x02, 0x7f, 0xff, 0xff, 0xff], // absurd topic count
+        ];
+        for input in malformed {
+            let err = decode_subscription(input).expect_err("malformed metadata must fail");
+            assert!(
+                matches!(&err, KafkaError::Protocol(_)),
+                "expected protocol-layer error, got {err:?}"
+            );
+            assert!(parse_previous_assignment(input).is_empty());
+        }
+
+        // Every proper prefix of the Java goldens is truncated: decoding must
+        // return an error and sticky parsing an empty map, never panic.
+        for golden_hex in [GOLDEN_SUB_V2, GOLDEN_SUB_V3, GOLDEN_SUB_V1] {
+            let full = golden(golden_hex);
+            for cut in 0..full.len() {
+                let prefix = &full[..cut];
+                assert!(
+                    decode_subscription(prefix).is_err(),
+                    "truncated prefix {cut} of {golden_hex} must be rejected"
+                );
+                assert!(
+                    parse_previous_assignment(prefix).is_empty(),
+                    "truncated prefix {cut} of {golden_hex} must parse empty"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assignment_encoding_matches_java_goldens() {
+        let v0 = ConsumerProtocolAssignment {
+            assigned_partitions: vec![assignment_tp("t1", &[0, 1])],
+            user_data: None,
+        };
+        assert_eq!(
+            encode_assignment(&v0).unwrap(),
+            golden(GOLDEN_ASN_V0),
+            "assignment without user_data is v0 and must match the Java golden"
+        );
+
+        let v1 = ConsumerProtocolAssignment {
+            assigned_partitions: vec![assignment_tp("t1", &[0, 1])],
+            user_data: Some(Bytes::from_static(b"abc")),
+        };
+        assert_eq!(
+            encode_assignment(&v1).unwrap(),
+            golden(GOLDEN_ASN_V1),
+            "assignment with user_data is v1 and must match the Java golden"
+        );
+    }
+
+    #[test]
+    fn assignment_decoding_parses_java_goldens() {
+        let v0 = decode_assignment(&golden(GOLDEN_ASN_V0)).unwrap();
+        assert_eq!(v0.assigned_partitions, vec![assignment_tp("t1", &[0, 1])]);
+        assert_eq!(v0.user_data, None);
+
+        let v1 = decode_assignment(&golden(GOLDEN_ASN_V1)).unwrap();
+        assert_eq!(v1.assigned_partitions, vec![assignment_tp("t1", &[0, 1])]);
+        assert_eq!(v1.user_data.as_deref(), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn assignment_roundtrip_with_version_prefix() {
+        let v0 = ConsumerProtocolAssignment {
+            assigned_partitions: vec![assignment_tp("t1", &[0, 1])],
+            user_data: None,
+        };
+        let encoded_v0 = encode_assignment(&v0).unwrap();
+        assert_eq!(&encoded_v0[..2], &[0x00, 0x00][..], "v0 prefix");
+        assert_eq!(decode_assignment(&encoded_v0).unwrap(), v0);
+
+        let v1 = ConsumerProtocolAssignment {
+            assigned_partitions: vec![assignment_tp("t1", &[0, 1])],
+            user_data: Some(Bytes::from_static(b"abc")),
+        };
+        let encoded_v1 = encode_assignment(&v1).unwrap();
+        assert_eq!(&encoded_v1[..2], &[0x00, 0x01][..], "v1 prefix");
+        assert_eq!(decode_assignment(&encoded_v1).unwrap(), v1);
+    }
+
+    #[test]
+    fn empty_assignment_encodes_valid_v0_payload() {
+        let empty = ConsumerProtocolAssignment::default();
+        let encoded = encode_assignment(&empty).unwrap();
+        // version=0, assigned_partitions=[] (count 0), user_data=null: 10 bytes.
+        // Java 4.4 deserializes this as an empty Assignment.
+        assert_eq!(encoded, golden("000000000000ffffffff"));
+        assert_eq!(decode_assignment(&encoded).unwrap(), empty);
+    }
+
+    #[test]
+    fn decode_java_v3_default_serialized_subscription_and_assignment() {
+        // Kafka 4.4 ConsumerProtocol.serializeSubscription(Subscription([t1],
+        // null, owned [t1-1], generation 5, rackId empty)): default wire
+        // version 3, rack_id null.
+        let sub =
+            golden("00030000000100027431ffffffff0000000100027431000000010000000100000005ffff");
+        let decoded = decode_subscription(&sub).unwrap();
+        assert_eq!(decoded.topics, ["t1".to_string()]);
+        assert_eq!(decoded.owned_partitions, vec![subscription_tp("t1", &[1])]);
+        assert_eq!(decoded.generation_id, 5);
+        assert_eq!(decoded.rack_id, None);
+
+        // Kafka 4.4 ConsumerProtocol.serializeAssignment(Assignment([t1-0])):
+        // default wire version 3.
+        let asn = golden("000300000001000274310000000100000000ffffffff");
+        let decoded = decode_assignment(&asn).unwrap();
+        assert_eq!(decoded.assigned_partitions, vec![assignment_tp("t1", &[0])]);
+        assert_eq!(decoded.user_data, None);
+
+        // Kafka 4.4 default-serialized empty assignment (version 3).
+        let empty_v3 = decode_assignment(&golden("000300000000ffffffff")).unwrap();
+        assert!(empty_v3.assigned_partitions.is_empty());
+        assert_eq!(empty_v3.user_data, None);
+    }
+
+    #[test]
+    fn assignment_decoder_accepts_higher_versions_from_java_peers() {
+        let assignment = ConsumerProtocolAssignment {
+            assigned_partitions: vec![assignment_tp("t1", &[0, 1])],
+            user_data: Some(Bytes::from_static(b"abc")),
+        };
+        for version in [2i16, 3, 9] {
+            let mut bytes = BytesMut::new();
+            bytes.put_i16(version);
+            assignment.encode(&mut bytes, 3).unwrap();
+            if version > MAX_ASSIGNMENT_VERSION {
+                // A future schema may append fields; trailing bytes are ignored.
+                bytes.extend_from_slice(&[0xaa, 0xbb]);
+            }
+            assert_eq!(
+                decode_assignment(&bytes).unwrap(),
+                assignment,
+                "wire version {version} should decode via the known schema"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_assignment_is_a_protocol_error() {
+        let malformed: Vec<&[u8]> = vec![
+            &[],
+            &[0x00],
+            &[0x00, 0x00, 0xff],
+            &[0xff, 0xff, 0x00, 0x00],             // negative version
+            &[0x00, 0x00, 0x7f, 0xff, 0xff, 0xff], // absurd assigned-partition count
+        ];
+        for input in malformed {
+            let err = decode_assignment(input).expect_err("malformed assignment must fail");
+            assert!(
+                matches!(&err, KafkaError::Protocol(_)),
+                "expected protocol-layer error, got {err:?}"
+            );
+        }
+
+        // Every proper prefix of the Java goldens is truncated and must return
+        // a protocol-layer error rather than panicking.
+        for golden_hex in [GOLDEN_ASN_V0, GOLDEN_ASN_V1] {
+            let full = golden(golden_hex);
+            for cut in 0..full.len() {
+                let err = decode_assignment(&full[..cut]).expect_err("truncated assignment");
+                assert!(
+                    matches!(&err, KafkaError::Protocol(_)),
+                    "prefix {cut} of {golden_hex}: expected protocol-layer error, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sticky_uses_standard_owned_partitions_from_rust_and_java_metadata() {
+        let members = vec!["rust".to_string(), "java".to_string()];
+        let all = parts(&[(0, "t1"), (1, "t1"), (2, "t1"), (3, "t1")]);
+        // Our own member metadata (v2): owns t1:[0].
+        let rust_metadata = build_protocol_metadata(
+            &["t1".to_string()],
+            &HashMap::from([("t1".to_string(), vec![0])]),
+            5,
+        )
+        .unwrap();
+        // A Java Kafka 4.4 member (golden sub_v3): owns t1:[1], gen 3, rack "rack-1".
+        let java_metadata = golden(GOLDEN_SUB_V3);
+
+        let previous = HashMap::from([
+            (
+                "rust".to_string(),
+                flatten(parse_previous_assignment(&rust_metadata)),
+            ),
+            (
+                "java".to_string(),
+                flatten(parse_previous_assignment(&java_metadata)),
+            ),
+        ]);
+        let assignment = sticky_assign(&members, &all, &previous);
+        assert_eq!(assignment["rust"].len(), 2);
+        assert_eq!(assignment["java"].len(), 2);
+        assert!(
+            assignment["rust"].contains(&("t1".to_string(), 0)),
+            "our member keeps its owned partition"
+        );
+        assert!(
+            assignment["java"].contains(&("t1".to_string(), 1)),
+            "a Java member's standard owned_partitions are honored"
+        );
+    }
+
+    #[test]
+    fn sticky_preserves_java_v2_owned_partitions_across_two_topics() {
+        // Java member metadata (golden sub_v2): topics [t1, t2], owned t1:[0, 2].
+        let java_metadata = golden(GOLDEN_SUB_V2);
+        let previous = HashMap::from([(
+            "java".to_string(),
+            flatten(parse_previous_assignment(&java_metadata)),
+        )]);
+        let all = parts(&[
+            (0, "t1"),
+            (1, "t1"),
+            (2, "t1"),
+            (3, "t1"),
+            (4, "t2"),
+            (5, "t2"),
+        ]);
+        let assignment = sticky_assign(&["java".to_string()], &all, &previous);
+        assert_eq!(assignment["java"].len(), 6);
+        assert!(assignment["java"].contains(&("t1".to_string(), 0)));
+        assert!(assignment["java"].contains(&("t1".to_string(), 2)));
     }
 
     #[test]
