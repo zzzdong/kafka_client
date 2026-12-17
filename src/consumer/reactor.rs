@@ -86,7 +86,9 @@ pub(crate) fn spawn_consumer_task(
             config,
             fetch_params,
             offsets: HashMap::new(),
-            consumed_offsets: HashMap::new(),
+            delivered_offsets: HashMap::new(),
+            fetch_generation: 0,
+            fetch_backoff_until: None,
             next_in_line_records: HashMap::new(),
             pending_fetches: HashSet::new(),
             assigned_partitions: HashMap::new(),
@@ -108,6 +110,7 @@ pub(crate) fn spawn_consumer_task(
             metadata_refresh_interval: Duration::from_secs(1),
             pending_subscribe_reply: None,
             pending_subscribe_deadline: None,
+            shutdown_ack: None,
         };
         orch.run().await;
     });
@@ -181,6 +184,7 @@ fn spawn_broker_fetch_task(
                                 partition: pr.partition_index,
                                 error_code: pr.error_code,
                                 records: pr.records,
+                                generation: task.generation,
                             });
                         }
                     }
@@ -194,6 +198,7 @@ fn spawn_broker_fetch_task(
                             partition: *partition,
                             error_code: -1,
                             records: None,
+                            generation: task.generation,
                         });
                     }
                 }
@@ -214,11 +219,19 @@ struct ConsumerOrchestrator {
 
     // Offset tracking
     offsets: HashMap<String, HashMap<i32, i64>>,
-    consumed_offsets: HashMap<String, HashMap<i32, i64>>,
+    /// Positions of records actually returned to the caller. This is the only
+    /// source for offset commits; the prefetch position above may be far ahead.
+    delivered_offsets: HashMap<String, HashMap<i32, i64>>,
 
     // Fetch pipeline
     next_in_line_records: HashMap<(String, i32), RecordBatchCursor>,
     pending_fetches: HashSet<(String, i32)>,
+    /// Bumped on seek/rebalance/unsubscribe; fetch responses from an older
+    /// generation are discarded so they cannot overwrite newer state.
+    fetch_generation: u64,
+    /// After a failed fetch, wait until this instant before issuing another
+    /// request, so persistent broker errors do not spin the event loop.
+    fetch_backoff_until: Option<tokio::time::Instant>,
 
     // Partition assignment
     assigned_partitions: HashMap<String, Vec<i32>>,
@@ -258,6 +271,8 @@ struct ConsumerOrchestrator {
     /// coordinator that never assigns partitions cannot block the caller
     /// forever.
     pending_subscribe_deadline: Option<tokio::time::Instant>,
+    /// Resolved after clean shutdown (final commit + leave group) completes.
+    shutdown_ack: Option<oneshot::Sender<()>>,
 }
 
 impl ConsumerOrchestrator {
@@ -268,6 +283,11 @@ impl ConsumerOrchestrator {
     async fn run(&mut self) {
         let mut commit_interval = interval(self.config.auto_commit_interval);
         commit_interval.reset();
+        // Drives fetch recovery when partitions are temporarily unavailable
+        // (no leader yet, offsets not initialized, metadata still stale). The
+        // event loop otherwise has no input that would retry a fetch.
+        let mut retry_interval = interval(Duration::from_millis(500));
+        retry_interval.reset();
 
         loop {
             if self.shutdown {
@@ -298,6 +318,9 @@ impl ConsumerOrchestrator {
                         warn!("Auto commit failed: {}", e);
                     }
                 }
+                _ = retry_interval.tick(), if self.consumer_ready => {
+                    self.retry_fetches().await;
+                }
                 _ = Self::subscribe_deadline(self.pending_subscribe_deadline),
                     if self.pending_subscribe_deadline.is_some() =>
                 {
@@ -316,16 +339,27 @@ impl ConsumerOrchestrator {
             let _ = reply.send(Err(KafkaError::ConnectionClosed));
         }
         self.pending_subscribe_deadline = None;
-        // 2. Send leave group if active
+        // 2. Commit delivered positions before leaving the group (only when
+        // auto-commit owns offset management).
+        if self.mode == ConsumerMode::Group
+            && self.config.auto_commit
+            && let Err(e) = self.do_commit().await
+        {
+            warn!("Final commit during shutdown failed: {}", e);
+        }
+        // 3. Send leave group if active
         if self.group_active {
             let _ = self.send_leave_group().await;
         }
-        // 3. Shutdown GroupCoordinator
+        // 4. Shutdown GroupCoordinator
         if let Some(gc) = self.group_coordinator.take() {
             gc.shutdown().await;
         }
-        // 4. fetch_task_tx dropped → FetchManager shuts down naturally
+        // 5. fetch_task_tx dropped → FetchManager shuts down naturally
         debug!("ConsumerOrchestrator shut down");
+        if let Some(done) = self.shutdown_ack.take() {
+            let _ = done.send(());
+        }
     }
 
     // ==================================================================
@@ -336,6 +370,10 @@ impl ConsumerOrchestrator {
         match cmd {
             ConsumerCommand::Subscribe { topics, reply } => {
                 self.subscribed_topics = topics.clone();
+                // Invalidate any in-flight fetch from a previous subscription.
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
+                self.next_in_line_records.clear();
+                self.pending_fetches.clear();
                 match self.mode {
                     ConsumerMode::Direct => {
                         self.assign_all_partitions(&topics).await;
@@ -376,6 +414,8 @@ impl ConsumerOrchestrator {
                 partitions,
                 reply,
             } => {
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
+                self.pending_fetches.clear();
                 self.assigned_partitions
                     .entry(topic.clone())
                     .or_default()
@@ -397,14 +437,17 @@ impl ConsumerOrchestrator {
                     .entry(topic.clone())
                     .or_default()
                     .insert(partition, offset);
-                self.consumed_offsets
+                self.delivered_offsets
                     .entry(topic.clone())
                     .or_default()
                     .insert(partition, offset);
-                // Clear cached data and pending fetch — force re-fetch
+                // Invalidate in-flight fetches from before the seek; responses
+                // still in flight must not overwrite the new position.
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
+                self.pending_fetches.clear();
+                // Clear cached data and force a re-fetch.
                 let key = (topic, partition);
                 self.next_in_line_records.remove(&key);
-                self.pending_fetches.remove(&key);
                 if self.consumer_ready {
                     self.try_send_fetches().await;
                 }
@@ -433,7 +476,7 @@ impl ConsumerOrchestrator {
                     .entry(topic.clone())
                     .or_default()
                     .insert(partition, offset);
-                self.consumed_offsets
+                self.delivered_offsets
                     .entry(topic)
                     .or_default()
                     .insert(partition, offset);
@@ -458,6 +501,8 @@ impl ConsumerOrchestrator {
                 self.assigned_partitions.clear();
                 self.next_in_line_records.clear();
                 self.pending_fetches.clear();
+                self.delivered_offsets.clear();
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
                 let _ = reply.send(r);
             }
             ConsumerCommand::GetAssignment { reply } => {
@@ -484,14 +529,25 @@ impl ConsumerOrchestrator {
                 self.next_in_line_records.clear();
                 self.pending_fetches.clear();
                 self.offsets.clear();
-                self.consumed_offsets.clear();
+                self.delivered_offsets.clear();
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
                 let _ = reply.send(Ok(()));
             }
             ConsumerCommand::StartPolling => {
                 self.consumer_ready = true;
                 self.try_send_fetches().await;
             }
-            ConsumerCommand::Shutdown => {
+            ConsumerCommand::MarkDelivered { offsets } => {
+                for (topic, partitions) in offsets {
+                    let delivered = self.delivered_offsets.entry(topic.clone()).or_default();
+                    for (partition, offset) in partitions {
+                        let committed = delivered.entry(partition).or_insert(offset);
+                        *committed = (*committed).max(offset);
+                    }
+                }
+            }
+            ConsumerCommand::Shutdown { done } => {
+                self.shutdown_ack = done;
                 self.shutdown = true;
             }
         }
@@ -527,7 +583,7 @@ impl ConsumerOrchestrator {
                         false
                     }
                 });
-                self.consumed_offsets.retain(|topic, parts| {
+                self.delivered_offsets.retain(|topic, parts| {
                     if let Some(ps) = assigned.get(topic) {
                         parts.retain(|p, _| ps.contains(p));
                         !parts.is_empty()
@@ -547,6 +603,10 @@ impl ConsumerOrchestrator {
                         .map(|ps| ps.contains(partition))
                         .unwrap_or(false)
                 });
+                // Response frames sent before this assignment belong to the
+                // previous generation and must not be applied.
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
+                self.pending_fetches.clear();
 
                 // Initialize offsets for newly assigned partitions
                 let init_result = self.init_offsets_for_group().await;
@@ -567,8 +627,7 @@ impl ConsumerOrchestrator {
                 }
             }
             GroupEvent::RebalanceRequired => {
-                // Commit offsets before rebalancing to avoid duplicate
-                // consumption in enable_at_least_once mode.
+                // Commit delivered positions before rebalancing.
                 if let Err(e) = self.do_commit().await {
                     warn!("Failed to commit offsets before rebalance: {}", e);
                 }
@@ -578,6 +637,7 @@ impl ConsumerOrchestrator {
                 self.group_active = false;
                 self.next_in_line_records.clear();
                 self.pending_fetches.clear();
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
                 self.assigned_partitions.clear();
                 self.coordinator = None;
                 // Re-trigger join via GroupCoordinator
@@ -591,6 +651,10 @@ impl ConsumerOrchestrator {
             }
             GroupEvent::FatalError(e) => {
                 warn!("Group fatal error: {}", e);
+                // Abandon in-flight work, then try to re-establish the group
+                // session instead of going silent until the caller notices.
+                let previous_assignment = self.assigned_partitions.clone();
+                let topics = self.subscribed_topics.clone();
                 self.group_active = false;
                 self.coordinator = None;
                 self.group_member_id.clear();
@@ -598,10 +662,17 @@ impl ConsumerOrchestrator {
                 self.assigned_partitions.clear();
                 self.next_in_line_records.clear();
                 self.pending_fetches.clear();
+                self.fetch_generation = self.fetch_generation.wrapping_add(1);
                 if let Some(reply) = self.pending_subscribe_reply.take() {
                     let _ = reply.send(Err(e.clone()));
                 }
                 self.pending_subscribe_deadline = None;
+                if let Some(ref gc) = self.group_coordinator {
+                    let _ = gc.cmd_tx.send(GroupCommand::Join {
+                        topics,
+                        previous_assignment,
+                    });
+                }
             }
         }
     }
@@ -662,7 +733,7 @@ impl ConsumerOrchestrator {
                         .entry(topic.clone())
                         .or_default()
                         .insert(partition, off);
-                    self.consumed_offsets
+                    self.delivered_offsets
                         .entry(topic)
                         .or_default()
                         .insert(partition, off);
@@ -736,7 +807,7 @@ impl ConsumerOrchestrator {
                     .entry(topic.clone())
                     .or_default()
                     .insert(*partition, off);
-                self.consumed_offsets
+                self.delivered_offsets
                     .entry(topic.clone())
                     .or_default()
                     .insert(*partition, off);
@@ -847,6 +918,12 @@ impl ConsumerOrchestrator {
     }
 
     async fn try_send_fetches(&mut self) -> bool {
+        if let Some(until) = self.fetch_backoff_until {
+            if tokio::time::Instant::now() < until {
+                return false;
+            }
+            self.fetch_backoff_until = None;
+        }
         if self.cluster.metadata().is_expired().await {
             let _ = self.refresh_metadata_debounced().await;
         }
@@ -871,6 +948,7 @@ impl ConsumerOrchestrator {
             }
         }
 
+        let mut sent_any = false;
         for (broker_addr, partitions) in by_broker {
             match self
                 .build_fetch_request(&partitions, &self.fetch_params)
@@ -883,11 +961,13 @@ impl ConsumerOrchestrator {
                         broker_addr,
                         request,
                         partitions: partitions_info.clone(),
+                        generation: self.fetch_generation,
                     };
                     if self.fetch_task_tx.send(task).is_ok() {
                         for (topic, partition) in partitions_info {
                             self.pending_fetches.insert((topic, partition));
                         }
+                        sent_any = true;
                     }
                 }
                 Err(e) => {
@@ -895,7 +975,52 @@ impl ConsumerOrchestrator {
                 }
             }
         }
-        true
+        sent_any
+    }
+
+    /// Periodic recovery for partitions that cannot currently be fetched
+    /// (missing leader, topic not created yet, offsets not initialized).
+    ///
+    /// Without this, the orchestrator has no future that would retry: a
+    /// consumer subscribed before its topic/leader existed would hang in
+    /// `poll()` forever.
+    async fn retry_fetches(&mut self) {
+        if self
+            .fetch_backoff_until
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+        {
+            return;
+        }
+        if self.mode == ConsumerMode::Direct
+            && self.assigned_partitions.is_empty()
+            && !self.subscribed_topics.is_empty()
+        {
+            let topics = self.subscribed_topics.clone();
+            self.assign_all_partitions(&topics).await;
+        }
+
+        let sent = self.try_send_fetches().await;
+        if sent || !self.pending_fetches.is_empty() || !self.next_in_line_records.is_empty() {
+            return;
+        }
+        if self.assigned_partitions.is_empty() {
+            return;
+        }
+
+        // Nothing is in flight and there is nothing buffered: metadata is
+        // likely stale or a partition's position could not be initialized.
+        let _ = self.refresh_metadata_debounced().await;
+        match self.mode {
+            ConsumerMode::Direct => self.init_offsets_for_assignment().await,
+            ConsumerMode::Group => {
+                if self.coordinator.is_some()
+                    && let Err(e) = self.init_offsets_for_group().await
+                {
+                    debug!("Retry offset initialization failed: {}", e);
+                }
+            }
+        }
+        let _ = self.try_send_fetches().await;
     }
 
     // ==================================================================
@@ -922,6 +1047,13 @@ impl ConsumerOrchestrator {
         }
 
         let tp = (result.topic.clone(), result.partition);
+        if result.generation != self.fetch_generation {
+            debug!(
+                "Discarding stale fetch result (generation {} != {}) for {}/{}",
+                result.generation, self.fetch_generation, result.topic, result.partition
+            );
+            return;
+        }
         self.pending_fetches.remove(&tp);
 
         // A fetch result may arrive for a partition that was reassigned away
@@ -946,7 +1078,14 @@ impl ConsumerOrchestrator {
                 if let Some(batch) = result.records
                     && !batch.records.is_empty()
                 {
-                    let next_offset = batch.base_offset + batch.last_offset_delta as i64 + 1;
+                    let fetch_offset = self
+                        .offsets
+                        .get(&result.topic)
+                        .and_then(|m| m.get(&result.partition))
+                        .copied()
+                        .unwrap_or(batch.base_offset);
+                    let next_offset =
+                        (batch.base_offset + batch.last_offset_delta as i64 + 1).max(fetch_offset);
                     if batch.is_control_batch() {
                         // Transaction markers (abort/commit) occupy offsets
                         // but carry no user data — advance the fetch position
@@ -960,8 +1099,12 @@ impl ConsumerOrchestrator {
                             .or_default()
                             .insert(result.partition, next_offset);
                     } else {
-                        let cursor =
-                            RecordBatchCursor::new(result.topic.clone(), result.partition, batch);
+                        let cursor = RecordBatchCursor::new(
+                            result.topic.clone(),
+                            result.partition,
+                            batch,
+                            fetch_offset,
+                        );
                         self.next_in_line_records.insert(tp, cursor);
                         self.offsets
                             .entry(result.topic.clone())
@@ -983,6 +1126,7 @@ impl ConsumerOrchestrator {
                             "auto_offset_reset=None but OFFSET_OUT_OF_RANGE for {}/{}. Keeping current offset.",
                             result.topic, result.partition
                         );
+                        self.backoff_fetch();
                         return;
                     }
                 };
@@ -997,7 +1141,7 @@ impl ConsumerOrchestrator {
                         .entry(result.topic.clone())
                         .or_default()
                         .insert(result.partition, new_offset);
-                    self.consumed_offsets
+                    self.delivered_offsets
                         .entry(result.topic.clone())
                         .or_default()
                         .insert(result.partition, new_offset);
@@ -1008,9 +1152,11 @@ impl ConsumerOrchestrator {
                     "REBALANCE_IN_PROGRESS from fetch for {}/{}",
                     result.topic, result.partition
                 );
+                self.backoff_fetch();
             }
             code if code.code() == -1 => {
                 debug!("Network error for {}/{}", result.topic, result.partition);
+                self.backoff_fetch();
             }
             KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION
             | KafkaErrorCode::LEADER_NOT_AVAILABLE
@@ -1025,14 +1171,21 @@ impl ConsumerOrchestrator {
                     result.error_code, result.topic, result.partition
                 );
                 let _ = self.refresh_metadata_debounced().await;
+                self.backoff_fetch();
             }
             code => {
                 warn!(
                     "Fetch error for {}/{}: {}",
                     result.topic, result.partition, code
                 );
+                self.backoff_fetch();
             }
         }
+    }
+
+    /// Delay the next fetch after a broker error to avoid a hot retry loop.
+    fn backoff_fetch(&mut self) {
+        self.fetch_backoff_until = Some(tokio::time::Instant::now() + Duration::from_millis(500));
     }
 
     // ==================================================================
@@ -1084,15 +1237,6 @@ impl ConsumerOrchestrator {
                 return;
             }
 
-            if self.config.enable_at_least_once {
-                for record in &records {
-                    self.consumed_offsets
-                        .entry(record.topic.clone())
-                        .or_default()
-                        .insert(record.partition, record.offset + 1);
-                }
-            }
-
             let _ = self.record_tx.send(records).await;
 
             if has_exhausted {
@@ -1111,11 +1255,10 @@ impl ConsumerOrchestrator {
         if self.config.group_id.is_none() {
             return Ok(());
         }
-        let commit_offsets = if self.config.enable_at_least_once {
-            &self.consumed_offsets
-        } else {
-            &self.offsets
-        };
+        // Commit only positions that were actually handed to the caller.
+        // Committing `self.offsets` here would publish prefetched records
+        // that may never be delivered (e.g. if the process exits).
+        let commit_offsets = &self.delivered_offsets;
         if commit_offsets.is_empty() {
             return Ok(());
         }

@@ -1,5 +1,37 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Transactions / EOS**: flush buffered records before `commit_transaction`;
+  discard them (and fail pending senders) on `abort_transaction`; set the
+  `TRANSACTIONAL` batch attribute bit; send `AddOffsetsToTxn` before
+  `TxnOffsetCommit`; reset per-partition sequences when KIP-890 `EndTxn`
+  returns a new producer epoch.
+- **`acks=0`**: writes are now fire-and-forget (no response is awaited) and
+  return `offset = -1`; previously every send waited for the full request
+  timeout.
+- **Producer retries**: transport errors (`Io`, `ConnectionClosed`,
+  `RequestTimeout`, correlation mismatches) are retried like retriable broker
+  codes instead of failing the record immediately.
+- **Consumer offset commits**: auto-commit and close-time commit now use the
+  position of records actually delivered to the caller, never the prefetch
+  position; `close()` waits for the final commit. `enable_at_least_once` is a
+  deprecated no-op (behavior is now always delivered-position based).
+- **Consumer recovery**: a fetch retry timer recovers from missing
+  leaders/offsets and late-created topics (no more `poll()` hanging forever);
+  failed fetches back off instead of spinning; `seek()`/rebalance discard
+  in-flight responses from the previous generation; batches are filtered
+  against the requested fetch offset to avoid mid-batch replays.
+- **Consumer groups**: rebalances keep `member_id`/generation (no ghost
+  members); fatal group errors trigger an automatic rejoin.
+- **Producer batches**: per-record reply channels are aligned 1:1 with records
+  when `send()` and `send_batch()` target the same partition; `linger = 0` no
+  longer panics the producer task.
+- **MSRV/CI/docs**: CI MSRV check and README now target Rust 1.100; README
+  version/example snippets updated.
+
 ## [0.8.0] - 2026-08-09
 
 > Additive release: no existing API changed or was removed. The version bump to

@@ -47,6 +47,13 @@ enum Command {
         correlation_id: i32,
         response_tx: oneshot::Sender<Result<Bytes>>,
     },
+    /// Write a frame and acknowledge only the write, without registering a
+    /// pending response. Used by `acks=0` produces, where the broker never
+    /// sends a response.
+    SendOnly {
+        data: Bytes,
+        done_tx: oneshot::Sender<Result<()>>,
+    },
     Shutdown {
         done_tx: oneshot::Sender<()>,
     },
@@ -208,6 +215,40 @@ impl ConnectionHandle {
             .map_err(|_| KafkaError::ConnectionClosed)?
     }
 
+    /// Send a request without waiting for a broker response.
+    ///
+    /// This is the `acks=0` path: the frame is written (and flushed) through
+    /// the shared reactor, but no `pending` entry is registered, so no
+    /// response is expected and no request timeout applies to the broker.
+    ///
+    /// The returned future resolves once the frame has been handed to the
+    /// socket, or with an I/O error if the write fails.
+    pub async fn send_no_response<Req>(&self, request: &Req) -> Result<()>
+    where
+        Req: Request,
+    {
+        let api_key = request.api_key();
+        let version = self
+            .negotiated
+            .get_version(api_key)
+            .ok_or(KafkaError::UnsupportedApi(api_key))?;
+        let correlation_id = self.next_correlation_id.fetch_add(1, Ordering::SeqCst);
+        let encoded = request.encode_frame(version, correlation_id, self.client_id.clone())?;
+
+        let (done_tx, done_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SendOnly {
+                data: encoded,
+                done_tx,
+            })
+            .map_err(|_| KafkaError::ConnectionClosed)?;
+
+        tokio::time::timeout(self.request_timeout, done_rx)
+            .await
+            .map_err(|_| KafkaError::RequestTimeout)?
+            .map_err(|_| KafkaError::ConnectionClosed)?
+    }
+
     /// Send a request built from a **structured header + raw body** and return
     /// the structured response header + raw response body.
     ///
@@ -348,6 +389,18 @@ impl ConnectionReactor {
                             self.fail_pending(KafkaError::ConnectionClosed);
                             let _ = done_tx.send(());
                             return;
+                        }
+                        Some(Command::SendOnly { data, done_tx }) => {
+                            match self.framed.send_frame(data).await {
+                                Ok(()) => {
+                                    let _ = done_tx.send(Ok(()));
+                                }
+                                Err(e) => {
+                                    let _ = done_tx.send(Err(e.clone()));
+                                    self.fail_pending(KafkaError::ConnectionClosed);
+                                    return;
+                                }
+                            }
                         }
                         None => {
                             // All senders dropped — exit

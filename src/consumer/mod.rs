@@ -28,7 +28,7 @@ pub use config::{AutoOffsetReset, ConsumerConfig, PartitionAssignmentStrategy};
 pub use handles::{GroupHandle, OffsetHandle};
 pub use types::ConsumerRecord;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -53,19 +53,44 @@ pub struct ConsumerStream {
 impl ConsumerStream {
     /// Receive the next record.
     pub async fn recv(&mut self) -> Option<ConsumerRecord> {
-        if let Some(record) = self.buffer.pop_front() {
-            return Some(record);
+        loop {
+            if let Some(record) = self.buffer.pop_front() {
+                mark_delivered(&self.cmd_tx, std::slice::from_ref(&record));
+                return Some(record);
+            }
+            let batch = self.rx.recv().await?;
+            self.buffer.extend(batch);
         }
-        let batch = self.rx.recv().await?;
-        self.buffer.extend(batch);
-        self.buffer.pop_front()
     }
 }
 
 impl Drop for ConsumerStream {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(types::ConsumerCommand::Shutdown);
+        let _ = self
+            .cmd_tx
+            .send(types::ConsumerCommand::Shutdown { done: None });
     }
+}
+
+/// Publish the positions of records that have been handed to the caller.
+///
+/// The background task commits only these positions, so records that are
+/// merely prefetched (and could be lost on a crash) are never committed.
+fn mark_delivered(
+    cmd_tx: &mpsc::UnboundedSender<types::ConsumerCommand>,
+    records: &[ConsumerRecord],
+) {
+    if records.is_empty() {
+        return;
+    }
+    let mut offsets: HashMap<String, HashMap<i32, i64>> = HashMap::new();
+    for record in records {
+        let partition_offsets = offsets.entry(record.topic.clone()).or_default();
+        let next = record.offset + 1;
+        let entry = partition_offsets.entry(record.partition).or_insert(next);
+        *entry = (*entry).max(next);
+    }
+    let _ = cmd_tx.send(types::ConsumerCommand::MarkDelivered { offsets });
 }
 
 // ===========================================================================
@@ -200,6 +225,7 @@ impl Consumer {
         while let Ok(batch) = self.record_rx.try_recv() {
             records.extend(batch);
         }
+        mark_delivered(&self.cmd_tx, &records);
         Ok(records)
     }
 
@@ -220,6 +246,7 @@ impl Consumer {
             records.extend(batch);
         }
         if !records.is_empty() {
+            mark_delivered(&self.cmd_tx, &records);
             return Ok(records);
         }
         match tokio::time::timeout(timeout, self.record_rx.recv()).await {
@@ -228,6 +255,7 @@ impl Consumer {
                 while let Ok(batch) = self.record_rx.try_recv() {
                     records.extend(batch);
                 }
+                mark_delivered(&self.cmd_tx, &records);
                 Ok(records)
             }
             Ok(None) => Err(crate::error::KafkaError::ConnectionClosed),
@@ -251,12 +279,17 @@ impl Consumer {
         while let Ok(batch) = self.record_rx.try_recv() {
             records.extend(batch);
         }
+        mark_delivered(&self.cmd_tx, &records);
         Ok(records)
     }
 
     /// Close the consumer, shutting down the background task.
     pub async fn close(&self) -> Result<()> {
-        let _ = self.cmd_tx.send(types::ConsumerCommand::Shutdown);
+        let (done_tx, done_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(types::ConsumerCommand::Shutdown {
+            done: Some(done_tx),
+        });
+        let _ = done_rx.await;
         Ok(())
     }
 

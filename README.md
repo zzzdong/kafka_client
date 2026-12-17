@@ -24,7 +24,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kafka_client = "0.5"
+kafka_client = "0.8"
 ```
 
 ## Quick Start
@@ -34,7 +34,7 @@ kafka_client = "0.5"
 ```rust
 use kafka_client::Client;
 
-let client = Client::builder(vec!["127.0.0.1:9092".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .with_client_id("my-app")
     .build()
     .await?;
@@ -50,7 +50,7 @@ println!("Discovered {} brokers", brokers.len());
 use kafka_client::{Client, ProducerConfig, ProducerRecord};
 use bytes::Bytes;
 
-let client = Client::builder(vec!["127.0.0.1:9092".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .build()
     .await?;
 
@@ -76,7 +76,7 @@ producer.flush().await?;
 ```rust
 use kafka_client::{Client, ConsumerConfig};
 
-let client = Client::builder(vec!["127.0.0.1:9092".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .build()
     .await?;
 
@@ -103,7 +103,7 @@ for record in records {
 ```rust
 use kafka_client::{Client, admin::NewTopic};
 
-let client = Client::builder(vec!["127.0.0.1:9092".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .build()
     .await?;
 let admin = client.admin();
@@ -126,13 +126,13 @@ println!("{} brokers, controller: {:?}", info.brokers.len(), info.controller_id)
 use kafka_client::{Client, SaslMechanismType};
 
 // PLAIN authentication
-let client = Client::builder(vec!["127.0.0.1:9092".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .with_sasl(SaslMechanismType::Plain, "username", "password")
     .build()
     .await?;
 
 // SCRAM-SHA-256 authentication
-let client = Client::builder(vec!["127.0.0.1:9092".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9092".to_string()])
     .with_sasl(SaslMechanismType::ScramSha256, "username", "password")
     .build()
     .await?;
@@ -147,7 +147,7 @@ Uses a pure Rust Kerberos implementation — no system `libkrb5` needed.
 ```rust
 use kafka_client::{Client, KerberosCredentials};
 
-let client = Client::builder(vec!["127.0.0.1:9096".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9096".to_string()])
     .with_kerberos(
         KerberosCredentials::new("client@EXAMPLE.COM")
             .with_keytab("/path/to/client.keytab")
@@ -172,13 +172,13 @@ let tls = TlsConfig {
 };
 
 // TLS only
-let client = Client::builder(vec!["127.0.0.1:9093".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9093".to_string()])
     .with_tls_config(tls)
     .build()
     .await?;
 
 // TLS + SASL
-let client = Client::builder(vec!["127.0.0.1:9093".parse()?])
+let client = Client::builder(vec!["127.0.0.1:9093".to_string()])
     .with_sasl_tls(tls, SaslMechanismType::ScramSha256, "username", "password")
     .build()
     .await?;
@@ -198,7 +198,7 @@ The library uses a layered architecture for clean separation of concerns:
 │   MetadataCache)  [crate-internal]      │
 ├─────────────────────────────────────────┤
 │         Connection Layer                │
-│  (Connection, ConnectionPool)           │
+│  (ConnectionHandle, reactor)            │
 ├─────────────────────────────────────────┤
 │         Protocol Layer                  │
 │  (Wire Codec, Request/Response)         │
@@ -245,7 +245,7 @@ cargo run --example tls_connect
 
 ## Requirements
 
-- Rust 1.92 or later
+- Rust 1.100 or later
 - Kafka 1.0.0 or later (3-broker tests verified on Kafka 4.x)
   - GSSAPI/Kerberos requires **SaslHandshake v1** (Kafka 1.0.0+).
     Pre-1.0.0 "bare TCP" GSSAPI and SaslHandshake v0 are not supported.

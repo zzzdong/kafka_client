@@ -27,8 +27,8 @@ async fn test_producer_acks_zero() {
     let client = build_test_client().await;
     common::create_topic(&client, "tc-acks0", 1).await;
 
-    // acks=0: fire-and-forget.  Broker may not send a response,
-    // so wrap the entire test in a timeout.
+    // acks=0: fire-and-forget. The client must not wait for a broker
+    // response (none is sent), so `send()` returns after the frame is written.
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         // acks=0 is incompatible with the idempotent producer (which forces
         // acks=-1), so disable idempotence explicitly.
@@ -44,6 +44,7 @@ async fn test_producer_acks_zero() {
             let record =
                 ProducerRecord::new("tc-acks0", bytes::Bytes::from(format!("acks0-{}", i)));
             let metadata = producer.send(record).await?;
+            assert_eq!(metadata.offset, -1, "acks=0 has no broker offset");
             println!(
                 "  acks=0 sent: partition={} offset={}",
                 metadata.partition, metadata.offset
@@ -63,11 +64,9 @@ async fn test_producer_acks_zero() {
     })
     .await;
 
-    match result {
-        Ok(Ok(())) => println!("  acks=0 test PASSED"),
-        Ok(Err(e)) => panic!("acks=0 test failed: {}", e),
-        Err(_) => eprintln!("  acks=0 test timed out (broker may not respond to acks=0)"),
-    }
+    result
+        .expect("acks=0 send must not wait for a broker response")
+        .expect("acks=0 produce failed");
 }
 
 #[tokio::test]

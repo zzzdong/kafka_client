@@ -57,14 +57,12 @@ pub struct ConsumerConfig {
     pub heartbeat_interval: Duration,
     /// Partition assignment strategy used during group rebalance.
     pub partition_assignment_strategy: PartitionAssignmentStrategy,
-    /// If true, committed offsets track the last record **delivered to `poll()`**
-    /// rather than the last record **fetched from the broker**.
+    /// **Deprecated / no-op.** Offset commits always track positions of
+    /// records actually returned to the caller (`poll()` / `ConsumerStream`),
+    /// never the prefetch position, so this flag no longer changes behavior.
     ///
-    /// This provides **at-least-once** delivery semantics: on restart,
-    /// the consumer resumes from the last delivered position, which may
-    /// cause some messages to be re-processed.
-    ///
-    /// Default: `false` (at-most-once, same as before).
+    /// It is kept for source compatibility; existing code that sets it to
+    /// `true` keeps the safer at-least-once-oriented behavior.
     pub enable_at_least_once: bool,
     /// Maximum number of retries for retriable offset commit failures.
     pub retries: i32,
@@ -192,11 +190,8 @@ impl ConsumerConfig {
         self
     }
 
-    /// Enable at-least-once delivery semantics.
-    ///
-    /// When enabled, committed offsets track the last record delivered to
-    /// `poll()` rather than the last record fetched from the broker.
-    /// On restart, the consumer resumes from the last delivered position.
+    /// Retained for source compatibility; commits are always based on the
+    /// positions delivered to `poll()` (see [`Self::enable_at_least_once`]).
     pub fn with_at_least_once(mut self) -> Self {
         self.enable_at_least_once = true;
         self

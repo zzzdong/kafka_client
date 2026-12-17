@@ -1,0 +1,140 @@
+# 2026-12-17 全量审查：架构与实现
+
+## 元信息
+
+| 项 | 值 |
+|---|---|
+| 审查日期 | 2026-12-17 |
+| 基线提交 | `a9d69db`（`fix: resolve compiler and clippy warnings`，包含 v0.8.0、MSRV 1.100、依赖升级） |
+| 审查对象 | `src/`（约 1.1 万行）、`krb5-gss`（约 5 千行）、`kafka-client-protocol*` |
+| 规模 | 264 个 Rust 文件 / 30,636 行 / 26,297 行代码（tokei） |
+| 方法 | 核心路径通读 + 生产者/消费者/协议/安全四组并行深审 + 逐条回源码核对 + 构建与测试实测 |
+| 是否改动代码 | 否（只读审查） |
+
+## 结论
+
+**架构分层清晰、工程化基线良好，但实现距"生产可用的 Kafka 客户端"仍有明显差距。**
+基础 PLAINTEXT/SASL/TLS 的 produce/consume 主路径可用；事务（EOS）路径不可用；
+消费者位点提交、seek/rebalance、失败恢复不符合 Kafka 语义；协议与认证层存在可被
+对端输入触发的 panic/OOM 面。
+
+### 评分（主观，供排期参考）
+
+| 维度 | 评价 | 说明 |
+|---|---|---|
+| 架构分层 | **A-** | 四层边界清楚，escape hatch 设计成熟 |
+| 连接/传输层 | **B+** | reactor 多路复用干净；重连/超时策略偏弱 |
+| 协议层 | **B-** | 主路径正确；tagged/default/旧版可空字段有缺陷；输入校验不足 |
+| 生产者 | **C** | 基础发送可用；EOS、acks=0、网络重试不正确 |
+| 消费者 | **C** | 能消费；提交位点、seek、rebalance、失败恢复语义错误 |
+| 安全 | **B-** | 证书校验不可绕过、AP-REP 严格互认；PLAIN 可明文、凭据无 zeroize、panic 面 |
+| 干净度 | **B** | 0 warning、fmt/clippy 干净；大文件、死代码、文档漂移 |
+
+### 实测结果
+
+| 命令 | 结果 |
+|---|---|
+| `cargo check --workspace --all-targets` | 通过，0 warning |
+| `cargo clippy --workspace --all-targets` | 通过，0 warning |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo test --workspace` | 通过（kafka_client 68、krb5-gss 95，含 doctest） |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` | **失败**（intra-doc link 错误，见 Q-05） |
+
+> 集成测试默认不运行（`#![cfg(feature = "integration_tests")]`），需要 Kafka + Docker。
+
+## 文档索引
+
+| 文件 | 内容 |
+|---|---|
+| [01-architecture.md](01-architecture.md) | 分层、连接层、元数据/管理端架构评价 |
+| [02-correctness.md](02-correctness.md) | C-01 ~ C-12：事务、acks、重试、消费者位点等 P0 |
+| [03-robustness-security.md](03-robustness-security.md) | R / P 系列：panic/OOM 面、认证与密钥处理、协议实现缺陷 |
+| [04-design-cleanliness.md](04-design-cleanliness.md) | D / Q 系列：语义差距、API 设计、死代码与文档 |
+| [05-remediation-plan.md](05-remediation-plan.md) | 修复顺序、验收标准、测试建议 |
+
+## 问题总览
+
+| ID | 严重级别 | 标题 | 置信度 | 状态 |
+|---|---|---|---|---|
+| C-01 | P0 | commit/abort 前不 flush 缓冲 | 已确认 | Fixed |
+| C-02 | P0 | 事务批次未设置 TRANSACTIONAL 属性位 | 已确认 | Fixed |
+| C-03 | P0 | TxnOffsetCommit 前缺 AddOffsetsToTxn | 已确认 | Fixed |
+| C-04 | P0 | `acks=0` 暴露但不可用 | 已确认 | Fixed |
+| C-05 | P0 | 生产者不重试网络类错误 | 已确认 | Fixed |
+| C-06 | P0 | 消费者提交位点领先于交付，close 不提交 | 已确认 | Fixed |
+| C-07 | P0 | seek/rebalance 被旧 fetch 响应覆盖 | 已确认 | Fixed |
+| C-08 | P0 | 无 leader/offset 时 poll 永久阻塞 | 已确认 | Fixed |
+| C-09 | P0 | rebalance 清空 member_id，FatalError 不恢复 | 已确认 | Fixed |
+| C-10 | P0 | CI/README 的 MSRV 与版本已过期（会直接红） | 已确认 | Fixed |
+| C-11 | P1 | SendBatch 失败不可观测，pending 与 records 可错位 | 已确认 | 部分修复（对齐） |
+| C-12 | P1 | `with_linger(0)` 使后台任务 panic | 已确认 | Fixed |
+| R-01 | P1 | 协议解码多处无边界检查，可 panic | 已确认 | Open |
+| R-02 | P1 | record batch 解压炸弹 + `Vec::with_capacity` OOM | 已确认 | Open |
+| R-03 | P1 | GSS_WRAP 的 EC 可越界切片且非常量时间比较 | 已确认 | Open |
+| R-04 | P1 | keytab 多 enctype 时按错误长度解密可 panic | 部分确认 | Open |
+| R-05 | P1 | KDC 连接与读写无超时 | 已确认 | Open |
+| R-06 | P1 | SASL PLAIN 允许明文传输，无门禁 | 已确认 | Open |
+| R-07 | P1 | 凭据/密钥 Debug 泄漏，缺少 zeroize | 已确认 | Open |
+| R-08 | P1 | TLS 忽略 native certs 错误；mTLS 半配置静默降级 | 已确认 | Open |
+| R-09 | P1 | Kerberos 未校验 AS-REP/TGS-REP nonce 与 sname | 已确认 | Open |
+| R-10 | P1 | SCRAM 迭代次数无上限，无 channel binding | 已确认 | Open |
+| P-01 | P1 | derive 的 tagged field 编码生成坏帧 | 已确认（潜伏） | Open |
+| P-02 | P1 | `default = ...` 属性整体失效 | 已确认 | Open |
+| P-03 | P1 | 旧版可空 String/Bytes 误按 i32 判定 | 已确认（旧 broker） | Open |
+| P-04 | P2 | `Option<T>` 的 size/decode 编解码不对称 | 部分确认（潜伏） | Open |
+| P-05 | P2 | `with_compression` 无编码实现；Snappy framing 疑不兼容 | 部分确认 | Open |
+
+设计与干净度问题（D / Q 系列）见 [04-design-cleanliness.md](04-design-cleanliness.md)。
+
+## 与后续审查的关系
+
+- 后续复审以本批次的问题 ID 为追踪单位；修复后在对应批次文档中标注
+  `Fixed by <commit>`，本文件状态同步更新。
+- 基线提交之后的改动（含本次审查后的修复）不在本报告结论覆盖范围内。
+
+
+## P0 修复记录（2026-12-17，working tree）
+
+C-01 ~ C-10 已在基线提交之后修复；C-11 的 pending/records 对齐与 C-12 一并处理。
+尚未提交（commit hash 待补）。
+
+### 代码改动
+
+| 问题 | 修复要点 |
+|---|---|
+| C-01 | commit 前强制 `flush_buffer()`；abort 前 `discard_buffer()` 并失败未发送的 pending |
+| C-02 | 事务 batch 置 `attributes |= TRANSACTIONAL`，且仅在 `InTransaction` 时设置 |
+| C-03 | 新增 `AddOffsetsToTxn`（含 coordinator 重定位与重试），之后再发 TxnOffsetCommit |
+| C-04 | 连接层新增 `send_no_response`，集群层新增 no-response 路由；acks=0 走 fire-and-forget，返回 `offset=-1` |
+| C-05 | 统一 `is_retryable_error`（Io / ConnectionClosed / RequestTimeout / CorrelationIdMismatch 等） |
+| C-06 | 新增 `MarkDelivered` 命令与 `delivered_offsets`；commit 只使用已交付位点；close 等待最终 commit |
+| C-07 | 新增 `fetch_generation`，seek/rebalance 时递增并清空 pending；旧响应直接丢弃；cursor 过滤 `< fetch_offset` 的记录 |
+| C-08 | 新增 500ms fetch retry ticker；失败后 backoff；`try_send_fetches` 返回真实发送结果；direct 模式可补建 assignment |
+| C-09 | rebalance 时保留 member_id/generation（只置 Idle）；FatalError 后自动重发 Join |
+| C-10 | CI MSRV 改 1.100；README 版本改 0.8、MSRV 改 1.100、修正示例的 `Vec<String>` 用法 |
+| C-11 | `BufferedEntry.pending` 与 records 1:1 对齐（`Option<Sender>`），修掉 send/send_batch 混用错位 |
+| C-12 | `with_linger(0)` 收敛为 1ms，actor 侧再做一次 `.max(1)` |
+
+另：实测发现 KIP-890 的 EndTxn 会返回递增的 producer epoch；已在 `end_transaction`
+中处理 epoch 变化（清空 per-partition sequence），否则第二个事务会报
+`OUT_OF_ORDER_SEQUENCE_NUMBER`。
+
+### 验证
+
+- `cargo check --workspace --all-targets`：通过
+- `cargo clippy --workspace --all-targets`：0 warning
+- `cargo fmt --all -- --check`：通过
+- `cargo test --workspace`：全部通过（新增 retry/linger/cursor 单测）
+- 本地 Kafka 4.4.0（KRaft，transaction.version=2）实测通过：
+  - 普通 produce/consume、group commit、close 后从已提交位点恢复
+  - seek 到 0 重放
+  - acks=0：3 条记录写入、`offset=-1`、无超时
+  - 事务 commit/abort；`kafka-console-consumer --isolation-level`
+    验证 aborted 记录仅 read_uncommitted 可见（2 committed vs 3 total）
+  - `send_offsets_to_transaction`（AddOffsetsToTxn + TxnOffsetCommit）成功，
+    提交位点经 `fetch_group_offsets` 核对为 2
+  - 订阅时尚不存在的 topic 在 1.5s 后自动恢复消费
+  - 预取 600 条只 poll 200 条后 close，新 consumer 从 200 开始（不是 600）
+- 内网 SASL/PLAIN Kafka（10.2.161.150）用于验证普通 produce/consume 与
+  acks=0；该 broker 的事务 produce 即使使用 Java 官方客户端也会挂起，
+  因此 EOS 验证改在本地 Kafka 完成。

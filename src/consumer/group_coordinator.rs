@@ -469,7 +469,11 @@ impl GroupCoordinator {
                                 debug!("Orchestrator dropped, shutting down GroupCoordinator");
                                 return false;
                             }
-                            self.reset_state();
+                            // Keep member_id/generation: a rebalance is a
+                            // rejoin, not a new member. Clearing the member id
+                            // here makes every rebalance leave a ghost member
+                            // behind until the session times out.
+                            self.state = GroupState::Idle;
                         }
                         KafkaError::IllegalGeneration(_) | KafkaError::UnknownMemberId(_) => {
                             if self.event_tx.send(GroupEvent::FatalError(e)).is_err() {

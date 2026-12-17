@@ -35,6 +35,8 @@ use crate::protocol::{
     PartitionProduceData, ProduceRequest, ProduceResponse, Record, RecordBatch, TopicProduceData,
 };
 use kafka_client_protocol::KafkaErrorCode;
+use kafka_client_protocol::add_offsets_to_txn_request::AddOffsetsToTxnRequest;
+use kafka_client_protocol::add_offsets_to_txn_response::AddOffsetsToTxnResponse;
 use kafka_client_protocol::add_partitions_to_txn_request::{
     AddPartitionsToTxnRequest, AddPartitionsToTxnTopic, AddPartitionsToTxnTransaction,
 };
@@ -55,10 +57,9 @@ use kafka_client_protocol::txn_offset_commit_response::TxnOffsetCommitResponse;
 // ---------------------------------------------------------------------------
 struct BufferedEntry {
     records: Vec<ProducerRecord>,
-    /// Per-record oneshots (in insertion order). Only `send()` creates these;
-    /// `SendBatch` records do not have tracking.
-    pending: Vec<oneshot::Sender<Result<RecordMetadata>>>,
-    estimated_bytes: usize,
+    /// Per-record oneshots, aligned 1:1 with `records`. `send()` stores
+    /// `Some(tx)`; `SendBatch` stores `None`.
+    pending: Vec<Option<oneshot::Sender<Result<RecordMetadata>>>>,
 }
 
 impl BufferedEntry {
@@ -66,7 +67,6 @@ impl BufferedEntry {
         Self {
             records: Vec::new(),
             pending: Vec::new(),
-            estimated_bytes: 0,
         }
     }
 }
@@ -294,7 +294,9 @@ impl ProducerConfig {
     }
 
     pub fn with_linger(mut self, linger_ms: u64) -> Self {
-        self.linger_ms = linger_ms;
+        // `tokio::time::interval` panics on a zero period; treat 0 as
+        // "flush as soon as possible" instead of crashing the actor.
+        self.linger_ms = linger_ms.max(1);
         self
     }
 
@@ -352,13 +354,13 @@ impl Default for ProducerConfig {
 // ===========================================================================
 
 /// A chunk of records for a single partition, ready to send in one
-/// ProduceRequest.  The pending senders correspond 1:1 with the records
-/// (in order) for the Send API; they are empty for the SendBatch API.
+/// ProduceRequest. `pending` is aligned 1:1 with `records`: `Some(tx)` for
+/// records from `send()`, `None` for records from `send_batch()`.
 struct PartitionChunk {
     topic: String,
     partition: i32,
     records: Vec<ProducerRecord>,
-    pending: Vec<oneshot::Sender<Result<RecordMetadata>>>,
+    pending: Vec<Option<oneshot::Sender<Result<RecordMetadata>>>>,
 }
 
 // ===========================================================================
@@ -382,8 +384,6 @@ struct ProducerState {
     buffer: HashMap<(String, i32), BufferedEntry>,
     /// Total buffered bytes (for batch_size check)
     total_buffered_bytes: usize,
-    /// Last buffer flush time
-    last_send: Instant,
     // Idempotent producer state
     producer_id: i64,
     producer_epoch: i16,
@@ -425,11 +425,9 @@ impl ProducerState {
                     .buffer
                     .entry((record.topic.clone(), partition))
                     .or_insert_with(BufferedEntry::new);
-                let estimated =
+                self.total_buffered_bytes +=
                     record.value.len() + record.key.as_ref().map(|k| k.len()).unwrap_or(0) + 64;
-                self.total_buffered_bytes += estimated;
-                entry.estimated_bytes += estimated;
-                entry.pending.push(result_tx);
+                entry.pending.push(Some(result_tx));
                 entry.records.push(record);
             }
             Err(e) => {
@@ -452,10 +450,9 @@ impl ProducerState {
                 .buffer
                 .entry((record.topic.clone(), partition))
                 .or_insert_with(BufferedEntry::new);
-            let estimated =
+            self.total_buffered_bytes +=
                 record.value.len() + record.key.as_ref().map(|k| k.len()).unwrap_or(0) + 64;
-            self.total_buffered_bytes += estimated;
-            entry.estimated_bytes += estimated;
+            entry.pending.push(None);
             entry.records.push(record);
         }
         Ok(count)
@@ -582,12 +579,42 @@ impl ProducerState {
 
     /// Commit the current transaction.
     pub(crate) async fn commit_transaction(&mut self) -> Result<()> {
+        if self.txn_state != TxnState::InTransaction {
+            return Err(KafkaError::InvalidTransactionState(
+                "no transaction in progress".into(),
+            ));
+        }
+        // All buffered records must be produced *inside* the transaction
+        // before EndTxn; otherwise they would be flushed after commit with
+        // `transactional_id = None` and escape transaction semantics.
+        self.flush_buffer().await?;
         self.end_transaction(true).await
     }
 
     /// Abort the current transaction.
     pub(crate) async fn abort_transaction(&mut self) -> Result<()> {
+        if self.txn_state != TxnState::InTransaction {
+            return Err(KafkaError::InvalidTransactionState(
+                "no transaction in progress".into(),
+            ));
+        }
+        // Records that were still buffered when abort was called must never
+        // reach the broker; fail their pending senders instead.
+        self.discard_buffer(KafkaError::InvalidTransactionState(
+            "transaction aborted before the records were flushed".into(),
+        ));
         self.end_transaction(false).await
+    }
+
+    /// Drop all buffered records, failing any pending `send()` calls.
+    fn discard_buffer(&mut self, reason: KafkaError) {
+        let buffer = std::mem::take(&mut self.buffer);
+        self.total_buffered_bytes = 0;
+        for (_, entry) in buffer {
+            for tx in entry.pending.into_iter().flatten() {
+                let _ = tx.send(Err(reason.clone()));
+            }
+        }
     }
 
     async fn end_transaction(&mut self, committed: bool) -> Result<()> {
@@ -632,12 +659,20 @@ impl ProducerState {
                     if code.is_ok() {
                         // KIP-890 (EndTxn v5+): the broker may return the
                         // current producer id/epoch — adopt it so a fenced or
-                        // recovered producer keeps working.
+                        // recovered producer keeps working. A bumped epoch
+                        // starts the per-partition sequences at 0 again, so
+                        // the local counters must be reset with it.
+                        let previous_epoch = self.producer_epoch;
+                        let mut epoch_changed = false;
                         if resp.producer_id != -1 && resp.producer_epoch != -1 {
+                            epoch_changed = resp.producer_epoch != previous_epoch;
                             self.producer_id = resp.producer_id;
                             self.producer_epoch = resp.producer_epoch;
                         }
-                        if !committed {
+                        if epoch_changed {
+                            self.sequence_numbers.lock().unwrap().clear();
+                            self.txn_start_sequences.clear();
+                        } else if !committed {
                             // The broker reverts per-partition sequence numbers
                             // for aborted transactions; mirror that locally so
                             // the next transaction restarts from the same
@@ -862,6 +897,75 @@ impl ProducerState {
         Err(last_error.unwrap_or(KafkaError::TransactionError(KafkaErrorCode::from_i16(-1))))
     }
 
+    /// Prepare the transaction for a group's offsets (AddOffsetsToTxn).
+    ///
+    /// Kafka requires this request to the *transaction* coordinator before
+    /// TxnOffsetCommit may be sent to the *group* coordinator.
+    async fn add_offsets_to_txn(&mut self, group_id: &str) -> Result<()> {
+        let txn_id = self.config.transactional_id.clone().unwrap();
+        let mut coordinator = match self.txn_coordinator {
+            Some(addr) => addr,
+            None => {
+                let addr = find_coordinator(&self.cluster, &txn_id, 1).await?;
+                self.txn_coordinator = Some(addr);
+                addr
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(self.config.delivery_timeout_ms);
+        let mut backoff = Duration::from_millis(100);
+        let mut last_error = None;
+        for _attempt in 0..self.config.retries.max(1) {
+            if Instant::now() >= deadline {
+                last_error = Some(KafkaError::TransactionError(KafkaErrorCode::from_i16(-1)));
+                break;
+            }
+            let request = AddOffsetsToTxnRequest {
+                transactional_id: txn_id.clone(),
+                producer_id: self.producer_id,
+                producer_epoch: self.producer_epoch,
+                group_id: group_id.to_string(),
+            };
+            match self
+                .cluster
+                .send_to_broker::<_, AddOffsetsToTxnResponse>(coordinator, &request)
+                .await
+            {
+                Ok(resp) => {
+                    let code = KafkaErrorCode::from_i16(resp.error_code);
+                    if code.is_ok() {
+                        debug!("AddOffsetsToTxn succeeded for group {}", group_id);
+                        return Ok(());
+                    }
+                    let err = KafkaError::TransactionError(code);
+                    if code.is_retriable() {
+                        if code == KafkaErrorCode::NOT_COORDINATOR
+                            && let Ok(addr) = find_coordinator(&self.cluster, &txn_id, 1).await
+                        {
+                            self.txn_coordinator = Some(addr);
+                            coordinator = addr;
+                        }
+                        last_error = Some(err);
+                        tokio::time::sleep(backoff).await;
+                        backoff = backoff.mul_f32(2.0).min(Duration::from_secs(5));
+                        continue;
+                    }
+                    self.handle_fatal_txn_error(code);
+                    return Err(err);
+                }
+                Err(e) => {
+                    last_error = Some(e.clone());
+                    if !is_retryable_error(&e) {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = backoff.mul_f32(2.0).min(Duration::from_secs(5));
+                }
+            }
+        }
+        Err(last_error.unwrap_or(KafkaError::TransactionError(KafkaErrorCode::from_i16(-1))))
+    }
+
     /// Commit consumer offsets as part of the current transaction
     /// (TxnOffsetCommit), the consume-process-produce EOS bridge.
     async fn send_offsets_to_transaction(
@@ -879,8 +983,12 @@ impl ProducerState {
         let txn_id = self.config.transactional_id.clone().unwrap();
         let producer_id = self.producer_id;
         let producer_epoch = self.producer_epoch;
+        // The transaction coordinator must first prepare the group for offsets
+        // (AddOffsetsToTxn); only then may TxnOffsetCommit be sent to the
+        // group coordinator.
+        self.add_offsets_to_txn(group_id).await?;
         // TxnOffsetCommit is handled by the *group* coordinator.
-        let group_coordinator = find_coordinator(&self.cluster, group_id, 0).await?;
+        let mut group_coordinator = find_coordinator(&self.cluster, group_id, 0).await?;
 
         let topics: Vec<TxnOffsetCommitRequestTopic> = offsets
             .into_iter()
@@ -940,6 +1048,12 @@ impl ProducerState {
                         Some(code) => {
                             let err = KafkaError::OffsetCommitError(code);
                             if code.is_retriable() {
+                                if code == KafkaErrorCode::NOT_COORDINATOR
+                                    && let Ok(addr) =
+                                        find_coordinator(&self.cluster, group_id, 0).await
+                                {
+                                    group_coordinator = addr;
+                                }
                                 last_error = Some(err);
                                 tokio::time::sleep(backoff).await;
                                 backoff = backoff.mul_f32(2.0).min(Duration::from_secs(5));
@@ -950,11 +1064,7 @@ impl ProducerState {
                     }
                 }
                 Err(e) => {
-                    let retryable = match &e {
-                        KafkaError::Io(_) | KafkaError::ConnectionClosed => true,
-                        KafkaError::OffsetCommitError(code) => code.is_retriable(),
-                        _ => false,
-                    };
+                    let retryable = is_retryable_error(&e);
                     last_error = Some(e.clone());
                     if !retryable {
                         return Err(e);
@@ -991,8 +1101,6 @@ impl ProducerState {
         debug!("flush_buffer: {} entries", self.buffer.len());
         let buffer = std::mem::take(&mut self.buffer);
         self.total_buffered_bytes = 0;
-        self.last_send = Instant::now();
-
         // Lazy init: send InitProducerIdRequest on first flush when idempotence
         // is enabled. Deferring this to flush time keeps the constructor
         // infallible. Transactional producers are initialized by
@@ -1002,7 +1110,7 @@ impl ProducerState {
             && let Err(err) = self.ensure_producer_id().await
         {
             for (_, entry) in buffer {
-                for tx in entry.pending {
+                for tx in entry.pending.into_iter().flatten() {
                     let _ = tx.send(Err(err.clone()));
                 }
             }
@@ -1055,7 +1163,7 @@ impl ProducerState {
         }
         for ((topic, partition), entry) in pending {
             warn!("No leader for {}/{} after retries", topic, partition);
-            for tx in entry.pending {
+            for tx in entry.pending.into_iter().flatten() {
                 let _ = tx.send(Err(KafkaError::PartitionNotFound(topic.clone(), partition)));
             }
         }
@@ -1069,7 +1177,7 @@ impl ProducerState {
                 .collect();
             if let Err(e) = self.add_partitions_to_txn(&partitions).await {
                 for (_, entry, _) in resolved {
-                    for tx in entry.pending {
+                    for tx in entry.pending.into_iter().flatten() {
                         let _ = tx.send(Err(e.clone()));
                     }
                 }
@@ -1130,7 +1238,8 @@ impl ProducerState {
 
         for ((topic, partition), entry) in entries {
             let mut chunk_records: Vec<ProducerRecord> = Vec::new();
-            let mut chunk_pending: Vec<oneshot::Sender<Result<RecordMetadata>>> = Vec::new();
+            let mut chunk_pending: Vec<Option<oneshot::Sender<Result<RecordMetadata>>>> =
+                Vec::new();
             let mut chunk_bytes: usize = 0;
             let mut pending_iter = entry.pending.into_iter();
 
@@ -1157,9 +1266,7 @@ impl ProducerState {
 
                 chunk_bytes += record_bytes;
                 chunk_records.push(record);
-                if let Some(tx) = pending_iter.next() {
-                    chunk_pending.push(tx);
-                }
+                chunk_pending.push(pending_iter.next().flatten());
             }
 
             if !chunk_records.is_empty() {
@@ -1189,10 +1296,16 @@ impl ProducerState {
                 Ok(metadata) => {
                     for (idx, tx) in chunk.pending.into_iter().enumerate() {
                         let per_record_meta = RecordMetadata {
-                            offset: metadata.offset + idx as i64,
+                            offset: if metadata.offset < 0 {
+                                metadata.offset
+                            } else {
+                                metadata.offset + idx as i64
+                            },
                             ..metadata.clone()
                         };
-                        let _ = tx.send(Ok(per_record_meta));
+                        if let Some(tx) = tx {
+                            let _ = tx.send(Ok(per_record_meta));
+                        }
                     }
                 }
                 Err(KafkaError::ProduceError(code))
@@ -1216,7 +1329,7 @@ impl ProducerState {
                     let records2: Vec<ProducerRecord> = r2.into_iter().map(|(_, r)| r).collect();
                     let (p1, p2) = chunk.pending.into_iter().enumerate().partition::<Vec<(
                         usize,
-                        oneshot::Sender<Result<RecordMetadata>>,
+                        Option<oneshot::Sender<Result<RecordMetadata>>>,
                     )>, _>(
                         |(i, _)| *i < mid
                     );
@@ -1242,7 +1355,7 @@ impl ProducerState {
                 Err(e) => {
                     warn!("Send to partition failed: {}", e);
                     let err = e.clone();
-                    for tx in chunk.pending {
+                    for tx in chunk.pending.into_iter().flatten() {
                         let _ = tx.send(Err(e.clone()));
                     }
                     if first_error.is_none() {
@@ -1274,10 +1387,16 @@ impl ProducerState {
                     Ok(metadata) => {
                         for (idx, tx) in chunk.pending.into_iter().enumerate() {
                             let per_record_meta = RecordMetadata {
-                                offset: metadata.offset + idx as i64,
+                                offset: if metadata.offset < 0 {
+                                    metadata.offset
+                                } else {
+                                    metadata.offset + idx as i64
+                                },
                                 ..metadata.clone()
                             };
-                            let _ = tx.send(Ok(per_record_meta));
+                            if let Some(tx) = tx {
+                                let _ = tx.send(Ok(per_record_meta));
+                            }
                         }
                     }
                     Err(KafkaError::ProduceError(code))
@@ -1303,7 +1422,7 @@ impl ProducerState {
                             r2.into_iter().map(|(_, r)| r).collect();
                         let (p1, p2) = chunk.pending.into_iter().enumerate().partition::<Vec<(
                             usize,
-                            oneshot::Sender<Result<RecordMetadata>>,
+                            Option<oneshot::Sender<Result<RecordMetadata>>>,
                         )>, _>(
                             |(i, _)| *i < mid
                         );
@@ -1332,7 +1451,7 @@ impl ProducerState {
                         // Single record that's still too large — cannot split further.
                         let err = KafkaError::ProduceError(KafkaErrorCode::MESSAGE_TOO_LARGE);
                         warn!("Record exceeds broker max.message.bytes: {}", err);
-                        for tx in chunk.pending {
+                        for tx in chunk.pending.into_iter().flatten() {
                             let _ = tx.send(Err(err.clone()));
                         }
                         if first_error.is_none() {
@@ -1342,7 +1461,7 @@ impl ProducerState {
                     Err(e) => {
                         warn!("Send to partition failed: {}", e);
                         let err = e.clone();
-                        for tx in chunk.pending {
+                        for tx in chunk.pending.into_iter().flatten() {
                             let _ = tx.send(Err(e.clone()));
                         }
                         if first_error.is_none() {
@@ -1365,6 +1484,25 @@ impl ProducerState {
         partition: i32,
         records: Vec<ProducerRecord>,
     ) -> Result<RecordMetadata> {
+        // acks=0: the broker sends no response, so this must not go through
+        // the request/response path (which would wait for the full request
+        // timeout). Write the frame and return immediately.
+        if !self.config.enable_idempotence && self.config.acks == 0 {
+            let request = self.build_request(topic, partition, &records, 0).await?;
+            self.cluster
+                .send_to_partition_no_response(topic, partition, &request)
+                .await?;
+            return Ok(RecordMetadata {
+                topic: topic.to_string(),
+                partition,
+                offset: -1,
+                timestamp: records
+                    .first()
+                    .and_then(|r| r.timestamp)
+                    .unwrap_or_else(now_millis),
+            });
+        }
+
         // Pre-assign sequence number for idempotent producer (used for all
         // retry attempts so the broker deduplicates correctly).
         let base_sequence = if self.config.enable_idempotence {
@@ -1376,6 +1514,13 @@ impl ProducerState {
         } else {
             0
         };
+        debug!(
+            "send_records: topic={}, partition={}, records={}, base_sequence={}",
+            topic,
+            partition,
+            records.len(),
+            base_sequence
+        );
 
         let mut last_error = None;
         let deadline = Instant::now() + Duration::from_millis(self.config.delivery_timeout_ms);
@@ -1422,10 +1567,7 @@ impl ProducerState {
                     match self.parse_response(topic, partition, resp).await {
                         Ok(meta) => return Ok(meta),
                         Err(e) => {
-                            let is_retryable = match &e {
-                                KafkaError::ProduceError(code) => code.is_retriable(),
-                                _ => false,
-                            };
+                            let is_retryable = is_retryable_error(&e);
                             debug!(
                                 "send_records response error: topic={}, partition={}, error={}, retryable={}",
                                 topic, partition, e, is_retryable,
@@ -1440,11 +1582,7 @@ impl ProducerState {
                     }
                 }
                 Err(e) => {
-                    let is_retryable = match &e {
-                        KafkaError::ProduceError(code) => code.is_retriable(),
-                        KafkaError::TopicNotFound(_) | KafkaError::PartitionNotFound(_, _) => true,
-                        _ => false,
-                    };
+                    let is_retryable = is_retryable_error(&e);
                     debug!(
                         "send_records error: topic={}, partition={}, error={}, retryable={}",
                         topic, partition, e, is_retryable,
@@ -1553,6 +1691,13 @@ impl ProducerState {
             batch.producer_epoch = self.producer_epoch;
             batch.base_sequence = base_sequence;
         }
+        if self.is_transactional() && self.txn_state == TxnState::InTransaction {
+            // Kafka identifies transactional batches by this attribute bit.
+            // Without it the broker appends the data as a normal batch: it is
+            // not registered in the transaction index, so abort/commit have no
+            // effect on it.
+            batch.attributes |= kafka_client_protocol_core::record_batch::attributes::TRANSACTIONAL;
+        }
         Ok(batch)
     }
 
@@ -1638,6 +1783,37 @@ impl ProducerState {
         let batch = ProducerState::build_record_batch_inner(&[&record])?;
         let topic = record.topic.clone();
 
+        if !config.enable_idempotence && config.acks == 0 {
+            let topic_id = cluster
+                .metadata()
+                .get_topic(&topic)
+                .await
+                .map(|t| t.topic_id)
+                .unwrap_or_else(uuid::Uuid::nil);
+            let request = ProduceRequest {
+                transactional_id: None,
+                acks: 0,
+                timeout_ms: config.timeout_ms,
+                topic_data: vec![TopicProduceData {
+                    name: topic.clone(),
+                    topic_id,
+                    partition_data: vec![PartitionProduceData {
+                        index: partition,
+                        records: Some(batch),
+                    }],
+                }],
+            };
+            cluster
+                .send_to_partition_no_response(&topic, partition, &request)
+                .await?;
+            return Ok(RecordMetadata {
+                topic,
+                partition,
+                offset: -1,
+                timestamp: record.timestamp.unwrap_or_else(now_millis),
+            });
+        }
+
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(config.delivery_timeout_ms);
         let mut last_error = None;
@@ -1712,11 +1888,7 @@ impl ProducerState {
             match result {
                 Ok(meta) => return Ok(meta),
                 Err(e) => {
-                    let is_retryable = match &e {
-                        KafkaError::ProduceError(code) => code.is_retriable(),
-                        KafkaError::TopicNotFound(_) | KafkaError::PartitionNotFound(_, _) => true,
-                        _ => false,
-                    };
+                    let is_retryable = is_retryable_error(&e);
                     last_error = Some(e);
                     if is_retryable {
                         let _ = cluster.refresh_metadata().await;
@@ -1809,7 +1981,6 @@ impl Producer {
             cluster,
             buffer: HashMap::new(),
             total_buffered_bytes: 0,
-            last_send: Instant::now(),
             producer_id: -1,
             producer_epoch: -1,
             producer_id_initialized: false,
@@ -1821,7 +1992,7 @@ impl Producer {
         };
 
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
-        let linger = Duration::from_millis(config.linger_ms);
+        let linger = Duration::from_millis(config.linger_ms.max(1));
 
         tokio::spawn(async move {
             let mut state = state;
@@ -2137,6 +2308,34 @@ impl Drop for Producer {
     }
 }
 
+/// Whether an error is worth retrying at the producer level.
+///
+/// Covers transport failures (which used to be treated as fatal), broker
+/// error codes flagged retriable by the protocol, and metadata misses that a
+/// refresh can resolve.
+fn is_retryable_error(err: &KafkaError) -> bool {
+    match err {
+        KafkaError::Io(_)
+        | KafkaError::ConnectionClosed
+        | KafkaError::RequestTimeout
+        | KafkaError::CorrelationIdMismatch { .. } => true,
+        KafkaError::ProduceError(code)
+        | KafkaError::TransactionError(code)
+        | KafkaError::OffsetCommitError(code) => code.is_retriable(),
+        KafkaError::GroupError { error, .. } => error.is_retriable(),
+        KafkaError::TopicNotFound(_) | KafkaError::PartitionNotFound(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Current wall-clock time in milliseconds since the Unix epoch.
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Resolve the socket address of a group (`key_type = 0`) or transaction
 /// (`key_type = 1`) coordinator, retrying while the coordinator is not yet
 /// available.
@@ -2231,6 +2430,26 @@ mod tests {
     fn build_record_batch_empty_errors() {
         let err = ProducerState::build_record_batch_inner(&[]).unwrap_err();
         assert!(matches!(err, KafkaError::InvalidConfiguration(_)));
+    }
+
+    #[test]
+    fn transport_errors_are_retryable() {
+        assert!(is_retryable_error(&KafkaError::Io("reset".into())));
+        assert!(is_retryable_error(&KafkaError::ConnectionClosed));
+        assert!(is_retryable_error(&KafkaError::RequestTimeout));
+        assert!(is_retryable_error(&KafkaError::PartitionNotFound(
+            "t".into(),
+            0
+        )));
+        assert!(!is_retryable_error(&KafkaError::InvalidConfiguration(
+            "bad".into()
+        )));
+    }
+
+    #[test]
+    fn linger_zero_is_clamped_to_one_millisecond() {
+        let config = ProducerConfig::new().with_linger(0);
+        assert_eq!(config.linger_ms, 1);
     }
 
     #[test]

@@ -205,6 +205,49 @@ impl ClusterClient {
         }
     }
 
+    /// Send a request whose response is not awaited (`acks=0`).
+    ///
+    /// The frame is written through the broker's reactor; no response is
+    /// registered and no retry is performed, because a duplicate fire-and-
+    /// forget produce would be indistinguishable from the original.
+    pub(crate) async fn send_to_partition_no_response<Req>(
+        &self,
+        topic: &str,
+        partition: i32,
+        request: &Req,
+    ) -> Result<()>
+    where
+        Req: Request,
+    {
+        if self.metadata.is_expired().await
+            && let Err(e) = self.refresh_metadata().await
+        {
+            warn!("Failed to refresh expired metadata: {}", e);
+        }
+        let leader_addr = self
+            .metadata
+            .get_partition_leader(topic, partition)
+            .await
+            .ok_or_else(|| KafkaError::PartitionNotFound(topic.to_string(), partition))?;
+        self.send_to_broker_no_response(leader_addr, request).await
+    }
+
+    /// Send a request to a broker without waiting for a response.
+    pub(crate) async fn send_to_broker_no_response<Req>(
+        &self,
+        broker_addr: SocketAddr,
+        request: &Req,
+    ) -> Result<()>
+    where
+        Req: Request,
+    {
+        let handle = self.broker_manager.get_connection(broker_addr).await?;
+        handle
+            .send_no_response(request)
+            .await
+            .inspect_err(|_| self.broker_manager.mark_unhealthy(broker_addr))
+    }
+
     /// Send request to any available broker
     ///
     /// Used for Metadata, FindCoordinator, CreateTopics, etc.

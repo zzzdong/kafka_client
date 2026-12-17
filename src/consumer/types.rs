@@ -75,8 +75,15 @@ pub(crate) enum ConsumerCommand {
     GetGroupMetadata {
         reply: oneshot::Sender<(i32, String)>,
     },
-    /// Shutdown the background task
-    Shutdown,
+    /// Shutdown the background task. When `done` is set it is resolved after
+    /// the final offset commit and group leave have completed.
+    Shutdown { done: Option<oneshot::Sender<()>> },
+    /// Record that records up to the given positions have been returned to
+    /// the caller. Auto-commit and close-time commit only ever publish these
+    /// positions, never the prefetch position.
+    MarkDelivered {
+        offsets: HashMap<String, HashMap<i32, i64>>,
+    },
     /// Unsubscribe from all topics (direct mode: clear assignment;
     /// group mode: also leave the group)
     Unsubscribe { reply: oneshot::Sender<Result<()>> },
@@ -122,14 +129,19 @@ pub(crate) struct RecordBatchCursor {
     topic: String,
     partition: i32,
     base_offset: i64,
+    /// First offset the caller asked for; records below it belong to the same
+    /// batch but were already consumed (e.g. after a mid-batch seek or a
+    /// committed offset), so they must not be yielded again.
+    min_offset: i64,
     first_timestamp: i64,
     records: std::vec::IntoIter<kafka_client_protocol::Record>,
 }
 
 impl RecordBatchCursor {
-    pub(crate) fn new(topic: String, partition: i32, batch: RecordBatch) -> Self {
+    pub(crate) fn new(topic: String, partition: i32, batch: RecordBatch, min_offset: i64) -> Self {
         Self {
             base_offset: batch.base_offset,
+            min_offset,
             first_timestamp: batch.first_timestamp,
             records: batch.records.into_iter(),
             topic,
@@ -138,24 +150,29 @@ impl RecordBatchCursor {
     }
 
     pub(crate) fn next(&mut self) -> Option<ConsumerRecord> {
-        let rec = self.records.next()?;
-        let offset = self.base_offset + rec.offset_delta as i64;
-        Some(ConsumerRecord {
-            topic: self.topic.clone(),
-            partition: self.partition,
-            offset,
-            timestamp: self.first_timestamp + rec.timestamp_delta,
-            key: rec.key,
-            value: rec.value.unwrap_or_default(),
-            headers: rec
-                .headers
-                .into_iter()
-                .map(|h| Header {
-                    key: h.key,
-                    value: h.value.unwrap_or_default(),
-                })
-                .collect(),
-        })
+        loop {
+            let rec = self.records.next()?;
+            let offset = self.base_offset + rec.offset_delta as i64;
+            if offset < self.min_offset {
+                continue;
+            }
+            return Some(ConsumerRecord {
+                topic: self.topic.clone(),
+                partition: self.partition,
+                offset,
+                timestamp: self.first_timestamp + rec.timestamp_delta,
+                key: rec.key,
+                value: rec.value.unwrap_or_default(),
+                headers: rec
+                    .headers
+                    .into_iter()
+                    .map(|h| Header {
+                        key: h.key,
+                        value: h.value.unwrap_or_default(),
+                    })
+                    .collect(),
+            });
+        }
     }
 
     pub(crate) fn is_exhausted(&self) -> bool {
@@ -170,6 +187,9 @@ pub(crate) struct CompletedFetch {
     pub(crate) partition: i32,
     pub(crate) error_code: i16,
     pub(crate) records: Option<RecordBatch>,
+    /// Fetch generation at the time the request was sent; stale responses are
+    /// discarded after a seek/rebalance.
+    pub(crate) generation: u64,
 }
 
 /// A fetch-request task sent to the background fetch manager.
@@ -178,4 +198,38 @@ pub(crate) struct FetchRequestTask {
     pub(crate) request: FetchRequest,
     /// The partitions included in this request (for error reporting).
     pub(crate) partitions: Vec<(String, i32)>,
+    pub(crate) generation: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kafka_client_protocol::{Record, RecordBatch};
+
+    fn batch_with_offsets(base: i64, count: i32) -> RecordBatch {
+        let mut batch = RecordBatch::new(base);
+        for i in 0..count {
+            batch.add_record(Record::new(i, 0).with_value(Bytes::from(vec![i as u8])));
+        }
+        batch
+    }
+
+    #[test]
+    fn cursor_skips_records_before_requested_offset() {
+        let batch = batch_with_offsets(100, 3);
+        let mut cursor = RecordBatchCursor::new("topic".to_string(), 0, batch, 101);
+
+        assert_eq!(cursor.next().expect("record 101").offset, 101);
+        assert_eq!(cursor.next().expect("record 102").offset, 102);
+        assert!(cursor.next().is_none());
+    }
+
+    #[test]
+    fn cursor_starts_at_base_offset_when_requested_at_batch_start() {
+        let batch = batch_with_offsets(100, 2);
+        let mut cursor = RecordBatchCursor::new("topic".to_string(), 0, batch, 100);
+
+        assert_eq!(cursor.next().expect("record 100").offset, 100);
+        assert_eq!(cursor.next().expect("record 101").offset, 101);
+    }
 }
