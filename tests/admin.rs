@@ -2,9 +2,11 @@
 //!
 //! 覆盖:
 //! - 主题: 创建(含手工副本分配) / 描述 / 列表 / 删除
-//! - 集群: describe_cluster / get_broker_config
+//! - 集群: describe_cluster / get_broker_config / describe_configs
 //! - 消费组: list_groups / describe_groups / fetch_group_offsets /
-//!   commit_offsets / delete_group
+//!   commit_offsets / reset_group_offsets / delete_group
+//! - 错误路径: 未知/缺失 topic、未知 group、部分提交失败、未知 topic 重置、
+//!   ListOffsets 失败时 lag=None、delete_records 未知分区
 //!
 //! 单独运行:
 //!   cargo test --test admin --features integration_tests -- --nocapture
@@ -14,8 +16,8 @@
 mod common;
 
 use common::{build_test_client, compose, run_with_timeout};
-use kafka_client::ConsumerConfig;
-use kafka_client::admin::{NewTopic, OffsetCommitSpec};
+use kafka_client::admin::{AdminClient, GroupOffsetError, NewTopic, OffsetCommitSpec};
+use kafka_client::{ConsumerConfig, KafkaErrorCode};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 async fn setup() {
@@ -30,6 +32,23 @@ fn unique(name: &str) -> String {
     format!("{name}-{nanos}")
 }
 
+/// Delete a topic created by a test and assert that the deletion succeeded.
+///
+/// Cleanup must not silently pass on a failed `DeleteTopics` result: a
+/// non-`NONE` error code is a failed cleanup, not a successful request.
+async fn cleanup_topic(admin: &AdminClient, topic: &str) {
+    let result = admin
+        .delete_topic(topic)
+        .await
+        .unwrap_or_else(|e| panic!("cleanup delete_topic({topic}) request failed: {e}"));
+    assert!(
+        result.is_success(),
+        "cleanup delete_topic({topic}) failed: {} ({:?})",
+        result.error_code,
+        result.error_message
+    );
+}
+
 #[tokio::test]
 async fn test_admin_topic_and_cluster_operations() {
     run_with_timeout(async {
@@ -41,7 +60,7 @@ async fn test_admin_topic_and_cluster_operations() {
         let cluster = admin.describe_cluster().await.expect("describe_cluster");
         assert!(!cluster.brokers.is_empty(), "expected at least one broker");
         assert!(
-            cluster.brokers.iter().all(|b| b.host != ""),
+            cluster.brokers.iter().all(|b| !b.host.is_empty()),
             "broker host should be reported"
         );
 
@@ -58,27 +77,35 @@ async fn test_admin_topic_and_cluster_operations() {
             Err(e) => println!("  describe_configs(4, '') failed: {e}"),
         }
 
-        // KRaft only reports explicitly-set broker configs, so query a value
-        // the test cluster definitely configures (docker-compose.yml sets
-        // KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3).
+        // KRaft only reports explicitly-set broker configs. The test clusters
+        // set KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR explicitly: 3 for the
+        // three-broker docker-compose cluster, 1 for the local/single-node
+        // cluster. Assert the exact value against the cluster size instead of
+        // a hard-coded constant.
+        let expected_rf = if common::cluster_size() >= 3 { 3 } else { 1 };
         let rf = admin
             .get_broker_config("offsets.topic.replication.factor")
-            .await;
+            .await
+            .expect("get_broker_config should answer against a healthy broker");
         assert_eq!(
             rf,
-            Some(3),
-            "explicitly-set broker config should be present"
+            Some(expected_rf),
+            "explicitly-set broker config offsets.topic.replication.factor should match \
+             the test cluster size ({})",
+            common::cluster_size()
         );
+        println!("  offsets.topic.replication.factor = {rf:?}");
         println!(
-            "  max.message.bytes = {:?} (may be None when not explicitly set)",
+            "  max.message.bytes = {:?} (may be Ok(None) when not explicitly set)",
             admin.get_broker_config("max.message.bytes").await
         );
         assert!(
             admin
                 .get_broker_config("no.such.config.key")
                 .await
+                .expect("unknown key query should not fail")
                 .is_none(),
-            "unknown config key should return None"
+            "unknown config key should return Ok(None)"
         );
 
         // Create with explicit replica assignments (exercises the
@@ -109,7 +136,7 @@ async fn test_admin_topic_and_cluster_operations() {
         common::wait_for_topic_ready(&client, &topic, 3).await;
 
         let descriptions = admin
-            .describe_topics(&[topic.clone()])
+            .describe_topics(std::slice::from_ref(&topic))
             .await
             .expect("describe_topics");
         assert_eq!(descriptions.len(), 1);
@@ -118,8 +145,31 @@ async fn test_admin_topic_and_cluster_operations() {
             descriptions[0]
                 .partitions
                 .iter()
-                .all(|p| p.replicas.len() >= 1),
+                .all(|p| !p.replicas.is_empty()),
             "each partition should report replicas"
+        );
+        assert!(
+            descriptions[0].error_code.is_ok(),
+            "existing topic should not report an error: {}",
+            descriptions[0].error_code
+        );
+
+        // A missing topic is reported per topic instead of failing the call.
+        let missing_topic = unique("admin-missing");
+        let missing = admin
+            .describe_topics(std::slice::from_ref(&missing_topic))
+            .await
+            .expect("describe_topics missing topic");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].name, missing_topic);
+        assert_eq!(
+            missing[0].error_code,
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
+            "missing topic should report UNKNOWN_TOPIC_OR_PARTITION"
+        );
+        assert!(
+            missing[0].partitions.is_empty(),
+            "missing topic should not report partitions"
         );
 
         let listed = admin.list_topics().await.expect("list_topics");
@@ -135,6 +185,23 @@ async fn test_admin_topic_and_cluster_operations() {
         for r in deleted {
             assert!(r.is_success(), "delete {} failed: {}", r.name, r.error_code);
         }
+
+        // Deleting a topic that does not exist must surface the broker error
+        // per topic (not silently succeed and not fail the whole call).
+        let missing_delete = unique("admin-delete-missing");
+        let deleted_missing = admin
+            .delete_topics(std::slice::from_ref(&missing_delete))
+            .await
+            .expect("delete_topics missing topic request");
+        assert_eq!(deleted_missing.len(), 1);
+        assert_eq!(deleted_missing[0].name, missing_delete);
+        assert_eq!(
+            deleted_missing[0].error_code,
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
+            "deleting a missing topic should report UNKNOWN_TOPIC_OR_PARTITION: {:?}",
+            deleted_missing[0]
+        );
+        assert!(!deleted_missing[0].is_success());
 
         client.close().await.unwrap();
     })
@@ -159,7 +226,7 @@ async fn test_admin_commit_and_fetch_offsets_roundtrip() {
             cached.map(|t| (t.name, t.topic_id))
         );
 
-        admin
+        let commit_results = admin
             .commit_offsets(
                 &group,
                 &[OffsetCommitSpec {
@@ -171,18 +238,287 @@ async fn test_admin_commit_and_fetch_offsets_roundtrip() {
             )
             .await
             .expect("admin commit_offsets");
+        assert_eq!(commit_results.len(), 1);
+        assert!(commit_results[0].error_code.is_ok());
+        assert_eq!(commit_results[0].topic.as_deref(), Some(topic.as_str()));
+        assert_eq!(commit_results[0].partition, 0);
 
         let offsets = admin
             .fetch_group_offsets(&group)
             .await
             .expect("fetch_group_offsets");
         assert!(
-            offsets
-                .iter()
-                .any(|o| { o.topic == topic && o.partition == 0 && o.committed_offset == 42 }),
-            "committed offsets should be visible: {offsets:?}"
+            offsets.is_complete(),
+            "no offset lookup errors expected: {:?}",
+            offsets.errors
+        );
+        let fetched = offsets
+            .iter()
+            .find(|o| o.topic == topic && o.partition == 0)
+            .unwrap_or_else(|| panic!("committed offset should be visible: {offsets:?}"));
+        assert_eq!(fetched.committed_offset, 42);
+        assert!(
+            fetched.log_end_offset.is_some(),
+            "high-watermark should be resolved for an existing topic"
+        );
+        assert!(
+            fetched.lag.is_some(),
+            "lag should be computed when both offsets are known"
         );
 
+        cleanup_topic(&admin, &topic).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+/// Mixed commit: a valid partition succeeds, an unknown partition on a known
+/// topic is rejected by the broker, and an unknown topic is reported locally
+/// (`UNKNOWN_TOPIC_ID`) with its requested name preserved.
+#[tokio::test]
+async fn test_admin_commit_offsets_partial_failure_and_unknown_topic() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let admin = client.admin();
+        let group = unique("admin-cg-partial");
+        let topic = unique("admin-partial-topic");
+        let unknown_topic = unique("admin-unknown-topic");
+
+        common::create_topic(&client, &topic, 1).await;
+        common::wait_for_topic_ready(&client, &topic, 1).await;
+
+        let results = admin
+            .commit_offsets(
+                &group,
+                &[
+                    OffsetCommitSpec {
+                        topic: topic.clone(),
+                        partition: 0,
+                        offset: 5,
+                        metadata: Some("ok".to_string()),
+                    },
+                    OffsetCommitSpec {
+                        topic: topic.clone(),
+                        partition: 99,
+                        offset: 9,
+                        metadata: None,
+                    },
+                    OffsetCommitSpec {
+                        topic: unknown_topic.clone(),
+                        partition: 0,
+                        offset: 7,
+                        metadata: None,
+                    },
+                ],
+            )
+            .await
+            .expect("commit_offsets mixed request");
+        assert_eq!(
+            results.len(),
+            3,
+            "one result per requested partition: {results:?}"
+        );
+
+        let ok = results
+            .iter()
+            .find(|r| r.topic.as_deref() == Some(topic.as_str()) && r.partition == 0)
+            .unwrap_or_else(|| panic!("valid partition result missing: {results:?}"));
+        assert!(
+            ok.error_code.is_ok(),
+            "valid partition commit failed: {ok:?}"
+        );
+
+        let bad_partition = results
+            .iter()
+            .find(|r| r.topic.as_deref() == Some(topic.as_str()) && r.partition == 99)
+            .unwrap_or_else(|| panic!("unknown partition result missing: {results:?}"));
+        assert_eq!(
+            bad_partition.error_code,
+            KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION,
+            "unknown partition should be rejected by the broker: {bad_partition:?}"
+        );
+
+        let unknown = results
+            .iter()
+            .find(|r| r.topic.as_deref() == Some(unknown_topic.as_str()) && r.partition == 0)
+            .unwrap_or_else(|| panic!("unknown topic result missing: {results:?}"));
+        assert_eq!(
+            unknown.error_code,
+            KafkaErrorCode::UNKNOWN_TOPIC_ID,
+            "unknown topic should be reported locally: {unknown:?}"
+        );
+        assert_eq!(
+            unknown.topic_id, None,
+            "unknown topic must not be sent with a placeholder topic ID"
+        );
+
+        // The valid partition was committed even though the other two failed.
+        let fetched = admin
+            .fetch_group_offsets(&group)
+            .await
+            .expect("fetch_group_offsets");
+        assert!(
+            fetched.is_complete(),
+            "unexpected offset errors: {:?}",
+            fetched.errors
+        );
+        assert_eq!(
+            fetched.len(),
+            1,
+            "only the successful partition should be committed: {fetched:?}"
+        );
+        let offset = fetched
+            .iter()
+            .find(|o| o.topic == topic && o.partition == 0)
+            .unwrap_or_else(|| panic!("committed offset missing: {fetched:?}"));
+        assert_eq!(offset.committed_offset, 5);
+
+        cleanup_topic(&admin, &topic).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+/// Resetting offsets for a topic that does not exist must not send nil-UUID
+/// topics to the broker: every requested partition is reported locally as
+/// `UNKNOWN_TOPIC_ID` with the requested topic name preserved.
+#[tokio::test]
+async fn test_admin_reset_group_offsets_unknown_topic() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let admin = client.admin();
+        let group = unique("admin-cg-reset-unknown");
+        let unknown_topic = unique("admin-reset-unknown-topic");
+
+        let results = admin
+            .reset_group_offsets(
+                &group,
+                &[(unknown_topic.clone(), 0, 7), (unknown_topic.clone(), 1, 9)],
+            )
+            .await
+            .expect("reset_group_offsets unknown topic");
+        assert_eq!(results.len(), 2);
+        for (result, expected_partition) in results.iter().zip([0, 1]) {
+            assert_eq!(
+                result.topic.as_deref(),
+                Some(unknown_topic.as_str()),
+                "requested topic name must be preserved: {result:?}"
+            );
+            assert_eq!(result.topic_id, None);
+            assert_eq!(result.partition, expected_partition);
+            assert_eq!(result.error_code, KafkaErrorCode::UNKNOWN_TOPIC_ID);
+        }
+
+        // Nothing was sent to the broker, so nothing can have been committed.
+        let fetched = admin
+            .fetch_group_offsets(&group)
+            .await
+            .expect("fetch_group_offsets after unknown-topic reset");
+        assert!(
+            fetched.is_empty(),
+            "unknown-topic reset must not commit anything: {fetched:?}"
+        );
+        assert!(
+            fetched.is_complete(),
+            "unexpected offset errors: {:?}",
+            fetched.errors
+        );
+
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+/// Fetching offsets for a group that has never committed anything is a normal
+/// empty result, not an error and not a fabricated offset.
+#[tokio::test]
+async fn test_admin_fetch_group_offsets_empty_group() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let admin = client.admin();
+        let group = unique("admin-cg-empty");
+
+        let offsets = admin
+            .fetch_group_offsets(&group)
+            .await
+            .expect("fetch_group_offsets empty group");
+        assert!(
+            offsets.is_empty(),
+            "an empty group should have no committed offsets: {offsets:?}"
+        );
+        assert!(
+            offsets.errors.is_empty(),
+            "empty group lookup should not report errors: {:?}",
+            offsets.errors
+        );
+        assert!(offsets.is_complete());
+
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+/// A stored committed offset of `-1` means "no committed offset": the entry is
+/// still returned with the partition's high-watermark resolved, and `lag` is
+/// `None` (never a negative or fabricated lag). The `ListOffsets` failure path
+/// (`lag = None` plus a `LogEndOffset` error) is covered deterministically by
+/// the unit test `resolve_group_offsets_records_log_end_failure_and_lag_semantics`,
+/// because a healthy single-broker cluster cannot be made to fail `ListOffsets`
+/// for an existing partition.
+#[tokio::test]
+async fn test_admin_fetch_group_offsets_negative_committed_offset_has_no_lag() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let admin = client.admin();
+        let group = unique("admin-cg-negative-offset");
+        let topic = unique("admin-negative-offset-topic");
+
+        common::create_topic(&client, &topic, 1).await;
+        common::wait_for_topic_ready(&client, &topic, 1).await;
+
+        let commit_results = admin
+            .commit_offsets(
+                &group,
+                &[OffsetCommitSpec {
+                    topic: topic.clone(),
+                    partition: 0,
+                    offset: -1,
+                    metadata: None,
+                }],
+            )
+            .await
+            .expect("commit_offsets");
+        println!("  commit(-1) results: {commit_results:?}");
+        assert!(
+            commit_results.iter().all(|r| r.error_code.is_ok()),
+            "broker rejected committed_offset = -1: {commit_results:?}"
+        );
+
+        let offsets = admin
+            .fetch_group_offsets(&group)
+            .await
+            .expect("fetch_group_offsets");
+        assert!(
+            offsets.is_complete(),
+            "unexpected offset errors: {:?}",
+            offsets.errors
+        );
+        let offset = offsets
+            .iter()
+            .find(|o| o.topic == topic && o.partition == 0)
+            .unwrap_or_else(|| panic!("committed offset entry missing: {offsets:?}"));
+        assert_eq!(offset.committed_offset, -1);
+        assert!(
+            offset.log_end_offset.is_some(),
+            "high-watermark should still resolve: {offset:?}"
+        );
+        assert_eq!(offset.lag, None, "a -1 offset has no lag");
+
+        cleanup_topic(&admin, &topic).await;
         client.close().await.unwrap();
     })
     .await;
@@ -206,23 +542,51 @@ async fn test_admin_group_lifecycle() {
 
         // Ensure the group has committed offsets (auto-commit may not have
         // fired yet after a fast consume) by committing explicitly.
-        admin
-            .commit_offsets(
-                &group,
-                &[OffsetCommitSpec {
-                    topic: topic.clone(),
-                    partition: 0,
-                    offset: 5,
-                    metadata: None,
-                }],
-            )
-            .await
-            .expect("admin commit_offsets");
+        //
+        // The consumer has just left the group, and a simple commit
+        // (generation -1) is only accepted once the coordinator has marked the
+        // group Empty. Retry transient group-state errors until then.
+        let commit_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let commit_results = admin
+                .commit_offsets(
+                    &group,
+                    &[OffsetCommitSpec {
+                        topic: topic.clone(),
+                        partition: 0,
+                        offset: 5,
+                        metadata: None,
+                    }],
+                )
+                .await
+                .expect("admin commit_offsets request");
+            if commit_results.iter().all(|r| r.error_code.is_ok()) {
+                break;
+            }
+            let retryable = commit_results.iter().all(|r| {
+                let code = r.error_code;
+                code == KafkaErrorCode::UNKNOWN_MEMBER_ID
+                    || code == KafkaErrorCode::ILLEGAL_GENERATION
+                    || code == KafkaErrorCode::REBALANCE_IN_PROGRESS
+                    || code == KafkaErrorCode::NOT_COORDINATOR
+                    || code == KafkaErrorCode::COORDINATOR_NOT_AVAILABLE
+                    || code == KafkaErrorCode::COORDINATOR_LOAD_IN_PROGRESS
+            });
+            if !retryable || std::time::Instant::now() > commit_deadline {
+                panic!("commit_offsets reported failures: {commit_results:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
 
         // list_groups should eventually include it.
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let groups = admin.list_groups().await.expect("list_groups");
+            assert!(
+                groups.is_complete(),
+                "healthy cluster should report no broker errors: {:?}",
+                groups.errors
+            );
             if groups.iter().any(|g| g.group_id == group) {
                 break;
             }
@@ -234,20 +598,67 @@ async fn test_admin_group_lifecycle() {
 
         // describe_groups returns the group with its committed offsets.
         let described = admin
-            .describe_groups(&[group.clone()])
+            .describe_groups(std::slice::from_ref(&group))
             .await
             .expect("describe_groups");
         assert_eq!(described.len(), 1);
         assert_eq!(described[0].group_id, group);
+        assert!(
+            described[0].error_code.is_ok(),
+            "existing group should not report an error: {}",
+            described[0].error_code
+        );
+        assert!(
+            described[0].error_message.is_none(),
+            "successful description should carry no error message: {:?}",
+            described[0].error_message
+        );
+
+        // An unknown group must be reported per group without hiding the
+        // existing group's description.
+        let missing_group = unique("admin-cg-missing");
+        let mixed = admin
+            .describe_groups(&[group.clone(), missing_group.clone()])
+            .await
+            .expect("describe_groups with an unknown group");
+        assert_eq!(mixed.len(), 2, "both requested groups should be reported");
+        let existing = mixed
+            .iter()
+            .find(|d| d.group_id == group)
+            .expect("existing group entry missing");
+        assert!(
+            existing.error_code.is_ok(),
+            "existing group should still be described: {:?}",
+            existing.error_code
+        );
+        let unknown = mixed
+            .iter()
+            .find(|d| d.group_id == missing_group)
+            .expect("unknown group entry missing");
+        assert_eq!(
+            unknown.error_code,
+            KafkaErrorCode::GROUP_ID_NOT_FOUND,
+            "unknown group should report GROUP_ID_NOT_FOUND: {unknown:?}"
+        );
+        assert!(unknown.members.is_empty());
 
         let offsets = admin
             .fetch_group_offsets(&group)
             .await
             .expect("fetch_group_offsets");
+        assert!(
+            offsets.is_complete(),
+            "no offset lookup errors expected: {:?}",
+            offsets.errors
+        );
         assert_eq!(
             offsets.len(),
             1,
             "one partition should have committed offsets"
+        );
+        assert!(
+            offsets.iter().all(|o| o.log_end_offset.is_some()),
+            "high-watermark should be resolved: {offsets:?}"
         );
 
         // delete_group after the consumer left.
@@ -276,6 +687,7 @@ async fn test_admin_group_lifecycle() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
+        cleanup_topic(&admin, &topic).await;
         client.close().await.unwrap();
     })
     .await;
@@ -307,6 +719,7 @@ async fn test_admin_config_alter_and_describe() {
             "altered config should be visible: {entries:?}"
         );
 
+        cleanup_topic(&admin, &topic).await;
         client.close().await.unwrap();
     })
     .await;
@@ -323,15 +736,37 @@ async fn test_admin_delete_records() {
         common::wait_for_topic_ready(&client, &topic, 1).await;
         common::produce_messages(&client, &topic, 5).await;
 
+        // Partition 0 exists; partition 99 does not. The existing partition
+        // must still be deleted while the unknown partition is reported
+        // individually instead of aborting the whole call.
         let results = admin
-            .delete_records(&topic, &[(0, -1)])
+            .delete_records(&topic, &[(0, -1), (99, -1)])
             .await
             .expect("delete_records");
-        assert_eq!(results.len(), 1);
+        assert_eq!(results.len(), 2, "each requested partition needs a result");
+        let ok = results
+            .iter()
+            .find(|r| r.partition == 0)
+            .expect("partition 0 result missing");
         assert!(
-            results[0].error_code.is_ok(),
+            ok.error_code.is_ok(),
             "delete_records error: {}",
-            results[0].error_code
+            ok.error_code
+        );
+        assert!(ok.error_message.is_none());
+        let unknown = results
+            .iter()
+            .find(|r| r.partition == 99)
+            .expect("partition 99 result missing");
+        assert_eq!(
+            unknown.error_code,
+            KafkaErrorCode::LEADER_NOT_AVAILABLE,
+            "unknown partition should be reported as LEADER_NOT_AVAILABLE: {unknown:?}"
+        );
+        assert_eq!(unknown.low_watermark, -1);
+        assert!(
+            unknown.error_message.is_some(),
+            "local failures should carry a message: {unknown:?}"
         );
 
         // Records before the deletion point must be gone.
@@ -347,6 +782,7 @@ async fn test_admin_delete_records() {
             records.len()
         );
 
+        cleanup_topic(&admin, &topic).await;
         client.close().await.unwrap();
     })
     .await;
@@ -363,14 +799,23 @@ async fn test_admin_reset_group_offsets() {
         common::create_topic(&client, &topic, 1).await;
         common::wait_for_topic_ready(&client, &topic, 1).await;
 
-        admin
+        let reset_results = admin
             .reset_group_offsets(&group, &[(topic.clone(), 0, 7)])
             .await
             .expect("reset_group_offsets");
+        assert!(
+            reset_results.iter().all(|r| r.error_code.is_ok()),
+            "reset_group_offsets reported failures: {reset_results:?}"
+        );
         let offsets = admin
             .fetch_group_offsets(&group)
             .await
             .expect("fetch_group_offsets");
+        assert!(
+            offsets.is_complete(),
+            "no offset lookup errors expected: {:?}",
+            offsets.errors
+        );
         assert!(
             offsets
                 .iter()
@@ -378,6 +823,87 @@ async fn test_admin_reset_group_offsets() {
             "reset offsets should be visible: {offsets:?}"
         );
 
+        cleanup_topic(&admin, &topic).await;
+        client.close().await.unwrap();
+    })
+    .await;
+}
+
+/// Regression guard for D-04: a fetched partition error must be surfaced, and
+/// a topic ID that cannot be resolved must never turn into a synthetic
+/// `unknown-<uuid>` topic.
+///
+/// The unit tests in `src/admin.rs` cover the response-extraction path
+/// directly; this test exercises the live path and asserts that a normal
+/// lookup is complete and that any error entry carries a real error code
+/// instead of a placeholder topic name.
+#[tokio::test]
+async fn test_admin_fetch_group_offsets_reports_complete_results() {
+    run_with_timeout(async {
+        setup().await;
+        let client = build_test_client().await;
+        let admin = client.admin();
+        let group = unique("admin-cg-offsets-check");
+        let topic = unique("admin-offsets-check-topic");
+
+        common::create_topic(&client, &topic, 2).await;
+        common::wait_for_topic_ready(&client, &topic, 2).await;
+
+        let commit_results = admin
+            .commit_offsets(
+                &group,
+                &[
+                    OffsetCommitSpec {
+                        topic: topic.clone(),
+                        partition: 0,
+                        offset: 3,
+                        metadata: Some("p0".to_string()),
+                    },
+                    OffsetCommitSpec {
+                        topic: topic.clone(),
+                        partition: 1,
+                        offset: 5,
+                        metadata: None,
+                    },
+                ],
+            )
+            .await
+            .expect("commit_offsets");
+        assert_eq!(commit_results.len(), 2);
+        assert!(
+            commit_results.iter().all(|r| r.error_code.is_ok()),
+            "commit_offsets reported failures: {commit_results:?}"
+        );
+
+        let offsets = admin
+            .fetch_group_offsets(&group)
+            .await
+            .expect("fetch_group_offsets");
+        assert!(
+            offsets.is_complete(),
+            "healthy fetch should not report errors: {:?}",
+            offsets.errors
+        );
+        assert_eq!(offsets.len(), 2, "both partitions should be returned");
+        for offset in offsets.iter() {
+            assert_eq!(offset.topic, topic, "real topic name must be reported");
+            assert!(
+                !offset.topic.starts_with("unknown-"),
+                "synthetic topic name must never be produced"
+            );
+            assert!(
+                offset.log_end_offset.is_some(),
+                "high-watermark should resolve for {offset:?}"
+            );
+        }
+        for error in &offsets.errors {
+            assert!(
+                !matches!(error, GroupOffsetError::UnresolvedTopic { .. }),
+                "topic ID should resolve through metadata: {error:?}"
+            );
+        }
+
+        cleanup_topic(&admin, &topic).await;
         client.close().await.unwrap();
     })
     .await;

@@ -207,11 +207,17 @@ async fn test_transactional_offset_commit() {
         // window for that propagation.
         let mut fetched = Vec::new();
         for _ in 0..10 {
-            fetched = client
+            let offsets = client
                 .admin()
                 .fetch_group_offsets(&group)
                 .await
                 .expect("fetch_group_offsets");
+            assert!(
+                offsets.errors.is_empty(),
+                "fetch_group_offsets reported errors: {:?}",
+                offsets.errors
+            );
+            fetched = offsets.to_vec();
             if fetched
                 .iter()
                 .any(|o| o.topic == topic && o.partition == 0 && o.committed_offset == 3)
