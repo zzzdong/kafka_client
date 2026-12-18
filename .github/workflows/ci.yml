@@ -6,35 +6,10 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
-    inputs:
-      run_unit:
-        description: Unit tests & lint
-        type: boolean
-        default: true
-      run_integration_single:
-        description: Integration (single-node)
-        type: boolean
-        default: false
-      run_integration_cluster:
-        description: Integration (3-broker cluster)
-        type: boolean
-        default: false
-      run_integration_sasl:
-        description: Integration (SASL)
-        type: boolean
-        default: false
-      run_integration_tls:
-        description: Integration (TLS)
-        type: boolean
-        default: false
-      run_integration_kerberos:
-        description: Integration (Kerberos)
-        type: boolean
-        default: false
-      run_integration_kerberos_multi:
-        description: Integration (Kerberos multi-broker)
-        type: boolean
-        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,11 +18,12 @@ env:
 
 jobs:
   # ────────────────────────────────────────────────────────────
-  # Static checks: lint, format, unit tests, MSRV
+  # Static checks: lint, format, rustdoc
   # ────────────────────────────────────────────────────────────
   lint:
     name: Lint & Format
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,36 +32,52 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --tests --features integration_tests -- -D warnings
       - name: Rustdoc (broken links / warnings are errors)
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 
+  # ────────────────────────────────────────────────────────────
+  # Unit + protocol contract tests (no broker), using cargo-nextest.
+  # ────────────────────────────────────────────────────────────
   unit-tests:
-    name: Unit Tests
+    name: Unit & Protocol Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --lib
+      - uses: taiki-e/install-action@nextest
+      - name: Workspace unit tests
+        run: cargo nextest run --workspace --lib --profile ci
+      - name: Protocol contract tests
+        run: cargo nextest run -p kafka-client-protocol --tests --profile ci
+      - name: Doc tests
+        run: cargo test --workspace --doc
 
+  # ────────────────────────────────────────────────────────────
+  # MSRV (Rust 1.100): build all targets and run unit/protocol tests
+  # ────────────────────────────────────────────────────────────
   msrv-check:
-    name: MSRV Check (Rust 1.100)
+    name: MSRV Check & Tests (Rust 1.100)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --all-targets
+      - run: cargo test --workspace --lib
+      - run: cargo test -p kafka-client-protocol --tests
 
   # ────────────────────────────────────────────────────────────
   # Integration tests – single-node KRaft (PLAINTEXT)
   # Uses GitHub Actions service container for Kafka.
-  # Tests that don't require consumer groups or >1 broker.
   # ────────────────────────────────────────────────────────────
   integration-single:
     name: Integration (single-node)
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || github.event.inputs.run_integration_single == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     services:
       kafka:
         image: apache/kafka:4.3.0
@@ -115,35 +107,41 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build tests
-        run: cargo test --no-run --features integration_tests
+      - uses: taiki-e/install-action@nextest
       - name: Run single-node tests
-        run: cargo test --test produce_consume --test produce_with_keys --test producer_acks --test large_batch --test multi_topic --test producer_accumulator --test consumer_semantics --test admin --test producer_api --test transactions --test consumer_api --test fault_injection --features integration_tests -- --nocapture
+        run: >
+          cargo nextest run --profile ci --features integration_tests
+          --test produce_consume
+          --test produce_with_keys
+          --test producer_acks
+          --test large_batch
+          --test multi_topic
+          --test producer_accumulator
+          --test consumer_semantics
+          --test admin
+          --test producer_api
+          --test transactions
+          --test consumer_api
+          --test fault_injection
         env:
           KAFKA_BOOTSTRAP: 127.0.0.1:29092
-          KAFKA_CLUSTER_SIZE: 1
-          RUST_TEST_THREADS: 1
+          KAFKA_CLUSTER_SIZE: "1"
 
   # ────────────────────────────────────────────────────────────
   # Integration tests – 3-broker cluster
   # Uses docker compose from tests/ directory.
-  # Tests that need consumer groups, offset commits, rebalance.
   # ────────────────────────────────────────────────────────────
   integration-cluster:
     name: Integration (3-broker)
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || github.event.inputs.run_integration_cluster == 'true') }}
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tests
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build tests
-        working-directory: .
-        run: cargo test --no-run --features integration_tests
+      - uses: taiki-e/install-action@nextest
       - name: Start 3-broker cluster
+        working-directory: tests
         run: |
           docker compose -f docker-compose.yml up -d
           for c in kafka-1 kafka-2 kafka-3; do
@@ -159,12 +157,16 @@ jobs:
             done
           done
       - name: Run cluster-dependent tests
-        working-directory: .
-        run: cargo test --test offset_commit --test offset_reset --test consumer_group --test consumer_seek --test cluster --features integration_tests -- --nocapture
+        run: >
+          cargo nextest run --profile ci --features integration_tests
+          --test offset_commit
+          --test offset_reset
+          --test consumer_group
+          --test consumer_seek
+          --test cluster
         env:
           KAFKA_BOOTSTRAP: 127.0.0.1:29093,127.0.0.1:29095,127.0.0.1:29097
-          KAFKA_CLUSTER_SIZE: 3
-          RUST_TEST_THREADS: 1
+          KAFKA_CLUSTER_SIZE: "3"
       - name: Dump logs on failure
         if: failure()
         working-directory: tests
@@ -176,23 +178,18 @@ jobs:
 
   # ────────────────────────────────────────────────────────────
   # Integration tests – SASL (PLAIN)
-  # Uses docker compose from tests/ directory.
   # ────────────────────────────────────────────────────────────
   integration-sasl:
     name: Integration (SASL)
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || github.event.inputs.run_integration_sasl == 'true') }}
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tests
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build tests
-        working-directory: .
-        run: cargo test --no-run --features integration_tests
+      - uses: taiki-e/install-action@nextest
       - name: Start SASL broker
+        working-directory: tests
         run: |
           docker compose -f docker-compose.sasl.yml up -d
           echo -n "  kafka-sasl-broker... "
@@ -206,14 +203,13 @@ jobs:
             sleep 1
           done
       - name: Run SASL auth tests
-        working-directory: .
-        run: cargo test --test auth --features integration_tests -- --nocapture
+        run: cargo nextest run --profile ci --features integration_tests --test auth
         env:
           KAFKA_BOOTSTRAP_SASL: 127.0.0.1:9094
+          KAFKA_CLUSTER_SIZE: "1"
           SASL_MECHANISM: PLAIN
           SASL_USERNAME: admin
           SASL_PASSWORD: admin-secret
-          RUST_TEST_THREADS: 1
       - name: Dump logs on failure
         if: failure()
         working-directory: tests
@@ -225,25 +221,21 @@ jobs:
 
   # ────────────────────────────────────────────────────────────
   # Integration tests – TLS (mTLS required)
-  # Uses docker compose from tests/ directory.
   # ────────────────────────────────────────────────────────────
   integration-tls:
     name: Integration (TLS)
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || github.event.inputs.run_integration_tls == 'true') }}
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tests
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build tests
-        working-directory: .
-        run: cargo test --no-run --features integration_tests
+      - uses: taiki-e/install-action@nextest
       - name: Generate TLS certificates
+        working-directory: tests
         run: ./gen-certs.sh
       - name: Start TLS broker
+        working-directory: tests
         run: |
           docker compose -f docker-compose.tls.yml up -d
           echo -n "  kafka-tls-broker... "
@@ -257,11 +249,10 @@ jobs:
             sleep 1
           done
       - name: Run TLS tests
-        working-directory: .
-        run: cargo test --test tls --features integration_tests -- --nocapture
+        run: cargo nextest run --profile ci --features integration_tests --test tls
         env:
           KAFKA_BOOTSTRAP_TLS: 127.0.0.1:9093
-          RUST_TEST_THREADS: 1
+          KAFKA_CLUSTER_SIZE: "1"
       - name: Dump logs on failure
         if: failure()
         working-directory: tests
@@ -272,24 +263,65 @@ jobs:
         run: docker compose -f docker-compose.tls.yml down -v
 
   # ────────────────────────────────────────────────────────────
+  # Integration tests – ACL (StandardAuthorizer)
+  # ────────────────────────────────────────────────────────────
+  integration-acl:
+    name: Integration (ACL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Start ACL broker
+        working-directory: tests
+        run: |
+          docker compose -f docker-compose.acl.yml up -d
+          echo -n "  kafka-acl-broker... "
+          for i in $(seq 1 120); do
+            if docker exec kafka-acl-broker \
+              bash -c "echo > /dev/tcp/127.0.0.1/9098" 2>/dev/null; then
+              sleep 5
+              echo "ready (~${i}s)"
+              break
+            fi
+            if [ "$i" -eq 120 ]; then
+              echo "timeout"
+              docker compose -f docker-compose.acl.yml logs
+              exit 1
+            fi
+            sleep 1
+          done
+      - name: Run ACL tests
+        run: cargo nextest run --profile ci --features integration_tests --test acl
+        env:
+          KAFKA_BOOTSTRAP_ACL: 127.0.0.1:9098
+          KAFKA_CLUSTER_SIZE: "1"
+      - name: Dump logs on failure
+        if: failure()
+        working-directory: tests
+        run: docker compose -f docker-compose.acl.yml logs
+      - name: Stop ACL broker
+        if: always()
+        working-directory: tests
+        run: docker compose -f docker-compose.acl.yml down -v
+
+  # ────────────────────────────────────────────────────────────
   # Integration tests – Kerberos / GSSAPI
   # Requires KDC (MIT krb5) + Kafka with GSSAPI listener.
   # ────────────────────────────────────────────────────────────
   integration-kerberos:
     name: Integration (Kerberos)
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || github.event.inputs.run_integration_kerberos == 'true') }}
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tests
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build tests
-        working-directory: .
-        run: cargo test --no-run --features integration_tests
+      - uses: taiki-e/install-action@nextest
       - name: Start KDC + Kerberos Kafka broker
+        working-directory: tests
         run: |
           docker compose -f docker-compose.kerberos.yml up -d --build
           echo -n "  kafka-kerberos-broker... "
@@ -310,6 +342,7 @@ jobs:
             sleep 2
           done
       - name: Wait for keytab
+        working-directory: tests
         run: |
           for i in $(seq 1 30); do
             if [ -f fixtures/kerberos/keytabs/client.keytab ]; then
@@ -323,17 +356,17 @@ jobs:
             sleep 2
           done
       - name: Run Kerberos tests
-        working-directory: .
         run: >
-          cargo test --test kerberos --test kerberos_service_ticket
-          --features integration_tests -- --nocapture
+          cargo nextest run --profile ci --features integration_tests
+          --test kerberos
+          --test kerberos_service_ticket
+          --test reproduce_0x7b
         env:
           KAFKA_BOOTSTRAP_KERBEROS: 127.0.0.1:9096
           KERBEROS_KEYTAB: tests/fixtures/kerberos/keytabs/client.keytab
           KERBEROS_KDC_HOST: localhost
           KERBEROS_KDC_PORT: "8888"
-          KAFKA_CLUSTER_SIZE: 1
-          RUST_TEST_THREADS: 1
+          KAFKA_CLUSTER_SIZE: "1"
       - name: Dump logs on failure
         if: failure()
         working-directory: tests
@@ -350,34 +383,24 @@ jobs:
   # ────────────────────────────────────────────────────────────
   integration-kerberos-multi:
     name: Integration (Kerberos multi-broker)
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || github.event.inputs.run_integration_kerberos_multi == 'true') }}
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tests
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install musl toolchain
+      - uses: taiki-e/install-action@nextest
+      - name: Resolve broker hostnames on host
         run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools cmake perl
-          rustup target add x86_64-unknown-linux-musl
-      - name: Build static test binary (musl)
-        working-directory: .
-        run: |
-          # Do not glob target/*/debug/deps/ for the test binary: Cargo's
-          # artifact layout is not stable (it currently places test
-          # executables under target/<triple>/debug/build/.../out/).
-          scripts/build-test-binary.sh kerberos_multi \
-            x86_64-unknown-linux-musl target/test-bin/kerberos_multi
+          echo "127.0.0.1 broker1.example.com broker2.example.com broker3.example.com" \
+            | sudo tee -a /etc/hosts
       - name: Start KDC + Kerberos multi-broker cluster
+        working-directory: tests
         run: |
           docker compose -f docker-compose.kerberos-multi.yml up -d --build
           # Wait for the keytab so the test binary can load it immediately.
           # Brokers take ~15-30s for GSSAPI login + KRaft quorum; the test
-          # binary itself has 20 retries (3s each) and polls metadata until
-          # all 3 brokers appear, so we don't need a fine-grained port probe.
+          # itself retries connecting and polls metadata with hard deadlines.
           echo -n "  Waiting for keytab... "
           for i in $(seq 1 30); do
             if [ -f fixtures/kerberos-multi/keytabs/client.keytab ]; then
@@ -392,7 +415,6 @@ jobs:
           done
           echo "  Giving brokers time for GSSAPI init + KRaft quorum..."
           sleep 30
-          # Quick sanity check: containers should still be running.
           for c in kafka-kerberos-1 kafka-kerberos-2 kafka-kerberos-3; do
             state=$(docker inspect -f '{{.State.Running}}' "${c}" 2>/dev/null)
             if [ "${state}" != "true" ]; then
@@ -403,10 +425,14 @@ jobs:
           done
           echo "  All 3 brokers running, keytab ready."
       - name: Run multi-broker Kerberos tests
-        working-directory: tests
-        # 测试在 compose 网络内的 test-runner 容器中编译运行, 容器网络
-        # 解析 broker1/2/3.example.com 与 kdc-multi.example.com, 无需 /etc/hosts。
-        run: docker compose -f docker-compose.kerberos-multi.yml run --rm test-runner
+        run: cargo nextest run --profile ci --features integration_tests --test kerberos_multi
+        env:
+          KAFKA_BOOTSTRAP_KERBEROS_MULTI: broker1.example.com:19096
+          KERBEROS_KEYTAB_MULTI: tests/fixtures/kerberos-multi/keytabs/client.keytab
+          KERBEROS_KDC_HOST: localhost
+          KERBEROS_KDC_PORT: "8889"
+          KERBEROS_REALM: MULTI.EXAMPLE.COM
+          KAFKA_CLUSTER_SIZE: "3"
       - name: Dump logs on failure
         if: failure()
         working-directory: tests
@@ -415,3 +441,57 @@ jobs:
         if: always()
         working-directory: tests
         run: docker compose -f docker-compose.kerberos-multi.yml down -v
+
+  # ────────────────────────────────────────────────────────────
+  # Integration tests – Java mixed consumer-group interop
+  # ────────────────────────────────────────────────────────────
+  integration-java-interop:
+    name: Integration (Java interop)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      kafka:
+        image: apache/kafka:4.3.0
+        ports:
+          - 29092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:29092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS: classic
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+          CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Extract kafka-clients jars from the Kafka image
+        run: |
+          docker create --name kafka-interop-libs apache/kafka:4.3.0
+          docker cp kafka-interop-libs:/opt/kafka/libs ./kafka-interop-libs
+          docker rm kafka-interop-libs
+      - name: Run Java interop tests
+        run: cargo nextest run --profile ci --features integration_tests --test java_interop
+        env:
+          KAFKA_BOOTSTRAP: 127.0.0.1:29092
+          KAFKA_CLUSTER_SIZE: "1"
+          KAFKA_INTEROP_JAVA: "1"
+          KAFKA_INTEROP_KAFKA_LIBS: ${{ github.workspace }}/kafka-interop-libs
