@@ -62,7 +62,7 @@ fn add_ones_complement(a: &[u8], b: &[u8]) -> Vec<u8> {
 /// key length in bits, e.g. `key_len * 8`).
 pub fn nfold(data: &[u8], size: usize) -> Vec<u8> {
     assert!(
-        size % 8 == 0,
+        size.is_multiple_of(8),
         "nfold size must be a multiple of 8 bits, got {size}"
     );
     let out_bytes = size / 8;
