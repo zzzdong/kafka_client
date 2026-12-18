@@ -216,6 +216,51 @@ fn decode_ctx_int(data: &[u8]) -> Result<i64> {
     decode_int(content)
 }
 
+/// Decode `[n] KerberosFlags` (RFC 4120 §5.2.8): a context-wrapped BIT STRING
+/// (tag `0x03`, first content byte = number of unused trailing bits).
+///
+/// Real KDCs (MIT krb5, SunJGSS) encode TicketFlags as a BIT STRING; older
+/// internal test encoders emitted an INTEGER. Accept both forms, returning the
+/// 32-bit flag mask for the BIT STRING form.
+fn decode_ctx_flags(data: &[u8]) -> Result<i32> {
+    let (tag, content, _) = take_tlv(data)?;
+    match tag {
+        0x03 => {
+            let (&unused_bits, bits) = content
+                .split_first()
+                .ok_or_else(|| KerberosError::Asn1("empty BIT STRING".into()))?;
+            if unused_bits > 7 {
+                return Err(KerberosError::Asn1(format!(
+                    "invalid BIT STRING unused-bits count: {unused_bits}"
+                )));
+            }
+            if bits.is_empty() {
+                return Ok(0);
+            }
+            if bits.len() > 4 {
+                return Err(KerberosError::Asn1(format!(
+                    "KerberosFlags too wide: {} bytes (max 4)",
+                    bits.len()
+                )));
+            }
+            let mut raw: u32 = 0;
+            for (i, &byte) in bits.iter().enumerate() {
+                raw |= u32::from(byte) << (8 * (3 - i));
+            }
+            // The mask occupies the most significant bits; zero the unused
+            // low-order padding bits so only actual flags remain.
+            if unused_bits > 0 {
+                raw &= !(((1u64 << unused_bits) - 1) as u32);
+            }
+            Ok(raw as i32)
+        }
+        0x02 => decode_int(content).map(|v| v as i32),
+        other => Err(KerberosError::Asn1(format!(
+            "expected KerberosFlags BIT STRING (0x03) or INTEGER (0x02), got 0x{other:02x}"
+        ))),
+    }
+}
+
 // ----------------------------- 结构定义 -----------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -802,7 +847,11 @@ pub fn encode_enc_kdc_rep_part(part: &EncKdcRepPart, app_tag: u8) -> Vec<u8> {
     let mut inner = Vec::new();
     inner.extend(tlv_ctx(0, &encode_enc_key(&part.key)));
     inner.extend(ctx_int(2, part.nonce));
-    inner.extend(ctx_int(4, part.flags));
+    // TicketFlags is a BIT STRING (RFC 4120 §5.2.8): 0 unused bits + 32 bits.
+    let mut flags = Vec::with_capacity(5);
+    flags.push(0u8);
+    flags.extend_from_slice(&(part.flags as u32).to_be_bytes());
+    inner.extend(tlv_ctx(4, &tlv(0x03, &flags)));
     inner.extend(tlv_ctx(5, &tlv(0x18, part.authtime.as_bytes())));
     if let Some(ref st) = part.starttime {
         inner.extend(tlv_ctx(6, &tlv(0x18, st.as_bytes())));
@@ -960,7 +1009,7 @@ pub fn decode_enc_kdc_rep_part(data: &[u8]) -> Result<EncKdcRepPart> {
     let fields = collect_tlvs(seq_content)?;
     let key = decode_enc_key(field(&fields, 0xA0)?)?;
     let nonce = decode_ctx_int(field(&fields, 0xA2)?)? as i32;
-    let flags = decode_ctx_int(field(&fields, 0xA4)?)? as i32;
+    let flags = decode_ctx_flags(field(&fields, 0xA4)?)?;
     let authtime = {
         let cc = field(&fields, 0xA5)?;
         let (_t, s, _) = take_tlv(cc)?;
@@ -1233,6 +1282,24 @@ mod tests {
         assert!(decode_int(&[0xFF, 0x80]).is_err());
         // Empty INTEGER.
         assert!(decode_int(&[]).is_err());
+    }
+
+    #[test]
+    fn decode_ctx_flags_accepts_bit_string_and_legacy_integer() {
+        // MIT krb5 / SunJGSS encode TicketFlags as a BIT STRING with 0 unused
+        // bits followed by the 32-bit flag mask.
+        let bit_string = [0x03, 0x05, 0x00, 0x40, 0x20, 0x00, 0x00];
+        assert_eq!(decode_ctx_flags(&bit_string).unwrap(), 0x4020_0000);
+        // Legacy INTEGER encodings (internal roundtrip encoder before the fix).
+        assert_eq!(decode_ctx_flags(&[0x02, 0x01, 0x00]).unwrap(), 0);
+        assert_eq!(
+            decode_ctx_flags(&[0x02, 0x04, 0x12, 0x34, 0x56, 0x78]).unwrap(),
+            0x1234_5678
+        );
+        // Malformed BIT STRING forms are rejected.
+        assert!(decode_ctx_flags(&[0x03, 0x00]).is_err());
+        assert!(decode_ctx_flags(&[0x03, 0x02, 0x08, 0x00]).is_err());
+        assert!(decode_ctx_flags(&[0x04, 0x01, 0x00]).is_err());
     }
 
     #[test]
