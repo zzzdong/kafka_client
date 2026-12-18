@@ -165,10 +165,7 @@ async fn test_transactional_offset_commit() {
         let mut consumer = client
             .consumer(ConsumerConfig::new().with_group_id(&group).with_earliest())
             .expect("Failed to create consumer");
-        consumer
-            .subscribe(vec![topic.clone()])
-            .await
-            .expect("subscribe");
+        common::subscribe_with_retry(&mut consumer, vec![topic.clone()]).await;
         consumer
             .poll_timeout(Duration::from_secs(10))
             .await

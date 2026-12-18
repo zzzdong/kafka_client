@@ -41,10 +41,7 @@ async fn test_offset_reset_policies() {
         let mut consumer = client
             .consumer(consumer_config(&group, AutoOffsetReset::Latest))
             .expect("Failed to create consumer");
-        consumer
-            .subscribe(vec![latest_topic.clone()])
-            .await
-            .unwrap();
+        common::subscribe_with_retry(&mut consumer, vec![latest_topic.clone()]).await;
 
         wait_for_assignment(&consumer, Duration::from_secs(30)).await;
 

@@ -46,7 +46,7 @@ async fn test_consumer_seek_to_earliest() {
             )
             .expect("Failed to create consumer");
 
-        consumer.subscribe(vec![topic.clone()]).await.unwrap();
+        common::subscribe_with_retry(&mut consumer, vec![topic.clone()]).await;
 
         let assignment = wait_for_assignment(&consumer, Duration::from_secs(30)).await;
         let total: usize = assignment.values().map(|v| v.len()).sum();

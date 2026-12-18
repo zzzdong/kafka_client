@@ -99,6 +99,44 @@ pub fn cluster_size() -> usize {
         .unwrap_or(3)
 }
 
+/// Parse a Kafka version string such as `4.2.0` or `apache/kafka:4.2.0`.
+fn parse_kafka_version(value: &str) -> Option<(u32, u32, u32)> {
+    let value = value.rsplit('/').next().unwrap_or(value);
+    let value = value.strip_prefix('v').unwrap_or(value);
+    let mut parts = value.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|part| part.split('-').next())
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Version of the broker under test, when known from `KAFKA_VERSION` or the
+/// `KAFKA_IMAGE` tag. `None` means "assume a current broker" for local test
+/// runs that manage the cluster manually.
+pub fn kafka_version() -> Option<(u32, u32, u32)> {
+    let raw = std::env::var("KAFKA_VERSION").ok().or_else(|| {
+        std::env::var("KAFKA_IMAGE")
+            .ok()
+            .and_then(|image| image.rsplit(':').next().map(str::to_string))
+    })?;
+    parse_kafka_version(&raw)
+}
+
+/// Whether the broker under test is at least `required`.
+///
+/// Returns true when the version is unknown so local `cargo test` runs against
+/// a manually managed current broker behave normally.
+pub fn kafka_version_at_least(required: (u32, u32, u32)) -> bool {
+    match kafka_version() {
+        Some(version) => version >= required,
+        None => true,
+    }
+}
+
 pub async fn build_test_client() -> Client {
     Client::builder(bootstrap_addrs())
         .with_client_id("integration-test")
@@ -293,6 +331,31 @@ where
             panic!("Timed out after {timeout:?} waiting for {description}");
         }
         sleep(interval).await;
+    }
+}
+
+/// Subscribe a consumer, retrying transient broker errors.
+///
+/// A freshly created topic can briefly reject the offset lookup inside
+/// `subscribe()` with a retriable broker error (for example
+/// `UNKNOWN_TOPIC_OR_PARTITION` / `NOT_LEADER_OR_FOLLOWER`) while the leader
+/// finishes initializing. Retrying with a hard deadline keeps the tests stable
+/// across broker versions without hiding non-retriable failures.
+pub async fn subscribe_with_retry(consumer: &mut Consumer, topics: Vec<String>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match consumer.subscribe(topics.clone()).await {
+            Ok(()) => return,
+            Err(error) if error.is_retryable() && tokio::time::Instant::now() < deadline => {
+                eprintln!("  subscribe transient error: {error}; retrying");
+            }
+            Err(error) => panic!("subscribe failed: {error}"),
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("subscribe did not succeed within 15s");
+        }
+        sleep(remaining.min(Duration::from_millis(250))).await;
     }
 }
 
@@ -600,7 +663,7 @@ pub async fn consume_all_timeout(
     let mut consumer = client
         .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
         .expect("failed to create consumer");
-    consumer.subscribe(vec![topic.to_string()]).await.unwrap();
+    subscribe_with_retry(&mut consumer, vec![topic.to_string()]).await;
 
     // No assignment wait loop — consumer auto-joins on first poll().
     let mut all = Vec::new();

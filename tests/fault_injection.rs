@@ -420,6 +420,10 @@ async fn consumer_recovers_from_stale_metadata_after_topic_recreate() {
 #[tokio::test]
 async fn producer_recovers_after_topic_delete_and_recreate() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 1, 0)) {
+            println!("  SKIP: producer stale-topic-id recovery requires Kafka >= 4.1");
+            return;
+        }
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
         let ctx = TestContext::new().await;
         let admin_client = ctx.client();
@@ -546,6 +550,10 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
 #[tokio::test]
 async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 2, 0)) {
+            println!("  SKIP: OffsetFetch stale-topic-id recovery requires Kafka >= 4.2");
+            return;
+        }
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
         let ctx = TestContext::new().await;
         let admin_client = ctx.client();
@@ -901,6 +909,10 @@ fn value_of(record: &kafka_client::ConsumerRecord) -> String {
 #[tokio::test]
 async fn l3_producer_single_send_self_heals_after_topic_recreate() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 1, 0)) {
+            println!("  SKIP: producer stale-topic-id recovery requires Kafka >= 4.1");
+            return;
+        }
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
         let ctx = TestContext::new().await;
         let admin_client = ctx.client();
@@ -1037,6 +1049,10 @@ async fn l3_producer_single_send_self_heals_after_topic_recreate() {
 #[tokio::test]
 async fn m1_group_subscribe_surfaces_retryable_error_when_topic_stays_missing() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 2, 0)) {
+            println!("  SKIP: OffsetFetch stale-topic-id error semantics require Kafka >= 4.2");
+            return;
+        }
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
         let ctx = TestContext::new().await;
         let admin_client = ctx.client();
@@ -1272,6 +1288,10 @@ async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
 #[tokio::test]
 async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 2, 0)) {
+            println!("  SKIP: OffsetCommit stale-topic-id refresh requires Kafka >= 4.2");
+            return;
+        }
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
         let ctx = TestContext::new().await;
         let admin_client = ctx.client();
@@ -1440,6 +1460,10 @@ async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
 #[tokio::test]
 async fn m4_offset_commit_preserves_broker_error_when_topic_stays_missing() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 2, 0)) {
+            println!("  SKIP: OffsetCommit stale-topic-id error semantics require Kafka >= 4.2");
+            return;
+        }
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
         let ctx = TestContext::new().await;
         let admin_client = ctx.client();

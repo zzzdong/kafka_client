@@ -653,10 +653,12 @@ async fn test_admin_group_lifecycle() {
             .iter()
             .find(|d| d.group_id == missing_group)
             .expect("unknown group entry missing");
-        assert_eq!(
-            unknown.error_code,
-            KafkaErrorCode::GROUP_ID_NOT_FOUND,
-            "unknown group should report GROUP_ID_NOT_FOUND: {unknown:?}"
+        // Newer brokers report GROUP_ID_NOT_FOUND; older 3.9-era brokers
+        // describe the unknown group as error-free with state "Dead".
+        assert!(
+            unknown.error_code == KafkaErrorCode::GROUP_ID_NOT_FOUND
+                || (unknown.error_code.is_ok() && unknown.state == "Dead"),
+            "unknown group should report GROUP_ID_NOT_FOUND (or Dead state): {unknown:?}"
         );
         assert!(unknown.members.is_empty());
 

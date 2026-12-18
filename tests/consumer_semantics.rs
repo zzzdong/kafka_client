@@ -77,6 +77,10 @@ fn display_value(record: &kafka_client::ConsumerRecord) -> String {
 #[tokio::test]
 async fn read_committed_filters_aborted_and_keeps_committed() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 0, 0)) {
+            println!("  SKIP: transactional isolation semantics require Kafka >= 4.0");
+            return;
+        }
         setup().await;
         let ctx = TestContext::new().await;
         let client = ctx.client();
@@ -437,6 +441,10 @@ async fn tombstone_null_value_roundtrips_and_is_distinct_from_empty_value() {
 #[tokio::test]
 async fn transactional_tombstones_respect_read_committed() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 0, 0)) {
+            println!("  SKIP: transactional isolation semantics require Kafka >= 4.0");
+            return;
+        }
         setup().await;
         let ctx = TestContext::new().await;
         let client = ctx.client();

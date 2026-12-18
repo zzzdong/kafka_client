@@ -816,6 +816,10 @@ async fn test_buffered_record_expires_without_flush_even_with_long_linger() {
 #[tokio::test]
 async fn test_commit_fails_after_record_failure_and_abort_recovers() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 0, 0)) {
+            println!("  SKIP: transactional producer semantics require Kafka >= 4.0");
+            return;
+        }
         setup().await;
         let ctx = TestContext::new().await;
         let client = ctx.client();
@@ -942,6 +946,10 @@ async fn test_commit_fails_after_record_failure_and_abort_recovers() {
 #[tokio::test]
 async fn test_read_committed_sees_only_committed_transaction() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 0, 0)) {
+            println!("  SKIP: transactional producer semantics require Kafka >= 4.0");
+            return;
+        }
         setup().await;
         let ctx = TestContext::new().await;
         let client = ctx.client();
@@ -1004,7 +1012,7 @@ async fn test_read_committed_sees_only_committed_transaction() {
                     .with_max_wait(Duration::from_secs(2)),
             )
             .expect("Failed to create consumer");
-        consumer.subscribe(vec![topic.clone()]).await.unwrap();
+        common::subscribe_with_retry(&mut consumer, vec![topic.clone()]).await;
         let mut values = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while values.is_empty() && Instant::now() < deadline {

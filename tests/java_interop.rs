@@ -882,11 +882,10 @@ async fn java_first_mixed_group_assigns_and_consumes_exactly_once() {
             .expect("failed to create Rust consumer");
         tokio::time::timeout(
             Duration::from_secs(25),
-            consumer.subscribe(vec![topic.clone()]),
+            common::subscribe_with_retry(&mut consumer, vec![topic.clone()]),
         )
         .await
-        .expect("Rust subscribe must not hang while joining the Java-led group")
-        .expect("Rust subscribe failed");
+        .expect("Rust subscribe must not hang while joining the Java-led group");
 
         // Wait for the mixed assignment + all 8 records, then listen for a
         // little longer to catch any duplicate re-delivery.
@@ -1027,11 +1026,10 @@ async fn rust_first_mixed_group_assigns_and_consumes_exactly_once() {
             .expect("failed to create Rust consumer");
         tokio::time::timeout(
             Duration::from_secs(25),
-            consumer.subscribe(vec![topic.clone()]),
+            common::subscribe_with_retry(&mut consumer, vec![topic.clone()]),
         )
         .await
-        .expect("Rust subscribe must not hang")
-        .expect("Rust subscribe failed");
+        .expect("Rust subscribe must not hang");
         let initial_assignment = rust_assignment(&consumer, &topic).await;
         assert_eq!(
             initial_assignment,

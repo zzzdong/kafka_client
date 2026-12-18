@@ -43,7 +43,7 @@ async fn test_consumer_group_assignment() {
         let mut c1 = client
             .consumer(consumer_config(&group, AutoOffsetReset::Earliest))
             .expect("Failed to create consumer");
-        c1.subscribe(vec![topic.clone()]).await.unwrap();
+        common::subscribe_with_retry(&mut c1, vec![topic.clone()]).await;
 
         let assignment = wait_for_assignment(&c1, Duration::from_secs(30)).await;
 
@@ -72,7 +72,7 @@ async fn test_consumer_group_rebalance() {
         let mut c1 = client
             .consumer(consumer_config(&group, AutoOffsetReset::Earliest))
             .expect("Failed to create consumer");
-        c1.subscribe(vec![topic.clone()]).await.unwrap();
+        common::subscribe_with_retry(&mut c1, vec![topic.clone()]).await;
 
         let a1 = wait_for_assignment(&c1, Duration::from_secs(30)).await;
         let total1 = total_partitions(&a1);
@@ -84,7 +84,7 @@ async fn test_consumer_group_rebalance() {
         let mut c2 = c2_client
             .consumer(consumer_config(&group, AutoOffsetReset::Earliest))
             .expect("Failed to create consumer");
-        c2.subscribe(vec![topic.clone()]).await.unwrap();
+        common::subscribe_with_retry(&mut c2, vec![topic.clone()]).await;
 
         let a2 = wait_for_assignment(&c2, Duration::from_secs(30)).await;
         let total2_initial = total_partitions(&a2);
@@ -164,7 +164,7 @@ async fn test_consumer_group_sticky_assignment() {
         let mut c1 = client
             .consumer(sticky_config())
             .expect("Failed to create consumer");
-        c1.subscribe(vec![topic.clone()]).await.unwrap();
+        common::subscribe_with_retry(&mut c1, vec![topic.clone()]).await;
         let a1 = wait_for_assignment(&c1, Duration::from_secs(30)).await;
         let a1_parts: HashSet<i32> = a1.values().flat_map(|v| v.iter()).copied().collect();
         assert_eq!(a1_parts.len(), 4, "single consumer should own all partitions");
@@ -175,7 +175,7 @@ async fn test_consumer_group_sticky_assignment() {
         let mut c2 = c2_client
             .consumer(sticky_config())
             .expect("Failed to create consumer");
-        c2.subscribe(vec![topic.clone()]).await.unwrap();
+        common::subscribe_with_retry(&mut c2, vec![topic.clone()]).await;
         wait_for_assignment(&c2, Duration::from_secs(30)).await;
         let a2_parts = wait_until(
             "sticky rebalance to assign 2 partitions to consumer 2",
