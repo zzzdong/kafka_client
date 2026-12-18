@@ -16,45 +16,21 @@
 
 mod common;
 
-use common::{build_test_client, compose, run_with_timeout};
-use kafka_client::admin::{AdminClient, GroupOffsetError, NewTopic, OffsetCommitSpec};
+use common::{TestContext, compose, run_with_timeout, wait_until};
+use kafka_client::admin::{GroupOffsetError, NewTopic, OffsetCommitSpec};
 use kafka_client::{ConsumerConfig, KafkaErrorCode};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
-}
-
-fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{name}-{nanos}")
-}
-
-/// Delete a topic created by a test and assert that the deletion succeeded.
-///
-/// Cleanup must not silently pass on a failed `DeleteTopics` result: a
-/// non-`NONE` error code is a failed cleanup, not a successful request.
-async fn cleanup_topic(admin: &AdminClient, topic: &str) {
-    let result = admin
-        .delete_topic(topic)
-        .await
-        .unwrap_or_else(|e| panic!("cleanup delete_topic({topic}) request failed: {e}"));
-    assert!(
-        result.is_success(),
-        "cleanup delete_topic({topic}) failed: {} ({:?})",
-        result.error_code,
-        result.error_message
-    );
 }
 
 #[tokio::test]
 async fn test_admin_topic_and_cluster_operations() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
 
         // Cluster inspection.
@@ -114,7 +90,7 @@ async fn test_admin_topic_and_cluster_operations() {
         // values are passed on purpose: create_topics must ignore them and send
         // num_partitions=-1, replication_factor=-1 as Kafka requires whenever
         // replica assignments are present.
-        let assigned_topic = unique("admin-assigned");
+        let assigned_topic = ctx.unique_topic("admin-assigned");
         let broker_id = cluster.brokers[0].id;
         let result = admin
             .create_topic(
@@ -128,7 +104,7 @@ async fn test_admin_topic_and_cluster_operations() {
             "create topic with assignments failed: {}",
             result.error_code
         );
-        common::wait_for_topic_ready(&client, &assigned_topic, 1).await;
+        common::wait_for_topic_ready(client, &assigned_topic, 1).await;
         let assigned = admin
             .describe_topics(std::slice::from_ref(&assigned_topic))
             .await
@@ -145,13 +121,13 @@ async fn test_admin_topic_and_cluster_operations() {
         );
 
         // Regular topic + describe + list + delete.
-        let topic = unique("admin-topic");
+        let topic = ctx.unique_topic("admin-topic");
         let result = admin
             .create_topic(&NewTopic::new(topic.clone(), 3, 1))
             .await
             .expect("create_topic");
         assert!(result.is_success() || result.already_exists());
-        common::wait_for_topic_ready(&client, &topic, 3).await;
+        common::wait_for_topic_ready(client, &topic, 3).await;
 
         let descriptions = admin
             .describe_topics(std::slice::from_ref(&topic))
@@ -173,7 +149,7 @@ async fn test_admin_topic_and_cluster_operations() {
         );
 
         // A missing topic is reported per topic instead of failing the call.
-        let missing_topic = unique("admin-missing");
+        let missing_topic = common::unique("admin-missing");
         let missing = admin
             .describe_topics(std::slice::from_ref(&missing_topic))
             .await
@@ -206,7 +182,7 @@ async fn test_admin_topic_and_cluster_operations() {
 
         // Deleting a topic that does not exist must surface the broker error
         // per topic (not silently succeed and not fail the whole call).
-        let missing_delete = unique("admin-delete-missing");
+        let missing_delete = common::unique("admin-delete-missing");
         let deleted_missing = admin
             .delete_topics(std::slice::from_ref(&missing_delete))
             .await
@@ -221,7 +197,7 @@ async fn test_admin_topic_and_cluster_operations() {
         );
         assert!(!deleted_missing[0].is_success());
 
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -230,13 +206,14 @@ async fn test_admin_topic_and_cluster_operations() {
 async fn test_admin_commit_and_fetch_offsets_roundtrip() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-commit");
-        let topic = unique("admin-offset-topic");
+        let group = ctx.unique_group("admin-cg-commit");
+        let topic = ctx.unique_topic("admin-offset-topic");
 
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let cached = client.metadata().get_topic(&topic).await;
         println!(
@@ -244,18 +221,39 @@ async fn test_admin_commit_and_fetch_offsets_roundtrip() {
             cached.map(|t| (t.name, t.topic_id))
         );
 
-        let commit_results = admin
-            .commit_offsets(
-                &group,
-                &[OffsetCommitSpec {
-                    topic: topic.clone(),
-                    partition: 0,
-                    offset: 42,
-                    metadata: Some("admin".to_string()),
-                }],
-            )
-            .await
-            .expect("admin commit_offsets");
+        // On a fresh broker the group coordinator may still be initializing
+        // (e.g. COORDINATOR_LOAD_IN_PROGRESS); retry only retriable broker
+        // codes with a hard deadline so the first-request transient does not
+        // make the test flaky.
+        let commit_results = wait_until(
+            "admin offset commit to be accepted",
+            Duration::from_secs(15),
+            Duration::from_millis(500),
+            || async {
+                let results = admin
+                    .commit_offsets(
+                        &group,
+                        &[OffsetCommitSpec {
+                            topic: topic.clone(),
+                            partition: 0,
+                            offset: 42,
+                            metadata: Some("admin".to_string()),
+                        }],
+                    )
+                    .await
+                    .expect("admin commit_offsets");
+                if results[0].error_code.is_ok() || !results[0].error_code.is_retriable() {
+                    Some(results)
+                } else {
+                    eprintln!(
+                        "  commit_offsets transient error {}; retrying",
+                        results[0].error_code
+                    );
+                    None
+                }
+            },
+        )
+        .await;
         assert_eq!(commit_results.len(), 1);
         assert!(commit_results[0].error_code.is_ok());
         assert_eq!(commit_results[0].topic.as_deref(), Some(topic.as_str()));
@@ -284,8 +282,7 @@ async fn test_admin_commit_and_fetch_offsets_roundtrip() {
             "lag should be computed when both offsets are known"
         );
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -297,14 +294,15 @@ async fn test_admin_commit_and_fetch_offsets_roundtrip() {
 async fn test_admin_commit_offsets_partial_failure_and_unknown_topic() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-partial");
-        let topic = unique("admin-partial-topic");
-        let unknown_topic = unique("admin-unknown-topic");
+        let group = ctx.unique_group("admin-cg-partial");
+        let topic = ctx.unique_topic("admin-partial-topic");
+        let unknown_topic = common::unique("admin-unknown-topic");
 
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let results = admin
             .commit_offsets(
@@ -392,8 +390,7 @@ async fn test_admin_commit_offsets_partial_failure_and_unknown_topic() {
             .unwrap_or_else(|| panic!("committed offset missing: {fetched:?}"));
         assert_eq!(offset.committed_offset, 5);
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -405,10 +402,11 @@ async fn test_admin_commit_offsets_partial_failure_and_unknown_topic() {
 async fn test_admin_reset_group_offsets_unknown_topic() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-reset-unknown");
-        let unknown_topic = unique("admin-reset-unknown-topic");
+        let group = ctx.unique_group("admin-cg-reset-unknown");
+        let unknown_topic = common::unique("admin-reset-unknown-topic");
 
         let results = admin
             .reset_group_offsets(
@@ -444,7 +442,7 @@ async fn test_admin_reset_group_offsets_unknown_topic() {
             fetched.errors
         );
 
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -455,9 +453,10 @@ async fn test_admin_reset_group_offsets_unknown_topic() {
 async fn test_admin_fetch_group_offsets_empty_group() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-empty");
+        let group = ctx.unique_group("admin-cg-empty");
 
         let offsets = admin
             .fetch_group_offsets(&group)
@@ -474,7 +473,7 @@ async fn test_admin_fetch_group_offsets_empty_group() {
         );
         assert!(offsets.is_complete());
 
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -490,13 +489,14 @@ async fn test_admin_fetch_group_offsets_empty_group() {
 async fn test_admin_fetch_group_offsets_negative_committed_offset_has_no_lag() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-negative-offset");
-        let topic = unique("admin-negative-offset-topic");
+        let group = ctx.unique_group("admin-cg-negative-offset");
+        let topic = ctx.unique_topic("admin-negative-offset-topic");
 
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let commit_results = admin
             .commit_offsets(
@@ -536,8 +536,7 @@ async fn test_admin_fetch_group_offsets_negative_committed_offset_has_no_lag() {
         );
         assert_eq!(offset.lag, None, "a -1 offset has no lag");
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -546,17 +545,18 @@ async fn test_admin_fetch_group_offsets_negative_committed_offset_has_no_lag() {
 async fn test_admin_group_lifecycle() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-lifecycle");
-        let topic = unique("admin-group-topic");
+        let group = ctx.unique_group("admin-cg-lifecycle");
+        let topic = ctx.unique_topic("admin-group-topic");
 
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
-        common::produce_messages(&client, &topic, 5).await;
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
+        common::produce_messages(client, &topic, 5).await;
 
         // Create the group with a real consumer and committed offsets.
-        common::consume_all_timeout(&client, &group, &topic, 5, Duration::from_secs(20)).await;
+        common::consume_all_timeout(client, &group, &topic, 5, Duration::from_secs(20)).await;
 
         // Ensure the group has committed offsets (auto-commit may not have
         // fired yet after a fast consume) by committing explicitly.
@@ -634,7 +634,7 @@ async fn test_admin_group_lifecycle() {
 
         // An unknown group must be reported per group without hiding the
         // existing group's description.
-        let missing_group = unique("admin-cg-missing");
+        let missing_group = common::unique("admin-cg-missing");
         let mixed = admin
             .describe_groups(&[group.clone(), missing_group.clone()])
             .await
@@ -705,8 +705,7 @@ async fn test_admin_group_lifecycle() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -715,11 +714,12 @@ async fn test_admin_group_lifecycle() {
 async fn test_admin_config_alter_and_describe() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let topic = unique("admin-config");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let topic = ctx.unique_topic("admin-config");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         admin
             .alter_topic_configs(&topic, &[("retention.ms".into(), "3600000".into())])
@@ -737,8 +737,7 @@ async fn test_admin_config_alter_and_describe() {
             "altered config should be visible: {entries:?}"
         );
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -747,12 +746,13 @@ async fn test_admin_config_alter_and_describe() {
 async fn test_admin_delete_records() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let topic = unique("admin-delete-records");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
-        common::produce_messages(&client, &topic, 5).await;
+        let topic = ctx.unique_topic("admin-delete-records");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
+        common::produce_messages(client, &topic, 5).await;
 
         // Partition 0 exists; partition 99 does not. The existing partition
         // must still be deleted while the unknown partition is reported
@@ -802,8 +802,7 @@ async fn test_admin_delete_records() {
             records.len()
         );
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -812,12 +811,13 @@ async fn test_admin_delete_records() {
 async fn test_admin_reset_group_offsets() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-reset");
-        let topic = unique("admin-reset-topic");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let group = ctx.unique_group("admin-cg-reset");
+        let topic = ctx.unique_topic("admin-reset-topic");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let reset_results = admin
             .reset_group_offsets(&group, &[(topic.clone(), 0, 7)])
@@ -843,8 +843,7 @@ async fn test_admin_reset_group_offsets() {
             "reset offsets should be visible: {offsets:?}"
         );
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -861,13 +860,14 @@ async fn test_admin_reset_group_offsets() {
 async fn test_admin_fetch_group_offsets_reports_complete_results() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
         let admin = client.admin();
-        let group = unique("admin-cg-offsets-check");
-        let topic = unique("admin-offsets-check-topic");
+        let group = ctx.unique_group("admin-cg-offsets-check");
+        let topic = ctx.unique_topic("admin-offsets-check-topic");
 
-        common::create_topic(&client, &topic, 2).await;
-        common::wait_for_topic_ready(&client, &topic, 2).await;
+        common::create_topic(client, &topic, 2).await;
+        common::wait_for_topic_ready(client, &topic, 2).await;
 
         let commit_results = admin
             .commit_offsets(
@@ -923,8 +923,7 @@ async fn test_admin_fetch_group_offsets_reports_complete_results() {
             );
         }
 
-        cleanup_topic(&admin, &topic).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }

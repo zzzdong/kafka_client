@@ -13,8 +13,8 @@ mod common;
 
 use common::compose;
 use common::{
-    assert_cluster_size, build_test_client, cluster_size, consume_all, create_topic,
-    partition_leader_distribution, produce_messages,
+    TestContext, assert_cluster_size, cluster_size, consume_all, partition_leader_distribution,
+    produce_messages, run_with_timeout,
 };
 
 async fn setup() {
@@ -23,62 +23,84 @@ async fn setup() {
 
 #[tokio::test]
 async fn test_cluster_metadata_reports_multiple_brokers() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    let expected = cluster_size();
-    assert_cluster_size(&client, expected).await;
+        let expected = cluster_size();
+        assert_cluster_size(client, expected).await;
+        ctx.close().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_cluster_produce_consume_with_replication() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    create_topic(&client, "tc-cluster-basic", 3).await;
-    produce_messages(&client, "tc-cluster-basic", 9).await;
-    let records = consume_all(&client, "cg-cluster-basic", "tc-cluster-basic", 9).await;
+        let topic = ctx.create_topic("tc-cluster-basic", 3).await;
+        produce_messages(client, &topic, 9).await;
+        let group = ctx.unique_group("cg-cluster-basic");
+        let records = consume_all(client, &group, &topic, 9).await;
 
-    let mut parts: Vec<_> = records.iter().map(|r| r.partition).collect();
-    parts.sort();
-    parts.dedup();
-    println!("  Partitions used: {:?}", parts);
-    assert!(!parts.is_empty() && parts.len() <= 3);
+        let mut parts: Vec<_> = records.iter().map(|r| r.partition).collect();
+        parts.sort();
+        parts.dedup();
+        println!("  Partitions used: {:?}", parts);
+        assert!(!parts.is_empty() && parts.len() <= 3);
+        ctx.close().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_cluster_partition_leaders_are_distributed() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    create_topic(&client, "tc-cluster-leaders", 6).await;
+        let topic = ctx.create_topic("tc-cluster-leaders", 6).await;
 
-    let dist = partition_leader_distribution(&client, "tc-cluster-leaders").await;
+        let dist = partition_leader_distribution(client, &topic).await;
 
-    println!("  Leader distribution: {:?}", dist);
-    let distinct_leaders = dist.len();
+        println!("  Leader distribution: {:?}", dist);
+        let distinct_leaders = dist.len();
 
-    if cluster_size() >= 3 {
+        if cluster_size() >= 3 {
+            assert!(
+                distinct_leaders >= 2,
+                "Expected leaders distributed across at least 2 brokers, got {}",
+                distinct_leaders
+            );
+        }
         assert!(
-            distinct_leaders >= 2,
-            "Expected leaders distributed across at least 2 brokers, got {}",
-            distinct_leaders
+            distinct_leaders >= 1,
+            "Expected at least one broker to be leader"
         );
-    }
-    assert!(
-        distinct_leaders >= 1,
-        "Expected at least one broker to be leader"
-    );
+        ctx.close().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_cluster_consumer_group_with_multiple_brokers() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    create_topic(&client, "tc-cluster-group", 3).await;
-    produce_messages(&client, "tc-cluster-group", 6).await;
+        let topic = ctx.create_topic("tc-cluster-group", 3).await;
+        produce_messages(client, &topic, 6).await;
 
-    let records = consume_all(&client, "cg-cluster-group", "tc-cluster-group", 6).await;
-    assert!(records.len() >= 6);
+        let group = ctx.unique_group("cg-cluster-group");
+        let records = consume_all(client, &group, &topic, 6).await;
+        assert!(records.len() >= 6);
+        ctx.close().await.unwrap();
+    })
+    .await;
 }

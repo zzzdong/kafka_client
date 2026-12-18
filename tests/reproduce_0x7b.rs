@@ -14,7 +14,10 @@
 
 #![cfg(feature = "integration_tests")]
 
+mod common;
+
 use bytes::{BufMut, Bytes, BytesMut};
+use common::run_with_timeout;
 use kafka_client::protocol::{Request, Response};
 use kafka_client::protocol::{
     SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
@@ -57,6 +60,8 @@ async fn write_frame(stream: &mut tokio::net::TcpStream, payload: Bytes) -> std:
 
 #[tokio::test]
 async fn reproduce_0x7b_sunjgss_prefix() {
+    run_with_timeout(async {
+        common::compose::ensure(&common::compose::clusters::KERBEROS).await;
     let bootstrap = env_or("KAFKA_BOOTSTRAP_KERBEROS", "127.0.0.1:9096");
     let keytab_path = env_or(
         "KERBEROS_KEYTAB",
@@ -212,6 +217,8 @@ async fn reproduce_0x7b_sunjgss_prefix() {
          [APPLICATION 27] (0x7b);\n        decode_enc_ap_rep_part strips the outer wrapper and \
          correctly parses the echoed ctime/cusec."
     );
+    })
+    .await;
 }
 
 /// User scenario: drive the full GSSAPI handshake directly with `GssClient` +
@@ -223,6 +230,8 @@ async fn reproduce_0x7b_sunjgss_prefix() {
 /// non-strict mode" rule.
 #[tokio::test]
 async fn user_scenario_b_direct_gssclient_passes() {
+    run_with_timeout(async {
+        common::compose::ensure(&common::compose::clusters::KERBEROS).await;
     let bootstrap = env_or("KAFKA_BOOTSTRAP_KERBEROS", "127.0.0.1:9096");
     let keytab_path = env_or(
         "KERBEROS_KEYTAB",
@@ -352,4 +361,6 @@ async fn user_scenario_b_direct_gssclient_passes() {
     eprintln!(
         "[scenario_b] SUCCESS: direct GssClient path authenticated against the real broker under strict verification"
     );
+    })
+    .await;
 }

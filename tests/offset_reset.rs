@@ -3,10 +3,9 @@
 mod common;
 
 use common::compose;
-use common::{build_test_client, consumer_config};
+use common::{TestContext, consumer_config, run_with_timeout, wait_for_assignment};
 use kafka_client::AutoOffsetReset;
 use std::time::Duration;
-use tokio::time::sleep;
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
@@ -14,60 +13,57 @@ async fn setup() {
 
 #[tokio::test]
 async fn test_offset_reset_policies() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    common::create_topic(&client, "tc-reset", 2).await;
-    common::produce_messages(&client, "tc-reset", 5).await;
+        let earliest_topic = ctx.create_topic("tc-reset", 2).await;
+        common::produce_messages(client, &earliest_topic, 5).await;
 
-    {
-        let records = common::consume_all(&client, "cg-earliest", "tc-reset", 5).await;
-        println!(
-            "  Earliest consumer: {} messages (expected >=5)",
-            records.len()
-        );
-        assert!(
-            records.len() >= 5,
-            "Earliest should get at least 5 messages"
-        );
-    }
-
-    common::create_topic(&client, "tc-latest", 2).await;
-    common::produce_messages(&client, "tc-latest", 3).await;
-
-    let latest_client = build_test_client().await;
-    let mut consumer = latest_client
-        .consumer(consumer_config("cg-latest-test", AutoOffsetReset::Latest))
-        .expect("Failed to create consumer");
-    consumer
-        .subscribe(vec!["tc-latest".to_string()])
-        .await
-        .unwrap();
-
-    loop {
-        let a = consumer
-            .group()
-            .assignment()
-            .await
-            .expect("group assignment");
-        let total: usize = a.values().map(|v| v.len()).sum();
-        if total > 0 {
-            break;
+        {
+            let group = ctx.unique_group("cg-earliest");
+            let records = common::consume_all(client, &group, &earliest_topic, 5).await;
+            println!(
+                "  Earliest consumer: {} messages (expected >=5)",
+                records.len()
+            );
+            assert!(
+                records.len() >= 5,
+                "Earliest should get at least 5 messages"
+            );
         }
-        sleep(Duration::from_secs(1)).await;
-    }
 
-    let mut records = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while std::time::Instant::now() < deadline {
-        let r = consumer
-            .poll_timeout(Duration::from_millis(3000))
+        let latest_topic = ctx.create_topic("tc-latest", 2).await;
+        common::produce_messages(client, &latest_topic, 3).await;
+
+        let group = ctx.unique_group("cg-latest-test");
+        let mut consumer = client
+            .consumer(consumer_config(&group, AutoOffsetReset::Latest))
+            .expect("Failed to create consumer");
+        consumer
+            .subscribe(vec![latest_topic.clone()])
             .await
             .unwrap();
-        if r.is_empty() {
-            break;
+
+        wait_for_assignment(&consumer, Duration::from_secs(30)).await;
+
+        let mut records = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let r = consumer
+                .poll_timeout(remaining.min(Duration::from_millis(3000)))
+                .await
+                .unwrap();
+            if r.is_empty() {
+                break;
+            }
+            records.extend(r);
         }
-        records.extend(r);
-    }
-    println!("  Latest consumer: {} messages (may be 0)", records.len());
+        println!("  Latest consumer: {} messages (may be 0)", records.len());
+        consumer.close().await.expect("close consumer");
+        ctx.close().await.unwrap();
+    })
+    .await;
 }

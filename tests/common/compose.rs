@@ -9,8 +9,8 @@
 //!
 //! 1. Every call to `ensure()` re-resolves addresses from environment variables
 //!    or defaults
-//! 2. Global state only prevents duplicate compose starts (`AtomicBool`);
-//!    addresses are not cached
+//! 2. Global state serializes compose starts per cluster and still re-resolves
+//!    addresses from the environment on every call (addresses are not cached)
 //! 3. `bootstrap_addrs()` / `build_test_client()` in `common/mod.rs` are based
 //!    entirely on environment variables
 //! 4. Different cluster types (THREE_BROKER / SASL / TLS) are fully independent
@@ -29,7 +29,6 @@
 //! ```
 
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 // ============================================================================
@@ -152,10 +151,21 @@ pub mod clusters {
 }
 
 // ============================================================================
-// Global flag — only used to prevent duplicate compose starts
+// Global state — serialize auto-start per cluster and remember what this
+// process started (an externally managed cluster is never started/stopped).
 // ============================================================================
 
-static COMPOSE_STARTED: AtomicBool = AtomicBool::new(false);
+static COMPOSE_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STARTED_CLUSTERS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+static OWNED_CLUSTERS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+#[allow(clippy::manual_contains)]
+fn list_contains(list: &std::sync::Mutex<Vec<&'static str>>, name: &str) -> bool {
+    list.lock()
+        .expect("compose state mutex poisoned")
+        .iter()
+        .any(|n| *n == name)
+}
 
 // ============================================================================
 // Public API
@@ -166,27 +176,40 @@ static COMPOSE_STARTED: AtomicBool = AtomicBool::new(false);
 /// - If the corresponding environment variable is set (managed by
 ///   `run-all-tests.sh`), return immediately
 /// - Otherwise start docker-compose automatically and wait until ready
-/// - Starts only once per process (`AtomicBool` guard)
+/// - Starts once per process per cluster (serialized so concurrent tests wait
+///   until the cluster is actually ready)
 pub async fn ensure(cluster: &Cluster) {
-    // Environment variable is set → externally managed, skip completely
-    if is_externally_managed(cluster) {
+    // Environment variable set before this process started → externally
+    // managed, skip completely. If *we* set it while starting this cluster,
+    // wait for the in-flight start instead of returning too early.
+    if is_externally_managed(cluster) && !list_contains(&OWNED_CLUSTERS, cluster.name) {
+        return;
+    }
+    if list_contains(&STARTED_CLUSTERS, cluster.name) {
         return;
     }
 
-    // Set the environment variable before starting compose so concurrent tests
-    // can use the default address directly.
-    unsafe {
-        std::env::set_var(cluster.env_var, cluster.default_bootstrap);
-        std::env::set_var("KAFKA_CLUSTER_SIZE", cluster.default_size.to_string());
-    }
-
-    // Start compose only once (`AtomicBool` guard)
-    if COMPOSE_STARTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        eprintln!(">>> Compose already started by another test, reusing...");
+    // Serialize auto-starts so a concurrent test blocks until the cluster is
+    // actually ready instead of racing into a half-started broker.
+    let _guard = COMPOSE_START_LOCK.lock().await;
+    if list_contains(&STARTED_CLUSTERS, cluster.name) {
         return;
+    }
+    if !list_contains(&OWNED_CLUSTERS, cluster.name) {
+        if is_externally_managed(cluster) {
+            return;
+        }
+        // Set the environment variable before starting compose so concurrent
+        // tests can resolve the right bootstrap addresses, and remember that
+        // this process owns the cluster.
+        OWNED_CLUSTERS
+            .lock()
+            .expect("compose state mutex poisoned")
+            .push(cluster.name);
+        unsafe {
+            std::env::set_var(cluster.env_var, cluster.default_bootstrap);
+            std::env::set_var("KAFKA_CLUSTER_SIZE", cluster.default_size.to_string());
+        }
     }
 
     eprintln!(
@@ -195,6 +218,10 @@ pub async fn ensure(cluster: &Cluster) {
     );
     start_compose(cluster).await;
     wait_for_cluster(cluster).await;
+    STARTED_CLUSTERS
+        .lock()
+        .expect("compose state mutex poisoned")
+        .push(cluster.name);
 }
 
 /// Check whether the cluster is externally managed (environment variable is set)
@@ -303,7 +330,9 @@ async fn wait_for_cluster(cluster: &Cluster) {
         );
     } else {
         // Plaintext cluster: actually send a Metadata request to verify
-        for attempt in 1..=30 {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
             let client = kafka_client::Client::builder(addrs.clone())
                 .with_client_id("compose-wait")
                 .with_metadata_ttl(Duration::from_secs(5))
@@ -317,12 +346,11 @@ async fn wait_for_cluster(cluster: &Cluster) {
                     return;
                 }
             }
-            if std::time::Instant::now() + Duration::from_secs(3) > deadline {
+            if std::time::Instant::now() + Duration::from_secs(2) > deadline {
                 panic!("Timeout waiting for Kafka API at {:?}", addrs);
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        eprintln!("  [WARN] Kafka API not confirmed ready, continuing optimistically");
     }
 }
 

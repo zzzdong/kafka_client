@@ -9,15 +9,16 @@
 //! - access to localhost:9096 (Kafka SASL_PLAINTEXT)
 //!
 //! Environment variables:
-//! - KAFKA_BOOTSTRAP (default localhost:9096)
+//! - KAFKA_BOOTSTRAP_KERBEROS (default 127.0.0.1:9096)
 //! - KERBEROS_KEYTAB (default tests/fixtures/kerberos/keytabs/client.keytab)
 //! - KERBEROS_KDC_HOST (default localhost)
-//! - KERBEROS_KDC_PORT (default 88)
+//! - KERBEROS_KDC_PORT (default 8888)
 
 #![cfg(feature = "integration_tests")]
 
 mod common;
 
+use common::{TestContext, run_with_timeout};
 use kafka_client::KerberosCredentials;
 use std::time::Duration;
 
@@ -28,106 +29,109 @@ fn env_or(key: &str, default: &str) -> String {
 
 #[tokio::test]
 async fn test_kerberos_connect_and_metadata() {
-    common::compose::ensure(&common::compose::clusters::KERBEROS).await;
+    run_with_timeout(async {
+        common::compose::ensure(&common::compose::clusters::KERBEROS).await;
 
-    let bootstrap = env_or("KAFKA_BOOTSTRAP_KERBEROS", "127.0.0.1:9096");
-    let keytab_path = env_or(
-        "KERBEROS_KEYTAB",
-        "tests/fixtures/kerberos/keytabs/client.keytab",
-    );
-    let kdc_host = env_or("KERBEROS_KDC_HOST", "localhost");
-    let kdc_port: u16 = std::env::var("KERBEROS_KDC_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8888);
+        let bootstrap = env_or("KAFKA_BOOTSTRAP_KERBEROS", "127.0.0.1:9096");
+        let keytab_path = env_or(
+            "KERBEROS_KEYTAB",
+            "tests/fixtures/kerberos/keytabs/client.keytab",
+        );
+        let kdc_host = env_or("KERBEROS_KDC_HOST", "localhost");
+        let kdc_port: u16 = std::env::var("KERBEROS_KDC_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8888);
 
-    // Verify the keytab file exists
-    assert!(
-        std::path::Path::new(&keytab_path).exists(),
-        "Keytab not found at {keytab_path}. Is the KDC container running?"
-    );
+        // Verify the keytab file exists
+        assert!(
+            std::path::Path::new(&keytab_path).exists(),
+            "Keytab not found at {keytab_path}. Is the KDC container running?"
+        );
 
-    // Build Kerberos credentials
-    let creds = KerberosCredentials::new("client@EXAMPLE.COM")
-        .with_keytab(keytab_path)
-        .with_realm("EXAMPLE.COM");
+        // Build Kerberos credentials
+        let creds = KerberosCredentials::new("client@EXAMPLE.COM")
+            .with_keytab(keytab_path)
+            .with_realm("EXAMPLE.COM");
 
-    // The Kafka broker's JAAS principal is kafka/localhost@EXAMPLE.COM
-    // advertised listener: SASL_PLAINTEXT://localhost:9096
-    let broker_hostname = "localhost";
+        // The Kafka broker's JAAS principal is kafka/localhost@EXAMPLE.COM
+        // advertised listener: SASL_PLAINTEXT://localhost:9096
+        let broker_hostname = "localhost";
 
-    // Kafka security clusters (Kerberos) start slowly; retry until connected
-    let client = 'retry: {
-        for attempt in 1..=20 {
-            eprintln!("  [attempt {attempt}/20] Connecting to {bootstrap}...");
-            match kafka_client::Client::builder(vec![bootstrap.clone()])
-                .with_kerberos(creds.clone())
-                .with_broker_hostname(broker_hostname)
-                .with_kdc(kdc_host.clone(), kdc_port)
-                .build()
-                .await
-            {
-                Ok(c) => break 'retry c,
-                Err(e) => {
-                    eprintln!("    failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        // Kafka security clusters (Kerberos) start slowly; retry until connected
+        let client = 'retry: {
+            for attempt in 1..=20 {
+                eprintln!("  [attempt {attempt}/20] Connecting to {bootstrap}...");
+                match kafka_client::Client::builder(vec![bootstrap.clone()])
+                    .with_kerberos(creds.clone())
+                    .with_broker_hostname(broker_hostname)
+                    .with_kdc(kdc_host.clone(), kdc_port)
+                    .build()
+                    .await
+                {
+                    Ok(c) => break 'retry c,
+                    Err(e) => {
+                        eprintln!("    failed: {e}");
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
                 }
             }
-        }
-        panic!("Kerberos client failed to connect after 20 attempts");
-    };
-    eprintln!("  Connected successfully!");
+            panic!("Kerberos client failed to connect after 20 attempts");
+        };
+        eprintln!("  Connected successfully!");
 
-    // Verify metadata can be refreshed (confirms the connection is usable)
-    client
-        .refresh_metadata()
-        .await
-        .expect("Metadata refresh should succeed over GSSAPI connection");
+        let ctx = TestContext::from_client(client);
+        let client = ctx.client();
 
-    // Verify the cluster size
-    let cluster_size: usize = std::env::var("KAFKA_CLUSTER_SIZE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-    common::assert_cluster_size(&client, cluster_size).await;
+        // Verify metadata can be refreshed (confirms the connection is usable)
+        client
+            .refresh_metadata()
+            .await
+            .expect("Metadata refresh should succeed over GSSAPI connection");
 
-    // Verify basic produce/consume
-    let topic = format!(
-        "kerberos-test-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    common::create_topic(&client, &topic, 1).await;
-    common::wait_for_topic_ready(&client, &topic, 1).await;
+        // Verify the cluster size
+        let cluster_size: usize = std::env::var("KAFKA_CLUSTER_SIZE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        common::assert_cluster_size(client, cluster_size).await;
 
-    let group_id = format!("kerberos-group-{}", topic);
-    common::produce_messages(&client, &topic, 10).await;
+        // Verify basic produce/consume on a unique topic
+        let topic = ctx.unique_topic("kerberos-test");
+        common::create_topic(client, &topic, 1).await;
 
-    let records =
-        common::consume_all_timeout(&client, &group_id, &topic, 10, Duration::from_secs(15)).await;
-    assert_eq!(records.len(), 10, "Should consume 10 messages over GSSAPI");
+        let group_id = ctx.unique_group("kerberos-group");
+        common::produce_messages(client, &topic, 10).await;
 
-    client.close().await.expect("Close should succeed");
+        let records =
+            common::consume_all_timeout(client, &group_id, &topic, 10, Duration::from_secs(15))
+                .await;
+        assert_eq!(records.len(), 10, "Should consume 10 messages over GSSAPI");
+
+        ctx.close().await.expect("Close should succeed");
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_kerberos_invalid_credentials() {
-    common::compose::ensure(&common::compose::clusters::KERBEROS).await;
+    run_with_timeout(async {
+        common::compose::ensure(&common::compose::clusters::KERBEROS).await;
 
-    let bootstrap = env_or("KAFKA_BOOTSTRAP_KERBEROS", "127.0.0.1:9096");
-    // Use an intentionally wrong principal
-    let creds = KerberosCredentials::new("nonexistent@EXAMPLE.COM").with_keytab("/dev/null");
+        let bootstrap = env_or("KAFKA_BOOTSTRAP_KERBEROS", "127.0.0.1:9096");
+        // Use an intentionally wrong principal
+        let creds = KerberosCredentials::new("nonexistent@EXAMPLE.COM").with_keytab("/dev/null");
 
-    let result = kafka_client::Client::builder(vec![bootstrap.clone()])
-        .with_kerberos(creds)
-        .with_kdc("localhost", 8888)
-        .build()
-        .await;
+        let result = kafka_client::Client::builder(vec![bootstrap.clone()])
+            .with_kerberos(creds)
+            .with_kdc("localhost", 8888)
+            .build()
+            .await;
 
-    assert!(
-        result.is_err(),
-        "Client build with invalid kerberos credentials should fail"
-    );
+        assert!(
+            result.is_err(),
+            "Client build with invalid kerberos credentials should fail"
+        );
+    })
+    .await;
 }

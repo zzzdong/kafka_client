@@ -18,41 +18,17 @@
 
 mod common;
 
-use common::{build_test_client, compose, run_with_timeout};
+use common::{TestContext, compose, run_with_timeout};
 use kafka_client::protocol_core::CompressionType;
 use kafka_client::{
-    AutoOffsetReset, Client, ConsumerConfig, IsolationLevel, KafkaError, ProducerConfig,
-    ProducerRecord,
+    AutoOffsetReset, ConsumerConfig, IsolationLevel, KafkaError, ProducerConfig, ProducerRecord,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
-}
-
-fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{name}-{nanos}")
-}
-
-/// Best-effort cleanup so repeated runs do not accumulate topics.
-async fn delete_topics(client: &Client, topics: &[&str]) {
-    for topic in topics {
-        let result = client.admin().delete_topic(topic).await;
-        if let Ok(result) = result
-            && !result.is_success()
-        {
-            println!(
-                "  cleanup: delete_topic({topic}) -> error {}",
-                result.error_code
-            );
-        }
-    }
 }
 
 fn values_of(records: &[kafka_client::ConsumerRecord]) -> Vec<String> {
@@ -75,11 +51,12 @@ fn value_set(records: &[kafka_client::ConsumerRecord]) -> HashSet<String> {
 async fn test_per_broker_aggregates_multiple_topics_and_partitions() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic_a = unique("acc-multi-a");
-        let topic_b = unique("acc-multi-b");
-        common::create_topic(&client, &topic_a, 3).await;
-        common::create_topic(&client, &topic_b, 2).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic_a = ctx.unique_topic("acc-multi-a");
+        let topic_b = ctx.unique_topic("acc-multi-b");
+        common::create_topic(client, &topic_a, 3).await;
+        common::create_topic(client, &topic_b, 2).await;
 
         // Large batch_size + long linger: all records accumulate and are sent
         // by the single explicit flush below. On a single-broker cluster the
@@ -142,16 +119,16 @@ async fn test_per_broker_aggregates_multiple_topics_and_partitions() {
         }
 
         let consumed_a = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-multi-a"),
+            client,
+            &ctx.unique_group("cg-acc-multi-a"),
             &topic_a,
             9,
             Duration::from_secs(20),
         )
         .await;
         let consumed_b = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-multi-b"),
+            client,
+            &ctx.unique_group("cg-acc-multi-b"),
             &topic_b,
             4,
             Duration::from_secs(20),
@@ -161,8 +138,7 @@ async fn test_per_broker_aggregates_multiple_topics_and_partitions() {
         assert_eq!(value_set(&consumed_b), expected_b);
 
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic_a, &topic_b]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -171,9 +147,10 @@ async fn test_per_broker_aggregates_multiple_topics_and_partitions() {
 async fn test_compression_roundtrip() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-gzip");
-        common::create_topic(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-gzip");
+        common::create_topic(client, &topic, 1).await;
 
         let producer = client
             .producer(
@@ -199,8 +176,8 @@ async fn test_compression_roundtrip() {
         }
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-gzip"),
+            client,
+            &ctx.unique_group("cg-acc-gzip"),
             &topic,
             20,
             Duration::from_secs(20),
@@ -213,8 +190,7 @@ async fn test_compression_roundtrip() {
         );
 
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -223,9 +199,10 @@ async fn test_compression_roundtrip() {
 async fn test_acks_zero_does_not_wait_for_response() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-acks0");
-        common::create_topic(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-acks0");
+        common::create_topic(client, &topic, 1).await;
 
         // acks=0 is only valid without idempotence.
         let producer = client
@@ -259,8 +236,8 @@ async fn test_acks_zero_does_not_wait_for_response() {
             .expect("acks=0 produce failed");
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-acks0"),
+            client,
+            &ctx.unique_group("cg-acc-acks0"),
             &topic,
             5,
             Duration::from_secs(20),
@@ -269,8 +246,7 @@ async fn test_acks_zero_does_not_wait_for_response() {
         assert_eq!(consumed.len(), 5);
 
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -279,9 +255,10 @@ async fn test_acks_zero_does_not_wait_for_response() {
 async fn test_send_batch_auto_flushes_at_batch_size() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-autoflush");
-        common::create_topic(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-autoflush");
+        common::create_topic(client, &topic, 1).await;
 
         // Long linger and a small batch_size trigger: send_batch itself must
         // dispatch once the accumulated bytes reach batch_size, without an
@@ -320,8 +297,7 @@ async fn test_send_batch_auto_flushes_at_batch_size() {
             .expect("send_batch must auto-flush when buffer reaches batch_size");
 
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -330,9 +306,10 @@ async fn test_send_batch_auto_flushes_at_batch_size() {
 async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-bounded");
-        common::create_topic(&client, &topic, 2).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-bounded");
+        common::create_topic(client, &topic, 2).await;
 
         // 1) A single send_batch that can never fit in the buffer fails fast
         //    with BufferLimitExceeded and buffers nothing.
@@ -386,7 +363,7 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
         //    first batch finally fails (delivery timeout), the budget is
         //    released, the pending batches are admitted/delivered and a flush
         //    drains the rest.
-        let missing = unique("acc-bounded-missing");
+        let missing = common::unique("acc-bounded-missing");
         let producer = Arc::new(
             client
                 .producer(
@@ -506,8 +483,8 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
         assert_eq!(offsets, vec![0, 1, 2, 3]);
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-bounded"),
+            client,
+            &ctx.unique_group("cg-acc-bounded"),
             &topic,
             4,
             Duration::from_secs(20),
@@ -516,8 +493,7 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
         assert_eq!(consumed.len(), 4);
 
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -526,9 +502,10 @@ async fn test_buffer_limit_rejects_oversized_batch_and_backpressures() {
 async fn test_max_in_flight_preserves_partition_order() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-inflight");
-        common::create_topic(&client, &topic, 6).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-inflight");
+        common::create_topic(client, &topic, 6).await;
 
         // max_in_flight=3 allows up to three concurrent per-broker requests
         // while each partition's chunks are still serialized; with a small
@@ -585,8 +562,8 @@ async fn test_max_in_flight_preserves_partition_order() {
         }
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-inflight"),
+            client,
+            &ctx.unique_group("cg-acc-inflight"),
             &topic,
             48,
             Duration::from_secs(30),
@@ -595,8 +572,7 @@ async fn test_max_in_flight_preserves_partition_order() {
         assert_eq!(consumed.len(), 48);
 
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -605,9 +581,10 @@ async fn test_max_in_flight_preserves_partition_order() {
 async fn test_send_direct_is_single_request_and_keeps_order() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-direct");
-        common::create_topic(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-direct");
+        common::create_topic(client, &topic, 1).await;
 
         // Non-idempotent direct sends: each call is one request/response.
         let producer = client
@@ -687,8 +664,8 @@ async fn test_send_direct_is_single_request_and_keeps_order() {
         }
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-direct"),
+            client,
+            &ctx.unique_group("cg-acc-direct"),
             &topic,
             10,
             Duration::from_secs(20),
@@ -715,8 +692,7 @@ async fn test_send_direct_is_single_request_and_keeps_order() {
 
         producer.close().await.expect("close");
         idempotent.close().await.expect("close idempotent");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -725,8 +701,9 @@ async fn test_send_direct_is_single_request_and_keeps_order() {
 async fn test_delivery_timeout_counts_from_enqueue() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let missing = unique("acc-missing-topic");
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let missing = common::unique("acc-missing-topic");
 
         // Records for a topic that does not exist are buffered with an explicit
         // partition. The 100ms delivery timeout starts at enqueue, so a flush
@@ -773,7 +750,7 @@ async fn test_delivery_timeout_counts_from_enqueue() {
         }
 
         producer.close().await.expect("close");
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -782,9 +759,10 @@ async fn test_delivery_timeout_counts_from_enqueue() {
 async fn test_buffered_record_expires_without_flush_even_with_long_linger() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-expire");
-        common::create_topic(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-expire");
+        common::create_topic(client, &topic, 1).await;
 
         // Long linger and a huge batch_size mean nothing would flush this
         // record; only the deadline timer can resolve it. Delivery timeout
@@ -830,8 +808,7 @@ async fn test_buffered_record_expires_without_flush_even_with_long_linger() {
             "close must report the unreported expiry failure, got {close_result:?}"
         );
 
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -840,16 +817,17 @@ async fn test_buffered_record_expires_without_flush_even_with_long_linger() {
 async fn test_commit_fails_after_record_failure_and_abort_recovers() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-txn-fail");
-        let missing = unique("acc-txn-missing");
-        common::create_topic(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-txn-fail");
+        let missing = common::unique("acc-txn-missing");
+        common::create_topic(client, &topic, 1).await;
 
         let producer = Arc::new(
             client
                 .producer(
                     ProducerConfig::new()
-                        .with_transactional_id(unique("acc-txn-fail-id"))
+                        .with_transactional_id(common::unique("acc-txn-fail-id"))
                         // Generous enough for the first transaction-coordinator
                         // lookup on a freshly started broker; the failing
                         // record still expires well within the test timeout.
@@ -941,8 +919,8 @@ async fn test_commit_fails_after_record_failure_and_abort_recovers() {
         }
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-acc-txn-fail"),
+            client,
+            &ctx.unique_group("cg-acc-txn-fail"),
             &topic,
             1,
             Duration::from_secs(20),
@@ -956,8 +934,7 @@ async fn test_commit_fails_after_record_failure_and_abort_recovers() {
         );
 
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -966,15 +943,16 @@ async fn test_commit_fails_after_record_failure_and_abort_recovers() {
 async fn test_read_committed_sees_only_committed_transaction() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("acc-eos");
-        let group = unique("cg-acc-eos");
-        common::create_topic(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("acc-eos");
+        let group = ctx.unique_group("cg-acc-eos");
+        common::create_topic(client, &topic, 1).await;
 
         let producer = client
             .producer(
                 ProducerConfig::new()
-                    .with_transactional_id(unique("acc-eos-id"))
+                    .with_transactional_id(common::unique("acc-eos-id"))
                     .with_linger(50),
             )
             .await
@@ -1049,8 +1027,7 @@ async fn test_read_committed_sees_only_committed_transaction() {
 
         drop(consumer);
         producer.close().await.expect("close");
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }

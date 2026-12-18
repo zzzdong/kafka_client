@@ -15,194 +15,205 @@
 mod common;
 
 use common::compose;
-use common::{build_test_client, consumer_config};
+use common::{TestContext, consumer_config, run_with_timeout, wait_for_assignment, wait_until};
 use kafka_client::{AutoOffsetReset, ConsumerConfig, PartitionAssignmentStrategy};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tokio::time::sleep;
 
 /// Ensure the cluster is ready
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
 }
 
-/// Wait for a consumer to receive partition assignments.
-async fn wait_for_assignment(
-    consumer: &kafka_client::Consumer,
-    timeout: Duration,
-) -> std::collections::HashMap<String, Vec<i32>> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let a = consumer
-            .group()
-            .assignment()
-            .await
-            .expect("group assignment");
-        let total: usize = a.values().map(|v| v.len()).sum();
-        if total > 0 {
-            return a;
-        }
-        if std::time::Instant::now() > deadline {
-            panic!("Consumer failed to join group within {:?}", timeout);
-        }
-        sleep(Duration::from_secs(1)).await;
-    }
+fn total_partitions(assignment: &HashMap<String, Vec<i32>>) -> usize {
+    assignment.values().map(|v| v.len()).sum()
 }
 
 #[tokio::test]
 async fn test_consumer_group_assignment() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    common::create_topic(&client, "tc-group", 3).await;
+        let topic = ctx.create_topic("tc-group", 3).await;
+        let group = ctx.unique_group("cg-group-test");
 
-    // The consumer joins the group and verifies it receives a partition assignment
-    let c1_client = build_test_client().await;
-    let mut c1 = c1_client
-        .consumer(consumer_config("cg-group-test", AutoOffsetReset::Earliest))
-        .expect("Failed to create consumer");
-    c1.subscribe(vec!["tc-group".to_string()]).await.unwrap();
+        // The consumer joins the group and verifies it receives a partition assignment
+        let mut c1 = client
+            .consumer(consumer_config(&group, AutoOffsetReset::Earliest))
+            .expect("Failed to create consumer");
+        c1.subscribe(vec![topic.clone()]).await.unwrap();
 
-    // Wait for the group join
-    let assignment = wait_for_assignment(&c1, Duration::from_secs(30)).await;
+        let assignment = wait_for_assignment(&c1, Duration::from_secs(30)).await;
 
-    println!("  Consumer assignment: {:?}", assignment);
-    let total: usize = assignment.values().map(|v| v.len()).sum();
-    assert!(total > 0, "Consumer should have partitions assigned");
-    assert_eq!(total, 3, "Should have all 3 partitions");
+        println!("  Consumer assignment: {:?}", assignment);
+        let total = total_partitions(&assignment);
+        assert!(total > 0, "Consumer should have partitions assigned");
+        assert_eq!(total, 3, "Should have all 3 partitions");
+        c1.close().await.expect("close consumer");
+        ctx.close().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_consumer_group_rebalance() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    // Create a 6-partition topic so two consumers can split it evenly
-    common::create_topic(&client, "tc-rebalance", 6).await;
+        // Create a 6-partition topic so two consumers can split it evenly
+        let topic = ctx.create_topic("tc-rebalance", 6).await;
+        let group = ctx.unique_group("cg-rebalance-test");
 
-    let group_id = "cg-rebalance-test";
+        // Consumer 1 joins the group.
+        let mut c1 = client
+            .consumer(consumer_config(&group, AutoOffsetReset::Earliest))
+            .expect("Failed to create consumer");
+        c1.subscribe(vec![topic.clone()]).await.unwrap();
 
-    // Consumer 1 joins the group
-    let c1_client = build_test_client().await;
-    let mut c1 = c1_client
-        .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
-        .expect("Failed to create consumer");
-    c1.subscribe(vec!["tc-rebalance".to_string()])
-        .await
-        .unwrap();
+        let a1 = wait_for_assignment(&c1, Duration::from_secs(30)).await;
+        let total1 = total_partitions(&a1);
+        println!("  Consumer 1 alone: {} partitions", total1);
+        assert_eq!(total1, 6, "Single consumer should get all 6 partitions");
 
-    let a1 = wait_for_assignment(&c1, Duration::from_secs(30)).await;
-    let total1: usize = a1.values().map(|v| v.len()).sum();
-    println!("  Consumer 1 alone: {} partitions", total1);
-    assert_eq!(total1, 6, "Single consumer should get all 6 partitions");
+        // Consumer 2 joins the same group → triggers a rebalance
+        let c2_client = common::build_test_client().await;
+        let mut c2 = c2_client
+            .consumer(consumer_config(&group, AutoOffsetReset::Earliest))
+            .expect("Failed to create consumer");
+        c2.subscribe(vec![topic.clone()]).await.unwrap();
 
-    // Consumer 2 joins the same group → triggers a rebalance
-    let c2_client = build_test_client().await;
-    let mut c2 = c2_client
-        .consumer(consumer_config(group_id, AutoOffsetReset::Earliest))
-        .expect("Failed to create consumer");
-    c2.subscribe(vec!["tc-rebalance".to_string()])
-        .await
-        .unwrap();
+        let a2 = wait_for_assignment(&c2, Duration::from_secs(30)).await;
+        let total2_initial = total_partitions(&a2);
+        println!("  Consumer 2 joined: {} partitions", total2_initial);
 
-    let a2 = wait_for_assignment(&c2, Duration::from_secs(30)).await;
-    let total2: usize = a2.values().map(|v| v.len()).sum();
-    println!("  Consumer 2 joined: {} partitions", total2);
-    assert!(total2 > 0, "Consumer 2 should get at least 1 partition");
+        // Wait (with a hard deadline) until the rebalance has settled into a
+        // complete, disjoint assignment covering all 6 partitions.
+        let (total1_after, total2) = wait_until(
+            "balanced two-consumer assignment",
+            Duration::from_secs(30),
+            Duration::from_millis(300),
+            || async {
+                let a1_after = c1.group().assignment().await.ok()?;
+                let a2 = c2.group().assignment().await.ok()?;
+                let p1: HashSet<i32> = a1_after.values().flat_map(|v| v.iter()).copied().collect();
+                let p2: HashSet<i32> = a2.values().flat_map(|v| v.iter()).copied().collect();
+                let t1 = total_partitions(&a1_after);
+                let t2 = total_partitions(&a2);
+                if t1 > 0 && t2 > 0 && t1 + t2 == 6 && p1.is_disjoint(&p2) {
+                    Some((t1, t2))
+                } else {
+                    None
+                }
+            },
+        )
+        .await;
+        println!(
+            "  Rebalance settled: c1={} partitions, c2={} partitions",
+            total1_after, total2
+        );
+        assert!(
+            total1_after < 6,
+            "Consumer 1's assignment should shrink after the rebalance"
+        );
 
-    // Consumer 1's assignment should change (decrease after the rebalance)
-    sleep(Duration::from_secs(3)).await;
-    let a1_after = c1.group().assignment().await.expect("group assignment");
-    let total1_after: usize = a1_after.values().map(|v| v.len()).sum();
-    println!("  Consumer 1 after rebalance: {} partitions", total1_after);
+        let a1_after = c1.group().assignment().await.expect("group assignment");
+        let a2 = c2.group().assignment().await.expect("group assignment");
+        let partitions_c1: HashSet<i32> =
+            a1_after.values().flat_map(|v| v.iter()).copied().collect();
+        let partitions_c2: HashSet<i32> = a2.values().flat_map(|v| v.iter()).copied().collect();
+        let intersection: Vec<_> = partitions_c1.intersection(&partitions_c2).collect();
+        assert!(
+            intersection.is_empty(),
+            "Partitions should not overlap after rebalance: {:?}",
+            intersection
+        );
 
-    // The two consumers' partition totals should be 6
-    assert_eq!(
-        total1_after + total2,
-        6,
-        "Partition total after rebalance should be 6 (c1={} + c2={})",
-        total1_after,
-        total2
-    );
-
-    // Verify the two consumers' partitions do not overlap
-    let partitions_c1: std::collections::HashSet<i32> =
-        a1_after.values().flat_map(|v| v.iter()).copied().collect();
-    let partitions_c2: std::collections::HashSet<i32> =
-        a2.values().flat_map(|v| v.iter()).copied().collect();
-    let intersection: Vec<_> = partitions_c1.intersection(&partitions_c2).collect();
-    assert!(
-        intersection.is_empty(),
-        "Partitions should not overlap after rebalance: {:?}",
-        intersection
-    );
-
-    println!(
-        "  Rebalance test PASSED: c1={} partitions, c2={} partitions, no overlap",
-        total1_after, total2
-    );
+        println!(
+            "  Rebalance test PASSED: c1={} partitions, c2={} partitions, no overlap",
+            total1_after, total2
+        );
+        c1.close().await.expect("close c1");
+        c2.close().await.expect("close c2");
+        ctx.close().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn test_consumer_group_sticky_assignment() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    common::create_topic(&client, "tc-sticky", 4).await;
-    let group_id = "cg-sticky-test";
+        let topic = ctx.create_topic("tc-sticky", 4).await;
+        let group = ctx.unique_group("cg-sticky-test");
 
-    let sticky_config = || {
-        ConsumerConfig::new()
-            .with_group_id(group_id)
-            .with_auto_offset_reset(AutoOffsetReset::Earliest)
-            .with_assignment_strategy(PartitionAssignmentStrategy::Sticky)
-    };
+        let sticky_config = || {
+            ConsumerConfig::new()
+                .with_group_id(&group)
+                .with_auto_offset_reset(AutoOffsetReset::Earliest)
+                .with_assignment_strategy(PartitionAssignmentStrategy::Sticky)
+        };
 
-    // Consumer 1 alone owns all partitions.
-    let c1_client = build_test_client().await;
-    let mut c1 = c1_client
-        .consumer(sticky_config())
-        .expect("Failed to create consumer");
-    c1.subscribe(vec!["tc-sticky".to_string()]).await.unwrap();
-    let a1 = wait_for_assignment(&c1, Duration::from_secs(30)).await;
-    let a1_parts: HashSet<i32> = a1.values().flat_map(|v| v.iter()).copied().collect();
-    assert_eq!(
-        a1_parts.len(),
-        4,
-        "single consumer should own all partitions"
-    );
+        // Consumer 1 alone owns all partitions.
+        let mut c1 = client
+            .consumer(sticky_config())
+            .expect("Failed to create consumer");
+        c1.subscribe(vec![topic.clone()]).await.unwrap();
+        let a1 = wait_for_assignment(&c1, Duration::from_secs(30)).await;
+        let a1_parts: HashSet<i32> = a1.values().flat_map(|v| v.iter()).copied().collect();
+        assert_eq!(a1_parts.len(), 4, "single consumer should own all partitions");
 
-    // Consumer 2 joins: rebalance hands over exactly half, and the sticky
-    // assignor keeps consumer 1 on its previous partitions as much as possible.
-    let c2_client = build_test_client().await;
-    let mut c2 = c2_client
-        .consumer(sticky_config())
-        .expect("Failed to create consumer");
-    c2.subscribe(vec!["tc-sticky".to_string()]).await.unwrap();
-    let a2 = wait_for_assignment(&c2, Duration::from_secs(30)).await;
-    let a2_parts: HashSet<i32> = a2.values().flat_map(|v| v.iter()).copied().collect();
-    assert_eq!(
-        a2_parts.len(),
-        2,
-        "consumer 2 should get half the partitions"
-    );
+        // Consumer 2 joins: rebalance hands over exactly half, and the sticky
+        // assignor keeps consumer 1 on its previous partitions as much as possible.
+        let c2_client = common::build_test_client().await;
+        let mut c2 = c2_client
+            .consumer(sticky_config())
+            .expect("Failed to create consumer");
+        c2.subscribe(vec![topic.clone()]).await.unwrap();
+        wait_for_assignment(&c2, Duration::from_secs(30)).await;
+        let a2_parts = wait_until(
+            "sticky rebalance to assign 2 partitions to consumer 2",
+            Duration::from_secs(30),
+            Duration::from_millis(300),
+            || async {
+                let a2 = c2.group().assignment().await.ok()?;
+                let parts: HashSet<i32> = a2.values().flat_map(|v| v.iter()).copied().collect();
+                (parts.len() == 2).then_some(parts)
+            },
+        )
+        .await;
 
-    sleep(Duration::from_secs(3)).await;
-    let a1_after = c1.group().assignment().await.expect("group assignment");
-    let a1_after_parts: HashSet<i32> = a1_after.values().flat_map(|v| v.iter()).copied().collect();
-    assert_eq!(a1_after_parts.len(), 2, "consumer 1 should keep half");
-    let kept = a1_parts.intersection(&a1_after_parts).count();
-    assert!(
-        kept >= 1,
-        "sticky assignment should preserve at least one of consumer 1's partitions (kept {kept})"
-    );
-    assert!(
-        a1_after_parts.is_disjoint(&a2_parts),
-        "sticky assignments must not overlap"
-    );
+        let a1_after_parts = wait_until(
+            "sticky rebalance to leave 2 disjoint partitions on consumer 1",
+            Duration::from_secs(30),
+            Duration::from_millis(300),
+            || async {
+                let a1_after = c1.group().assignment().await.ok()?;
+                let parts: HashSet<i32> =
+                    a1_after.values().flat_map(|v| v.iter()).copied().collect();
+                (parts.len() == 2 && parts.is_disjoint(&a2_parts)).then_some(parts)
+            },
+        )
+        .await;
+        let kept = a1_parts.intersection(&a1_after_parts).count();
+        assert!(
+            kept >= 1,
+            "sticky assignment should preserve at least one of consumer 1's partitions (kept {kept})"
+        );
 
-    println!(
-        "  Sticky test PASSED: c1 keeps {kept} of its {}/4 partitions",
-        a1_parts.len()
-    );
+        println!(
+            "  Sticky test PASSED: c1 keeps {kept} of its {}/4 partitions",
+            a1_parts.len()
+        );
+        c1.close().await.expect("close c1");
+        c2.close().await.expect("close c2");
+        ctx.close().await.unwrap();
+    })
+    .await;
 }

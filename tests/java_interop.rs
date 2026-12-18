@@ -68,13 +68,11 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use common::{build_test_client, compose, run_with_timeout};
 use kafka_client::{
-    Client, Consumer, ConsumerConfig, KafkaErrorCode, PartitionAssignmentStrategy, ProducerConfig,
-    ProducerRecord,
+    Client, Consumer, ConsumerConfig, PartitionAssignmentStrategy, ProducerConfig, ProducerRecord,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -88,21 +86,6 @@ const RECORD_COUNT: usize = 8;
 // Small utilities
 // ============================================================================
 
-static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn unique(prefix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("{prefix}-{}-{nanos}-{seq}", std::process::id())
-}
-
-fn bootstrap_string() -> String {
-    std::env::var("KAFKA_BOOTSTRAP").unwrap_or_else(|_| "127.0.0.1:29092".to_string())
-}
-
 fn full_partition_set() -> BTreeSet<i32> {
     (0..PARTITION_COUNT).collect()
 }
@@ -115,13 +98,7 @@ struct TempDir {
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path =
-            std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        let path = std::env::temp_dir().join(common::unique(prefix));
         std::fs::create_dir_all(&path)
             .unwrap_or_else(|e| panic!("failed to create temp dir {}: {e}", path.display()));
         Self { path }
@@ -836,63 +813,7 @@ fn assert_delivery(
 /// result; the unique names keep leftovers from colliding with later runs.
 async fn cleanup(client: &Client, topic: &str, group: &str, java: &mut JavaProc) {
     java.shutdown().await;
-
-    let admin = client.admin();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match admin.delete_topic(topic).await {
-            Ok(result) if result.is_success() => {
-                println!("  cleanup: topic '{topic}' deleted");
-                break;
-            }
-            Ok(result) if result.error_code == KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION => {
-                println!("  cleanup: topic '{topic}' already gone");
-                break;
-            }
-            Ok(result) if Instant::now() < deadline => {
-                eprintln!(
-                    "  cleanup: delete_topic({topic}) returned {} ({:?}); retrying",
-                    result.error_code, result.error_message
-                );
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Ok(result) => {
-                eprintln!(
-                    "  cleanup: failed to delete topic '{topic}': {} ({:?})",
-                    result.error_code, result.error_message
-                );
-                break;
-            }
-            Err(error) if Instant::now() < deadline => {
-                eprintln!("  cleanup: delete_topic({topic}) request failed: {error}; retrying");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Err(error) => {
-                eprintln!("  cleanup: failed to delete topic '{topic}': {error}");
-                break;
-            }
-        }
-    }
-
-    // Both members leave the group gracefully; the coordinator may take a
-    // moment to mark the group empty before DeleteGroups accepts it.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match admin.delete_group(group).await {
-            Ok(()) => {
-                println!("  cleanup: group '{group}' deleted");
-                break;
-            }
-            Err(error) if Instant::now() < deadline => {
-                eprintln!("  cleanup: delete_group({group}) failed: {error}; retrying");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(error) => {
-                eprintln!("  cleanup: failed to delete group '{group}': {error}");
-                break;
-            }
-        }
-    }
+    common::cleanup_topic_and_groups(client, topic, &[group]).await;
 }
 
 // ============================================================================
@@ -911,8 +832,8 @@ async fn java_first_mixed_group_assigns_and_consumes_exactly_once() {
         let temp = TempDir::new("kafka-interop-java-first");
         let classes = compile_fixture(&toolchain, &temp).await;
 
-        let topic = unique("tc-java-interop-java-first");
-        let group = unique("cg-java-interop-java-first");
+        let topic = common::unique("tc-java-interop-java-first");
+        let group = common::unique("cg-java-interop-java-first");
         common::create_topic(&client, &topic, PARTITION_COUNT).await;
 
         // The 8 keyed records exist before Java joins. Java is the sole member
@@ -933,7 +854,7 @@ async fn java_first_mixed_group_assigns_and_consumes_exactly_once() {
         let mut java = JavaProc::spawn(
             &toolchain,
             &classes,
-            &bootstrap_string(),
+            &common::bootstrap_string(),
             &topic,
             &group,
             45,
@@ -1096,8 +1017,8 @@ async fn rust_first_mixed_group_assigns_and_consumes_exactly_once() {
         let temp = TempDir::new("kafka-interop-rust-first");
         let classes = compile_fixture(&toolchain, &temp).await;
 
-        let topic = unique("tc-java-interop-rust-first");
-        let group = unique("cg-java-interop-rust-first");
+        let topic = common::unique("tc-java-interop-rust-first");
+        let group = common::unique("cg-java-interop-rust-first");
         common::create_topic(&client, &topic, PARTITION_COUNT).await;
 
         // Rust joins first as the sole member -> leader with both partitions.
@@ -1122,7 +1043,7 @@ async fn rust_first_mixed_group_assigns_and_consumes_exactly_once() {
         let mut java = JavaProc::spawn(
             &toolchain,
             &classes,
-            &bootstrap_string(),
+            &common::bootstrap_string(),
             &topic,
             &group,
             45,

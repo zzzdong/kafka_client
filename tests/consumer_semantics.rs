@@ -15,29 +15,13 @@
 
 mod common;
 
-use common::{build_test_client, compose, run_with_timeout};
+use common::{TestContext, compose, run_with_timeout};
 use kafka_client::{ConsumerConfig, Header, ProducerConfig, ProducerRecord};
 use std::collections::HashSet;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
-}
-
-fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{name}-{nanos}")
-}
-
-async fn delete_topics(client: &kafka_client::Client, topics: &[&str]) {
-    for topic in topics {
-        if let Err(e) = client.admin().delete_topic(topic).await {
-            eprintln!("  cleanup: delete_topic({topic}) failed: {e}");
-        }
-    }
 }
 
 /// Drain a direct-assignment consumer until `expected` records have been seen
@@ -94,14 +78,15 @@ fn display_value(record: &kafka_client::ConsumerRecord) -> String {
 async fn read_committed_filters_aborted_and_keeps_committed() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("cs-read-committed");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("cs-read-committed");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         // Aborted transaction: must never be visible to READ_COMMITTED.
         let producer = client
-            .producer(ProducerConfig::new().with_transactional_id(unique("cs-txn")))
+            .producer(ProducerConfig::new().with_transactional_id(common::unique("cs-txn")))
             .await
             .expect("Failed to create producer");
         producer.init_transactions().await.unwrap();
@@ -142,7 +127,7 @@ async fn read_committed_filters_aborted_and_keeps_committed() {
 
         // READ_UNCOMMITTED (default): all five data records.
         let uncommitted = collect_direct(
-            &client,
+            client,
             &topic,
             ConsumerConfig::new().with_earliest(),
             5,
@@ -164,7 +149,7 @@ async fn read_committed_filters_aborted_and_keeps_committed() {
 
         // READ_COMMITTED: aborted records filtered out.
         let committed = collect_direct(
-            &client,
+            client,
             &topic,
             ConsumerConfig::new().with_earliest().with_read_committed(),
             3,
@@ -191,8 +176,7 @@ async fn read_committed_filters_aborted_and_keeps_committed() {
                 .collect::<Vec<_>>()
         );
 
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -201,11 +185,12 @@ async fn read_committed_filters_aborted_and_keeps_committed() {
 async fn poll_never_exceeds_max_poll_records() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("cs-poll-cap");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
-        common::produce_messages(&client, &topic, 30).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("cs-poll-cap");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
+        common::produce_messages(client, &topic, 30).await;
 
         let mut consumer = client
             .consumer(
@@ -241,8 +226,7 @@ async fn poll_never_exceeds_max_poll_records() {
         offsets.sort_unstable();
         assert_eq!(offsets, (0..30).collect::<Vec<_>>());
 
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -251,11 +235,12 @@ async fn poll_never_exceeds_max_poll_records() {
 async fn seek_and_wait_replays_from_requested_offset_without_stale_duplicates() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("cs-seek-epoch");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
-        common::produce_messages(&client, &topic, 12).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("cs-seek-epoch");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
+        common::produce_messages(client, &topic, 12).await;
 
         let mut consumer = client
             .consumer(
@@ -328,8 +313,7 @@ async fn seek_and_wait_replays_from_requested_offset_without_stale_duplicates() 
             "replay should cover offsets 4..12 exactly: {offsets:?}"
         );
 
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -338,10 +322,11 @@ async fn seek_and_wait_replays_from_requested_offset_without_stale_duplicates() 
 async fn tombstone_null_value_roundtrips_and_is_distinct_from_empty_value() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("cs-tombstones");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("cs-tombstones");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let producer = client
             .producer(ProducerConfig::new())
@@ -386,7 +371,7 @@ async fn tombstone_null_value_roundtrips_and_is_distinct_from_empty_value() {
         producer.close().await.expect("close producer");
 
         let records = collect_direct(
-            &client,
+            client,
             &topic,
             ConsumerConfig::new().with_earliest(),
             5,
@@ -444,8 +429,7 @@ async fn tombstone_null_value_roundtrips_and_is_distinct_from_empty_value() {
             "headers on a tombstone must survive"
         );
 
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -454,13 +438,16 @@ async fn tombstone_null_value_roundtrips_and_is_distinct_from_empty_value() {
 async fn transactional_tombstones_respect_read_committed() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("cs-txn-tombstones");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("cs-txn-tombstones");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let producer = client
-            .producer(ProducerConfig::new().with_transactional_id(unique("cs-txn-tombstone")))
+            .producer(
+                ProducerConfig::new().with_transactional_id(common::unique("cs-txn-tombstone")),
+            )
             .await
             .expect("Failed to create producer");
         producer
@@ -498,7 +485,7 @@ async fn transactional_tombstones_respect_read_committed() {
         // READ_COMMITTED: only the two committed records; the committed
         // tombstone stays a null value while the aborted tombstone is filtered.
         let committed = collect_direct(
-            &client,
+            client,
             &topic,
             ConsumerConfig::new().with_earliest().with_read_committed(),
             2,
@@ -529,7 +516,7 @@ async fn transactional_tombstones_respect_read_committed() {
         // READ_UNCOMMITTED: the aborted records are visible too, including the
         // aborted tombstone as None; control markers stay hidden.
         let uncommitted = collect_direct(
-            &client,
+            client,
             &topic,
             ConsumerConfig::new().with_earliest(),
             4,
@@ -549,8 +536,7 @@ async fn transactional_tombstones_respect_read_committed() {
         assert_eq!(uncommitted[2].key.as_deref(), Some(&b"live-key"[..]));
         assert_eq!(uncommitted[3].value, None, "committed tombstone");
 
-        delete_topics(&client, &[&topic]).await;
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }

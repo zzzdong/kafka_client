@@ -13,31 +13,22 @@
 
 mod common;
 
-use common::{build_test_client, compose, run_with_timeout};
+use common::{TestContext, compose, run_with_timeout};
 use kafka_client::ConsumerConfig;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
-}
-
-fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{name}-{nanos}")
 }
 
 #[tokio::test]
 async fn test_direct_assign_and_seek() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("ca-assign");
-        common::create_topic(&client, &topic, 2).await;
-        common::wait_for_topic_ready(&client, &topic, 2).await;
-        common::produce_messages(&client, &topic, 6).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("ca-assign", 2).await;
+        common::produce_messages(client, &topic, 6).await;
 
         let mut consumer = client
             .consumer(ConsumerConfig::new().with_earliest())
@@ -48,11 +39,12 @@ async fn test_direct_assign_and_seek() {
             .expect("assign");
 
         let mut all = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while all.len() < 6 && std::time::Instant::now() < deadline {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while all.len() < 6 && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             all.extend(
                 consumer
-                    .poll_timeout(Duration::from_millis(3000))
+                    .poll_timeout(remaining.min(Duration::from_millis(3000)))
                     .await
                     .unwrap(),
             );
@@ -73,11 +65,12 @@ async fn test_direct_assign_and_seek() {
         // Seek partition 0 back to the beginning and re-read its first record.
         consumer.seek(topic.clone(), 0, 0).await.expect("seek");
         let mut again = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while again.is_empty() && std::time::Instant::now() < deadline {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while again.is_empty() && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             again.extend(
                 consumer
-                    .poll_timeout(Duration::from_millis(3000))
+                    .poll_timeout(remaining.min(Duration::from_millis(3000)))
                     .await
                     .unwrap(),
             );
@@ -87,7 +80,8 @@ async fn test_direct_assign_and_seek() {
             "seek to offset 0 should replay the first record"
         );
 
-        client.close().await.unwrap();
+        consumer.close().await.expect("close consumer");
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -96,11 +90,10 @@ async fn test_direct_assign_and_seek() {
 async fn test_max_poll_records() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("ca-maxpoll");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
-        common::produce_messages(&client, &topic, 5).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("ca-maxpoll", 1).await;
+        common::produce_messages(client, &topic, 5).await;
 
         let mut consumer = client
             .consumer(
@@ -115,18 +108,20 @@ async fn test_max_poll_records() {
             .expect("assign");
 
         let mut all = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while all.len() < 5 && std::time::Instant::now() < deadline {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while all.len() < 5 && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             all.extend(
                 consumer
-                    .poll_timeout(Duration::from_millis(3000))
+                    .poll_timeout(remaining.min(Duration::from_millis(3000)))
                     .await
                     .unwrap(),
             );
         }
         assert_eq!(all.len(), 5, "max_poll_records must not lose records");
 
-        client.close().await.unwrap();
+        consumer.close().await.expect("close consumer");
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -135,11 +130,10 @@ async fn test_max_poll_records() {
 async fn test_try_poll_and_poll_timeout() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("ca-trypoll");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
-        common::produce_messages(&client, &topic, 3).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("ca-trypoll", 1).await;
+        common::produce_messages(client, &topic, 3).await;
 
         let mut consumer = client
             .consumer(ConsumerConfig::new().with_earliest())
@@ -167,10 +161,11 @@ async fn test_try_poll_and_poll_timeout() {
         // message separately); consume everything before checking for "no
         // more data".
         let mut total = records.len();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while total < 3 && std::time::Instant::now() < deadline {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while total < 3 && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             total += consumer
-                .poll_timeout(Duration::from_millis(3000))
+                .poll_timeout(remaining.min(Duration::from_millis(3000)))
                 .await
                 .unwrap()
                 .len();
@@ -187,7 +182,8 @@ async fn test_try_poll_and_poll_timeout() {
             "poll_timeout should time out with no data"
         );
 
-        client.close().await.unwrap();
+        consumer.close().await.expect("close consumer");
+        ctx.close().await.unwrap();
     })
     .await;
 }

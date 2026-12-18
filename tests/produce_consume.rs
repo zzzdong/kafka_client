@@ -13,9 +13,8 @@
 
 mod common;
 
-use common::{build_test_client, compose, run_with_timeout};
+use common::{TestContext, compose, run_with_timeout};
 use kafka_client::{Header, ProducerConfig};
-use std::time::Duration;
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
@@ -25,14 +24,16 @@ async fn setup() {
 async fn test_produce_and_consume() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
         // Create topic with 3 partitions
-        common::create_topic(&client, "tc-basic", 3).await;
+        let topic = ctx.create_topic("tc-basic", 3).await;
 
-        common::produce_messages(&client, "tc-basic", 3).await;
+        common::produce_messages(client, &topic, 3).await;
 
-        let records = common::consume_all(&client, "cg-basic", "tc-basic", 3).await;
+        let group = ctx.unique_group("cg-basic");
+        let records = common::consume_all(client, &group, &topic, 3).await;
         for r in &records {
             println!(
                 "    topic={} partition={} offset={} val={}",
@@ -55,6 +56,7 @@ async fn test_produce_and_consume() {
             !parts.is_empty() && parts.len() <= 3,
             "Messages should span partitions"
         );
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -63,8 +65,9 @@ async fn test_produce_and_consume() {
 async fn test_produce_with_headers() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        common::create_topic(&client, "tc-headers", 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("tc-headers", 1).await;
 
         // Refresh metadata before producing to avoid NOT_LEADER_OR_FOLLOWER
         client.refresh_metadata().await.unwrap();
@@ -74,25 +77,28 @@ async fn test_produce_with_headers() {
             .await
             .expect("Failed to create producer");
 
-        let record =
-            kafka_client::ProducerRecord::new("tc-headers", bytes::Bytes::from("msg-with-headers"))
-                .with_headers(vec![
-                    Header {
-                        key: "content-type".to_string(),
-                        value: bytes::Bytes::from("text/plain"),
-                    },
-                    Header {
-                        key: "trace-id".to_string(),
-                        value: bytes::Bytes::from("abc-123"),
-                    },
-                ]);
+        let record = kafka_client::ProducerRecord::new(
+            topic.clone(),
+            bytes::Bytes::from("msg-with-headers"),
+        )
+        .with_headers(vec![
+            Header {
+                key: "content-type".to_string(),
+                value: bytes::Bytes::from("text/plain"),
+            },
+            Header {
+                key: "trace-id".to_string(),
+                value: bytes::Bytes::from("abc-123"),
+            },
+        ]);
 
         producer.send(record).await.expect("Failed to send");
         producer.flush().await.unwrap();
         drop(producer);
 
         // Consume and verify headers
-        let records = common::consume_all(&client, "cg-headers", "tc-headers", 1).await;
+        let group = ctx.unique_group("cg-headers");
+        let records = common::consume_all(client, &group, &topic, 1).await;
         assert!(!records.is_empty(), "Expected at least 1 record");
         let r = &records[0];
         println!("  Received message with {} header(s)", r.headers.len());
@@ -105,6 +111,7 @@ async fn test_produce_with_headers() {
         let has_trace_id = r.headers.iter().any(|h| h.key == "trace-id");
         assert!(has_content_type, "Missing content-type header");
         assert!(has_trace_id, "Missing trace-id header");
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -113,8 +120,9 @@ async fn test_produce_with_headers() {
 async fn test_produce_to_explicit_partition() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        common::create_topic(&client, "tc-explicit-part", 3).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("tc-explicit-part", 3).await;
 
         let producer = client
             .producer(ProducerConfig::new().with_retries(10))
@@ -123,10 +131,9 @@ async fn test_produce_to_explicit_partition() {
 
         // Wait for topic metadata to be fully propagated
         client.refresh_metadata().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
 
         let record = kafka_client::ProducerRecord::new(
-            "tc-explicit-part",
+            topic.clone(),
             bytes::Bytes::from("explicit-partition"),
         )
         .with_partition(1);
@@ -145,9 +152,11 @@ async fn test_produce_to_explicit_partition() {
         drop(producer);
 
         // Verify we can consume from partition 1
-        let records = common::consume_all(&client, "cg-explicit-part", "tc-explicit-part", 1).await;
+        let group = ctx.unique_group("cg-explicit-part");
+        let records = common::consume_all(client, &group, &topic, 1).await;
         assert!(!records.is_empty(), "Expected at least 1 record");
         assert_eq!(records[0].partition, 1, "Consumed from wrong partition");
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -156,8 +165,9 @@ async fn test_produce_to_explicit_partition() {
 async fn test_produce_with_acks_all() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        common::create_topic(&client, "tc-acks-all", 3).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("tc-acks-all", 3).await;
 
         // Use acks=-1 (all ISRs) for maximum durability
         let config = ProducerConfig::new()
@@ -174,7 +184,7 @@ async fn test_produce_with_acks_all() {
         client.refresh_metadata().await.unwrap();
 
         let record = kafka_client::ProducerRecord::new(
-            "tc-acks-all",
+            topic.clone(),
             bytes::Bytes::from("msg-with-acks-all"),
         );
 
@@ -190,9 +200,11 @@ async fn test_produce_with_acks_all() {
         producer.flush().await.unwrap();
 
         // Verify consumption works
-        let records = common::consume_all(&client, "cg-acks-all", "tc-acks-all", 1).await;
+        let group = ctx.unique_group("cg-acks-all");
+        let records = common::consume_all(client, &group, &topic, 1).await;
         assert!(!records.is_empty(), "Expected to consume the message");
         println!("  Consumed message at offset {}", records[0].offset);
+        ctx.close().await.unwrap();
     })
     .await;
 }

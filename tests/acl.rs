@@ -13,11 +13,12 @@
 mod common;
 
 use common::compose;
+use common::{TestContext, run_with_timeout, wait_until};
 use kafka_client::admin::{
     AclBinding, AclBindingFilter, AclOperation, AclPermissionType, AclResourceType,
 };
 use kafka_client::{Client, KafkaErrorCode};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 async fn acl_client() -> Client {
     let bootstrap =
@@ -31,85 +32,82 @@ async fn acl_client() -> Client {
 
 #[tokio::test]
 async fn test_acl_lifecycle() {
-    compose::ensure(&compose::clusters::ACL).await;
-    let client = acl_client().await;
-    let admin = client.admin();
+    run_with_timeout(async {
+        compose::ensure(&compose::clusters::ACL).await;
+        let ctx = TestContext::from_client(acl_client().await);
+        let client = ctx.client();
+        let admin = client.admin();
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let topic = format!("acl-topic-{nanos}");
-    common::create_topic(&client, &topic, 1).await;
-    common::wait_for_topic_ready(&client, &topic, 1).await;
+        let topic = ctx.create_topic("acl-topic", 1).await;
 
-    let binding = AclBinding::new(
-        AclResourceType::Topic,
-        topic.clone(),
-        "User:alice",
-        "*",
-        AclOperation::Read,
-        AclPermissionType::Allow,
-    );
-    let results = admin
-        .create_acls(std::slice::from_ref(&binding))
-        .await
-        .expect("create_acls");
-    // Fallback for clusters without an authorizer (e.g. the default one).
-    if results
-        .iter()
-        .all(|r| r.error_code == KafkaErrorCode::SECURITY_DISABLED)
-    {
-        println!("  SKIP: broker has no authorizer configured (SECURITY_DISABLED)");
-        client.close().await.unwrap();
-        return;
-    }
-    assert!(
-        results.iter().all(|r| r.error_code.is_ok()),
-        "create_acls results: {results:?}"
-    );
-
-    let filter = AclBindingFilter {
-        resource_type: Some(AclResourceType::Topic),
-        resource_name: Some(topic.clone()),
-        ..Default::default()
-    };
-    // KRaft persists ACLs through the metadata log; give the describe a short
-    // window to observe the just-created ACL.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let found = loop {
-        let found = admin.describe_acls(&filter).await.expect("describe_acls");
-        if found
+        let binding = AclBinding::new(
+            AclResourceType::Topic,
+            topic.clone(),
+            "User:alice",
+            "*",
+            AclOperation::Read,
+            AclPermissionType::Allow,
+        );
+        let results = admin
+            .create_acls(std::slice::from_ref(&binding))
+            .await
+            .expect("create_acls");
+        // Fallback for clusters without an authorizer (e.g. the default one).
+        if results
             .iter()
-            .any(|a| a.principal == "User:alice" && a.operation == AclOperation::Read)
+            .all(|r| r.error_code == KafkaErrorCode::SECURITY_DISABLED)
         {
-            break found;
+            println!("  SKIP: broker has no authorizer configured (SECURITY_DISABLED)");
+            ctx.close().await.unwrap();
+            return;
         }
-        if std::time::Instant::now() > deadline {
-            break found;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    };
-    assert!(
-        found
-            .iter()
-            .any(|a| a.principal == "User:alice" && a.operation == AclOperation::Read),
-        "created ACL should be describable: {found:?}"
-    );
+        assert!(
+            results.iter().all(|r| r.error_code.is_ok()),
+            "create_acls results: {results:?}"
+        );
 
-    let deleted = admin
-        .delete_acls(std::slice::from_ref(&filter))
-        .await
-        .expect("delete_acls");
-    assert!(deleted.iter().all(|d| d.error_code.is_ok()));
-    let after = admin
-        .describe_acls(&filter)
-        .await
-        .expect("describe_acls after delete");
-    assert!(
-        !after.iter().any(|a| a.principal == "User:alice"),
-        "deleted ACL should be gone"
-    );
+        let filter = AclBindingFilter {
+            resource_type: Some(AclResourceType::Topic),
+            resource_name: Some(topic.clone()),
+            ..Default::default()
+        };
+        // KRaft persists ACLs through the metadata log; wait with a hard
+        // deadline for the just-created ACL to be describable.
+        let found = wait_until(
+            "created ACL to become describable",
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+            || async {
+                let found = admin.describe_acls(&filter).await.expect("describe_acls");
+                found
+                    .iter()
+                    .any(|a| a.principal == "User:alice" && a.operation == AclOperation::Read)
+                    .then_some(found)
+            },
+        )
+        .await;
+        assert!(
+            found
+                .iter()
+                .any(|a| a.principal == "User:alice" && a.operation == AclOperation::Read),
+            "created ACL should be describable: {found:?}"
+        );
 
-    client.close().await.unwrap();
+        let deleted = admin
+            .delete_acls(std::slice::from_ref(&filter))
+            .await
+            .expect("delete_acls");
+        assert!(deleted.iter().all(|d| d.error_code.is_ok()));
+        let after = admin
+            .describe_acls(&filter)
+            .await
+            .expect("describe_acls after delete");
+        assert!(
+            !after.iter().any(|a| a.principal == "User:alice"),
+            "deleted ACL should be gone"
+        );
+
+        ctx.close().await.unwrap();
+    })
+    .await;
 }

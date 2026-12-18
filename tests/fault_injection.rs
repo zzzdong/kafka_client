@@ -73,11 +73,9 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use common::{build_test_client, compose, run_with_timeout};
-use kafka_client::admin::NewTopic;
+use common::{TestContext, compose, run_with_timeout};
 use kafka_client::{
     AutoOffsetReset, Client, ConsumerConfig, KafkaErrorCode, ProducerConfig, ProducerRecord,
 };
@@ -98,26 +96,9 @@ const TTL_EXPIRY_MARGIN: Duration = Duration::from_millis(400);
 /// tail (`retry_delay` grows exponentially per attempt).
 const PRODUCER_RETRIES: u32 = 2;
 
-static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn unique(prefix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("{prefix}-{}-{nanos}-{seq}", std::process::id())
-}
-
-fn bootstrap_addrs() -> Vec<String> {
-    let servers = std::env::var("KAFKA_BOOTSTRAP")
-        .unwrap_or_else(|_| "127.0.0.1:29093,127.0.0.1:29095,127.0.0.1:29097".to_string());
-    servers.split(',').map(|s| s.trim().to_string()).collect()
-}
-
 /// A client whose metadata cache TTL is pinned to `ttl`.
 async fn build_client_with_metadata_ttl(client_id: &str, ttl: Duration) -> Client {
-    Client::builder(bootstrap_addrs())
+    Client::builder(common::bootstrap_addrs())
         .with_client_id(client_id)
         .with_metadata_ttl(ttl)
         .build()
@@ -164,86 +145,6 @@ async fn produce_records(
     }
     producer.flush().await.expect("flush producer");
     offsets
-}
-
-/// Delete `topic` through `admin_client` and wait until it no longer appears in
-/// the cluster's topic listing (deletion is asynchronous on the broker).
-async fn delete_topic_and_wait(admin_client: &Client, topic: &str) {
-    let admin = admin_client.admin();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match admin.delete_topic(topic).await {
-            Ok(result) if result.is_success() => break,
-            Ok(result) if result.error_code == KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION => {
-                println!("  delete_topic({topic}): topic already gone");
-                break;
-            }
-            Ok(result) if Instant::now() < deadline => {
-                eprintln!(
-                    "  delete_topic({topic}) returned {} ({:?}); retrying",
-                    result.error_code, result.error_message
-                );
-            }
-            Ok(result) => panic!(
-                "delete_topic({topic}) failed: {} ({:?})",
-                result.error_code, result.error_message
-            ),
-            Err(error) if Instant::now() < deadline => {
-                eprintln!("  delete_topic({topic}) request failed: {error}; retrying");
-            }
-            Err(error) => panic!("delete_topic({topic}) request failed: {error}"),
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-
-    let listed_deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let topics = admin
-            .list_topics()
-            .await
-            .expect("list_topics after delete_topic");
-        if !topics.iter().any(|t| t.name == topic) {
-            println!("  topic '{topic}' deleted and no longer listed");
-            return;
-        }
-        assert!(
-            Instant::now() < listed_deadline,
-            "topic '{topic}' is still listed 15s after delete_topic succeeded"
-        );
-        sleep(Duration::from_millis(200)).await;
-    }
-}
-
-/// Create `topic` under its old name again, retrying while the broker finishes
-/// the asynchronous delete or metadata propagation, then wait for its leaders.
-async fn create_topic_retry(admin_client: &Client, topic: &str, partitions: i32) {
-    let rf = if common::cluster_size() >= 3 { 3 } else { 1 };
-    let admin = admin_client.admin();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        match admin
-            .create_topic(&NewTopic::new(topic, partitions, rf as i16))
-            .await
-        {
-            Ok(result) if result.is_success() || result.already_exists() => break,
-            Ok(result) if Instant::now() < deadline => {
-                eprintln!(
-                    "  create_topic({topic}) returned {} ({:?}); retrying",
-                    result.error_code, result.error_message
-                );
-            }
-            Ok(result) => panic!(
-                "create_topic({topic}) failed: {} ({:?})",
-                result.error_code, result.error_message
-            ),
-            Err(error) if Instant::now() < deadline => {
-                eprintln!("  create_topic({topic}) request failed: {error}; retrying");
-            }
-            Err(error) => panic!("create_topic({topic}) request failed: {error}"),
-        }
-        sleep(Duration::from_millis(250)).await;
-    }
-    common::wait_for_topic_ready(admin_client, topic, partitions).await;
 }
 
 /// Consume exactly `expected` records from `topic` with a fresh group
@@ -324,67 +225,6 @@ async fn consume_exactly(
     records
 }
 
-async fn cleanup_topic_and_groups(client: &Client, topic: &str, groups: &[&str]) {
-    let admin = client.admin();
-    // Delete the topic (best effort with retries).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match admin.delete_topic(topic).await {
-            Ok(result) if result.is_success() => {
-                println!("  cleanup: topic '{topic}' deleted");
-                break;
-            }
-            Ok(result) if result.error_code == KafkaErrorCode::UNKNOWN_TOPIC_OR_PARTITION => {
-                println!("  cleanup: topic '{topic}' already gone");
-                break;
-            }
-            Ok(result) if Instant::now() < deadline => {
-                eprintln!(
-                    "  cleanup: delete_topic({topic}) returned {} ({:?}); retrying",
-                    result.error_code, result.error_message
-                );
-                sleep(Duration::from_millis(200)).await;
-            }
-            Ok(result) => {
-                eprintln!(
-                    "  cleanup: failed to delete topic '{topic}': {} ({:?})",
-                    result.error_code, result.error_message
-                );
-                break;
-            }
-            Err(error) if Instant::now() < deadline => {
-                eprintln!("  cleanup: delete_topic({topic}) request failed: {error}; retrying");
-                sleep(Duration::from_millis(200)).await;
-            }
-            Err(error) => {
-                eprintln!("  cleanup: failed to delete topic '{topic}': {error}");
-                break;
-            }
-        }
-    }
-    // Delete every group used by the test; consumers were closed, so the
-    // groups should be empty (retry briefly while the coordinator catches up).
-    for group in groups {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            match admin.delete_group(group).await {
-                Ok(()) => {
-                    println!("  cleanup: group '{group}' deleted");
-                    break;
-                }
-                Err(error) if Instant::now() < deadline => {
-                    eprintln!("  cleanup: delete_group({group}) failed: {error}; retrying");
-                    sleep(Duration::from_millis(250)).await;
-                }
-                Err(error) => {
-                    eprintln!("  cleanup: failed to delete group '{group}': {error}");
-                    break;
-                }
-            }
-        }
-    }
-}
-
 // ============================================================================
 // Consumer: topic delete + same-name recreate -> expired metadata refresh
 // ============================================================================
@@ -393,11 +233,12 @@ async fn cleanup_topic_and_groups(client: &Client, topic: &str, groups: &[&str])
 async fn consumer_recovers_from_stale_metadata_after_topic_recreate() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-recreate-consumer");
-        let group_old = unique("cg-fi-recreate-old");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-recreate-consumer");
+        let group_old = ctx.unique_group("cg-fi-recreate-old");
+        common::create_topic(admin_client, &topic, 1).await;
         // Built *after* the topic exists: its startup metadata refresh caches
         // the OLD topic id. The short TTL means that by the time the recreated
         // topic is consumed the cache is expired and the fetch schedule path
@@ -406,7 +247,7 @@ async fn consumer_recovers_from_stale_metadata_after_topic_recreate() {
             build_client_with_metadata_ttl("fi-stale-consumer", SHORT_METADATA_TTL).await;
 
         // 1. Old records on the original topic.
-        let old_expected = produce_records(&admin_client, &topic, "old", 3).await;
+        let old_expected = produce_records(admin_client, &topic, "old", 3).await;
         assert_eq!(old_expected.len(), 3);
         println!("  old topic: produced {old_expected:?}");
 
@@ -430,8 +271,8 @@ async fn consumer_recovers_from_stale_metadata_after_topic_recreate() {
 
         // 3. Delete + same-name recreate through the separate admin client, so
         //    the consumer client's metadata cache is untouched.
-        delete_topic_and_wait(&admin_client, &topic).await;
-        create_topic_retry(&admin_client, &topic, 1).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
+        common::create_topic_retry(admin_client, &topic, 1).await;
         let new_topic_id = admin_client
             .metadata()
             .get_topic(&topic)
@@ -446,7 +287,7 @@ async fn consumer_recovers_from_stale_metadata_after_topic_recreate() {
         // 4. New records on the recreated topic (offsets 0 and 1 of the new
         //    log). Produced through the admin client, which only touches its
         //    own metadata cache.
-        let new_expected = produce_records(&admin_client, &topic, "new", 2).await;
+        let new_expected = produce_records(admin_client, &topic, "new", 2).await;
         assert_eq!(new_expected.len(), 2);
         println!("  recreated topic id {new_topic_id}: produced {new_expected:?}");
 
@@ -544,7 +385,7 @@ async fn consumer_recovers_from_stale_metadata_after_topic_recreate() {
         if let Err(error) = consumer.close().await {
             eprintln!("  cleanup: consumer.close() failed: {error}");
         }
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group_old]).await;
+        ctx.cleanup().await;
 
         // --- assertions (after cleanup) ---
         assert!(
@@ -580,11 +421,12 @@ async fn consumer_recovers_from_stale_metadata_after_topic_recreate() {
 async fn producer_recovers_after_topic_delete_and_recreate() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-recreate-producer");
-        let group_new = unique("cg-fi-recreate-producer");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-recreate-producer");
+        let group_new = ctx.unique_group("cg-fi-recreate-producer");
+        common::create_topic(admin_client, &topic, 1).await;
         // Built *after* the topic exists; its metadata TTL is pinned to five
         // minutes, so only error-driven refresh can explain a recovery.
         let stale_client =
@@ -617,8 +459,8 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
         println!("  old topic id cached by producer's client: {old_topic_id}");
 
         // Delete + same-name recreate through the separate admin client.
-        delete_topic_and_wait(&admin_client, &topic).await;
-        create_topic_retry(&admin_client, &topic, 1).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
+        common::create_topic_retry(admin_client, &topic, 1).await;
         let new_topic_id = admin_client
             .metadata()
             .get_topic(&topic)
@@ -690,7 +532,7 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
         println!("  recreated topic: consumer read {consumed:?}");
 
         drop(producer);
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group_new]).await;
+        ctx.cleanup().await;
 
         println!("  PASS producer delete/recreate recovery (single-send self-heal)");
     })
@@ -705,12 +547,13 @@ async fn producer_recovers_after_topic_delete_and_recreate() {
 async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-l1-group");
-        let group_old = unique("cg-fi-l1-old");
-        let group_new = unique("cg-fi-l1-new");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-l1-group");
+        let group_old = ctx.unique_group("cg-fi-l1-old");
+        let group_new = ctx.unique_group("cg-fi-l1-new");
+        common::create_topic(admin_client, &topic, 1).await;
 
         // Pinned metadata TTL (5 minutes): the stale client's cache can only be
         // refreshed by an error-driven refresh, never by TTL expiry.
@@ -719,7 +562,7 @@ async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
 
         // 1. Consume the old records with a group consumer on the pinned client,
         //    which caches the OLD topic id in that client's metadata.
-        let old_expected = produce_records(&admin_client, &topic, "old", 2).await;
+        let old_expected = produce_records(admin_client, &topic, "old", 2).await;
         let old_records = consume_exactly(
             &stale_client,
             &group_old,
@@ -738,8 +581,8 @@ async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
         println!("  L1: old topic id cached by stale client: {old_topic_id}");
 
         // 2. Delete + same-name recreate through the separate admin client.
-        delete_topic_and_wait(&admin_client, &topic).await;
-        create_topic_retry(&admin_client, &topic, 1).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
+        common::create_topic_retry(admin_client, &topic, 1).await;
         let new_topic_id = admin_client
             .metadata()
             .get_topic(&topic)
@@ -756,7 +599,7 @@ async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
             Some(old_topic_id),
             "pinned TTL must keep the stale client on the old topic id before subscribe()"
         );
-        let new_expected = produce_records(&admin_client, &topic, "new", 2).await;
+        let new_expected = produce_records(admin_client, &topic, "new", 2).await;
         assert_eq!(new_expected, BTreeSet::from([(0, 0), (0, 1)]));
         println!("  L1: recreated topic id {new_topic_id}; produced {new_expected:?}");
 
@@ -830,7 +673,7 @@ async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
         if let Err(error) = consumer.close().await {
             eprintln!("  cleanup: L1 consumer.close() failed: {error}");
         }
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group_old, &group_new]).await;
+        ctx.cleanup().await;
 
         assert!(
             errors.is_empty(),
@@ -852,14 +695,15 @@ async fn l1_group_subscribe_recovers_from_stale_topic_id_after_recreate() {
 async fn l2_direct_consumer_recovers_from_stale_fetch_session_after_recreate() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-l2-direct");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-l2-direct");
+        common::create_topic(admin_client, &topic, 1).await;
         let stale_client =
             build_client_with_metadata_ttl("fi-l2-stale-consumer", PINNED_METADATA_TTL).await;
 
-        let old_expected_offsets = produce_records(&admin_client, &topic, "old", 3).await;
+        let old_expected_offsets = produce_records(admin_client, &topic, "old", 3).await;
         assert_eq!(
             old_expected_offsets,
             BTreeSet::from([(0, 0), (0, 1), (0, 2)])
@@ -921,8 +765,8 @@ async fn l2_direct_consumer_recovers_from_stale_fetch_session_after_recreate() {
         // Delete + same-name recreate; produce 2 new records at offsets 0..1
         // (the consumer position is 3, so the first fetch of the recreated log
         // hits OFFSET_OUT_OF_RANGE and auto.offset.reset=earliest rewinds to 0).
-        delete_topic_and_wait(&admin_client, &topic).await;
-        create_topic_retry(&admin_client, &topic, 1).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
+        common::create_topic_retry(admin_client, &topic, 1).await;
         let new_topic_id = admin_client
             .metadata()
             .get_topic(&topic)
@@ -930,7 +774,7 @@ async fn l2_direct_consumer_recovers_from_stale_fetch_session_after_recreate() {
             .map(|t| t.topic_id)
             .expect("admin client must see the recreated topic");
         assert_ne!(new_topic_id, old_topic_id);
-        let new_expected_offsets = produce_records(&admin_client, &topic, "new", 2).await;
+        let new_expected_offsets = produce_records(admin_client, &topic, "new", 2).await;
         assert_eq!(
             new_expected_offsets,
             BTreeSet::from([(0, 0), (0, 1)])
@@ -1009,7 +853,7 @@ async fn l2_direct_consumer_recovers_from_stale_fetch_session_after_recreate() {
         if let Err(error) = consumer.close().await {
             eprintln!("  cleanup: L2 consumer.close() failed: {error}");
         }
-        cleanup_topic_and_groups(&admin_client, &topic, &[]).await;
+        ctx.cleanup().await;
 
         assert!(
             recovery_errors.is_empty(),
@@ -1058,11 +902,12 @@ fn value_of(record: &kafka_client::ConsumerRecord) -> String {
 async fn l3_producer_single_send_self_heals_after_topic_recreate() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-l3-producer");
-        let group_read = unique("cg-fi-l3-reader");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-l3-producer");
+        let group_read = ctx.unique_group("cg-fi-l3-reader");
+        common::create_topic(admin_client, &topic, 1).await;
 
         // Pinned metadata TTL (5 minutes): only an error-driven refresh can
         // update the stale client's cached topic id.
@@ -1106,8 +951,8 @@ async fn l3_producer_single_send_self_heals_after_topic_recreate() {
         // 2. Delete + same-name recreate through the separate admin client, then
         //    produce one new record (offset 0 of the new log) through that client
         //    so the stale producer's cache stays stale until its own send.
-        delete_topic_and_wait(&admin_client, &topic).await;
-        create_topic_retry(&admin_client, &topic, 1).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
+        common::create_topic_retry(admin_client, &topic, 1).await;
         let new_topic_id = admin_client
             .metadata()
             .get_topic(&topic)
@@ -1124,7 +969,7 @@ async fn l3_producer_single_send_self_heals_after_topic_recreate() {
             Some(old_topic_id),
             "pinned TTL must keep the producer client on the old topic id before its send"
         );
-        let admin_expected = produce_records(&admin_client, &topic, "new", 1).await;
+        let admin_expected = produce_records(admin_client, &topic, "new", 1).await;
         assert_eq!(admin_expected, BTreeSet::from([(0, 0)]));
         println!(
             "  L3: recreated topic id {new_topic_id}; admin-produced record at {admin_expected:?}"
@@ -1168,7 +1013,7 @@ async fn l3_producer_single_send_self_heals_after_topic_recreate() {
         // 4. A fresh consumer must read both records of the recreated log.
         let expected_all = BTreeSet::from([(0, 0), (0, 1)]);
         let consumed = consume_exactly(
-            &admin_client,
+            admin_client,
             &group_read,
             &topic,
             &expected_all,
@@ -1178,7 +1023,7 @@ async fn l3_producer_single_send_self_heals_after_topic_recreate() {
         println!("  L3: consumer read the recreated log offsets {consumed:?}");
 
         drop(producer);
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group_read]).await;
+        ctx.cleanup().await;
 
         println!("  PASS L3 producer single-send stale-topic-id self-heal");
     })
@@ -1193,11 +1038,12 @@ async fn l3_producer_single_send_self_heals_after_topic_recreate() {
 async fn m1_group_subscribe_surfaces_retryable_error_when_topic_stays_missing() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-m1-missing");
-        let group = unique("cg-fi-m1-missing");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-m1-missing");
+        let group = ctx.unique_group("cg-fi-m1-missing");
+        common::create_topic(admin_client, &topic, 1).await;
 
         // Pinned metadata TTL: the client keeps the old topic id/partitions in
         // its cache, so the leader-side assignment still includes the topic even
@@ -1216,7 +1062,7 @@ async fn m1_group_subscribe_surfaces_retryable_error_when_topic_stays_missing() 
         // never refreshed by the admin client, so subscribe() reaches OffsetFetch
         // with the old id and the bounded stale retries exhaust while the topic
         // stays absent.
-        delete_topic_and_wait(&admin_client, &topic).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
         assert_eq!(
             stale_client
                 .metadata()
@@ -1289,7 +1135,7 @@ async fn m1_group_subscribe_surfaces_retryable_error_when_topic_stays_missing() 
         if let Err(error) = consumer.close().await {
             eprintln!("  cleanup: M1 consumer.close() failed: {error}");
         }
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group]).await;
+        ctx.cleanup().await;
         println!("  PASS M1 subscribe() surfaces a retryable GroupError when the topic stays missing");
     })
     .await;
@@ -1303,11 +1149,12 @@ async fn m1_group_subscribe_surfaces_retryable_error_when_topic_stays_missing() 
 async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-m2-producer");
-        let group_read = unique("cg-fi-m2-reader");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-m2-producer");
+        let group_read = ctx.unique_group("cg-fi-m2-reader");
+        common::create_topic(admin_client, &topic, 1).await;
 
         // Pinned metadata TTL: the client caches the old topic id.
         let stale_client =
@@ -1343,7 +1190,7 @@ async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
 
         // 2. Delete the topic and leave it missing. The in-flight send must keep
         //    retrying (and refreshing metadata) instead of failing fast.
-        delete_topic_and_wait(&admin_client, &topic).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
         let mut send = Box::pin(producer.send(ProducerRecord::new(
             topic.clone(),
             bytes::Bytes::from("new-after-recreate"),
@@ -1359,7 +1206,7 @@ async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
 
         // 3. Recreate the same-name topic. The retry loop must pick up the new
         //    topic id on its next metadata refresh and complete the SAME send.
-        create_topic_retry(&admin_client, &topic, 1).await;
+        common::create_topic_retry(admin_client, &topic, 1).await;
         let new_topic_id = admin_client
             .metadata()
             .get_topic(&topic)
@@ -1402,7 +1249,7 @@ async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
         // 4. The record must be readable from the recreated topic.
         let expected = BTreeSet::from([(meta.partition, meta.offset)]);
         let consumed = consume_exactly(
-            &admin_client,
+            admin_client,
             &group_read,
             &topic,
             &expected,
@@ -1412,7 +1259,7 @@ async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
         println!("  M2: consumer read {consumed:?}");
 
         drop(producer);
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group_read]).await;
+        ctx.cleanup().await;
         println!("  PASS M2 producer retry tree waits for the recreated topic");
     })
     .await;
@@ -1426,11 +1273,12 @@ async fn m2_producer_retry_tree_refreshes_until_recreated_topic_appears() {
 async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-m4-commit");
-        let group = unique("cg-fi-m4-commit");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-m4-commit");
+        let group = ctx.unique_group("cg-fi-m4-commit");
+        common::create_topic(admin_client, &topic, 1).await;
 
         // Pinned metadata TTL: the consumer client keeps the old topic id until
         // an error-driven refresh happens.
@@ -1448,7 +1296,7 @@ async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
         // buffered in the fetcher, so no background fetch is scheduled while the
         // topic is deleted/recreated and the client metadata stays stale at
         // commit time.
-        let old_expected = produce_records(&admin_client, &topic, "old", 4).await;
+        let old_expected = produce_records(admin_client, &topic, "old", 4).await;
         assert_eq!(
             old_expected,
             BTreeSet::from([(0, 0), (0, 1), (0, 2), (0, 3)])
@@ -1499,8 +1347,8 @@ async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
         // Delete + same-name recreate + produce new records. Because the fetcher
         // has buffered old records, it schedules no fetch during this window, so
         // the pinned client metadata still holds the OLD topic id.
-        delete_topic_and_wait(&admin_client, &topic).await;
-        create_topic_retry(&admin_client, &topic, 1).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
+        common::create_topic_retry(admin_client, &topic, 1).await;
         let new_topic_id = admin_client
             .metadata()
             .get_topic(&topic)
@@ -1508,7 +1356,7 @@ async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
             .map(|t| t.topic_id)
             .expect("admin client must see the recreated topic");
         assert_ne!(new_topic_id, old_topic_id);
-        let new_expected = produce_records(&admin_client, &topic, "new", 2).await;
+        let new_expected = produce_records(admin_client, &topic, "new", 2).await;
         assert_eq!(new_expected, BTreeSet::from([(0, 0), (0, 1)]));
         assert_eq!(
             stale_client
@@ -1578,7 +1426,7 @@ async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
         if let Err(error) = consumer.close().await {
             eprintln!("  cleanup: M4 consumer.close() failed: {error}");
         }
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group]).await;
+        ctx.cleanup().await;
         println!("  PASS M4 explicit OffsetCommit refreshes a stale topic id");
     })
     .await;
@@ -1593,11 +1441,12 @@ async fn m4_offset_commit_refreshes_stale_topic_id_after_recreate() {
 async fn m4_offset_commit_preserves_broker_error_when_topic_stays_missing() {
     run_with_timeout(async {
         compose::ensure(&compose::clusters::SINGLE_NODE).await;
-        let admin_client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let admin_client = ctx.client();
 
-        let topic = unique("tc-fi-m4-missing");
-        let group = unique("cg-fi-m4-missing");
-        common::create_topic(&admin_client, &topic, 1).await;
+        let topic = ctx.unique_topic("tc-fi-m4-missing");
+        let group = ctx.unique_group("cg-fi-m4-missing");
+        common::create_topic(admin_client, &topic, 1).await;
 
         let stale_client =
             build_client_with_metadata_ttl("fi-m4-missing-consumer", PINNED_METADATA_TTL).await;
@@ -1610,7 +1459,7 @@ async fn m4_offset_commit_preserves_broker_error_when_topic_stays_missing() {
 
         // Same buffered-records setup as the success test: deliver one record
         // (position 1) and keep the pinned metadata stale at commit time.
-        let old_expected = produce_records(&admin_client, &topic, "old", 4).await;
+        let old_expected = produce_records(admin_client, &topic, "old", 4).await;
         assert_eq!(old_expected.len(), 4);
         let mut consumer = stale_client
             .consumer(
@@ -1650,7 +1499,7 @@ async fn m4_offset_commit_preserves_broker_error_when_topic_stays_missing() {
 
         // Delete the topic and leave it missing: the commit must not loop
         // forever and must not swallow the broker error.
-        delete_topic_and_wait(&admin_client, &topic).await;
+        common::delete_topic_and_wait(admin_client, &topic).await;
         assert_eq!(
             stale_client
                 .metadata()
@@ -1717,7 +1566,7 @@ async fn m4_offset_commit_preserves_broker_error_when_topic_stays_missing() {
         if let Err(error) = consumer.close().await {
             eprintln!("  cleanup: M4-missing consumer.close() failed: {error}");
         }
-        cleanup_topic_and_groups(&admin_client, &topic, &[&group]).await;
+        ctx.cleanup().await;
         println!(
             "  PASS M4-missing commit preserves the original broker error when the topic stays missing"
         );

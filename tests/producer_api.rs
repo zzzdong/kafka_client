@@ -15,21 +15,13 @@
 
 mod common;
 
-use common::{build_test_client, compose, run_with_timeout};
+use common::{TestContext, compose, run_with_timeout};
 use kafka_client::{KafkaError, ProducerConfig, ProducerRecord};
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
-}
-
-fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{name}-{nanos}")
 }
 
 fn values_of(records: &[kafka_client::ConsumerRecord]) -> HashSet<String> {
@@ -48,10 +40,11 @@ fn values_of(records: &[kafka_client::ConsumerRecord]) -> HashSet<String> {
 async fn test_send_batch_delivery_handles() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("pa-batch");
-        common::create_topic(&client, &topic, 2).await;
-        common::wait_for_topic_ready(&client, &topic, 2).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("pa-batch");
+        common::create_topic(client, &topic, 2).await;
+        common::wait_for_topic_ready(client, &topic, 2).await;
 
         let producer = client
             .producer(ProducerConfig::new().with_linger(1))
@@ -95,8 +88,8 @@ async fn test_send_batch_delivery_handles() {
         }
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-batch"),
+            client,
+            &ctx.unique_group("cg-batch"),
             &topic,
             10,
             Duration::from_secs(20),
@@ -107,7 +100,7 @@ async fn test_send_batch_delivery_handles() {
         assert_eq!(values_of(&consumed), expected);
 
         producer.close().await.expect("close");
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -116,12 +109,13 @@ async fn test_send_batch_delivery_handles() {
 async fn test_send_batch_failures_are_observable() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
         // 1) Atomic buffering failure: a topic with no metadata and no explicit
         // partition cannot be routed, so send_batch fails before buffering
         // anything and issues no handles.
-        let missing = unique("pa-missing-topic");
+        let missing = ctx.unique_topic("pa-missing-topic");
         let producer = client
             .producer(
                 ProducerConfig::new()
@@ -175,7 +169,7 @@ async fn test_send_batch_failures_are_observable() {
         }
 
         producer.close().await.expect("close");
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -184,10 +178,11 @@ async fn test_send_batch_failures_are_observable() {
 async fn test_send_and_send_batch_share_partition_without_misalignment() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("pa-mixed");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("pa-mixed");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let producer = client
             .producer(ProducerConfig::new().with_linger(1))
@@ -232,8 +227,8 @@ async fn test_send_and_send_batch_share_partition_without_misalignment() {
         }
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-mixed"),
+            client,
+            &ctx.unique_group("cg-mixed"),
             &topic,
             6,
             Duration::from_secs(20),
@@ -250,7 +245,7 @@ async fn test_send_and_send_batch_share_partition_without_misalignment() {
         }
 
         producer.close().await.expect("close");
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -259,17 +254,18 @@ async fn test_send_and_send_batch_share_partition_without_misalignment() {
 async fn test_abort_transaction_fails_batch_deliveries() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("pa-txn-abort");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("pa-txn-abort");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         // A large linger guarantees the records are still buffered when the
         // transaction is aborted, so the discard path is deterministic.
         let producer = client
             .producer(
                 ProducerConfig::new()
-                    .with_transactional_id(unique("pa-txn"))
+                    .with_transactional_id(common::unique("pa-txn"))
                     .with_linger(60_000),
             )
             .await
@@ -333,8 +329,8 @@ async fn test_abort_transaction_fails_batch_deliveries() {
             .expect("commit after abort");
 
         let records = common::consume_all_timeout(
-            &client,
-            &unique("cg-txn-abort"),
+            client,
+            &ctx.unique_group("cg-txn-abort"),
             &topic,
             1,
             Duration::from_secs(20),
@@ -352,7 +348,7 @@ async fn test_abort_transaction_fails_batch_deliveries() {
         );
 
         producer.close().await.expect("close");
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -361,10 +357,11 @@ async fn test_abort_transaction_fails_batch_deliveries() {
 async fn test_send_direct() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("pa-direct");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("pa-direct");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         // Idempotent producer falls back to the buffered path; use a
         // non-idempotent config so send_direct exercises the direct path.
@@ -384,8 +381,8 @@ async fn test_send_direct() {
         }
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-direct"),
+            client,
+            &ctx.unique_group("cg-direct"),
             &topic,
             5,
             Duration::from_secs(20),
@@ -393,7 +390,7 @@ async fn test_send_direct() {
         .await;
         assert_eq!(consumed.len(), 5, "all direct messages should arrive");
 
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -402,10 +399,11 @@ async fn test_send_direct() {
 async fn test_flush_and_close() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("pa-flush");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.unique_topic("pa-flush");
+        common::create_topic(client, &topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         let producer = client
             .producer(
@@ -430,8 +428,8 @@ async fn test_flush_and_close() {
         producer.close().await.expect("close");
 
         let consumed = common::consume_all_timeout(
-            &client,
-            &unique("cg-flush"),
+            client,
+            &ctx.unique_group("cg-flush"),
             &topic,
             3,
             Duration::from_secs(20),
@@ -439,7 +437,7 @@ async fn test_flush_and_close() {
         .await;
         assert_eq!(consumed.len(), 3, "flush/close should deliver all messages");
 
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }

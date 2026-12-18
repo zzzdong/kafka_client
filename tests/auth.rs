@@ -21,10 +21,8 @@
 mod common;
 
 use common::compose;
-use common::run_with_timeout;
-use kafka_client::{
-    Client, ConsumerConfig, ProducerConfig, ProducerRecord, SaslMechanismType, admin::NewTopic,
-};
+use common::{TestContext, run_with_timeout};
+use kafka_client::{Client, ProducerConfig, ProducerRecord, SaslMechanismType, admin::NewTopic};
 use std::time::Duration;
 
 /// Ensure the SASL cluster is ready (auto-start if the environment variables
@@ -82,6 +80,9 @@ async fn test_sasl_authentication() {
             .await
             .expect("Failed to build Client with SASL auth");
 
+        let ctx = TestContext::from_client(client);
+        let client = ctx.client();
+
         // 1. Verify metadata can be fetched
         client
             .refresh_metadata()
@@ -92,13 +93,13 @@ async fn test_sasl_authentication() {
         println!("  Metadata OK: {} broker(s) in cluster", brokers.len());
         assert!(!brokers.is_empty(), "Expected at least 1 broker");
 
-        // 2. Basic produce/consume verification
-        let topic = "sasl-auth-test-topic";
+        // 2. Basic produce/consume verification on a unique topic
+        let topic = ctx.unique_topic("sasl-auth-test-topic");
 
         // Create the topic (SASL is a single-node cluster, rf=1)
         let result = client
             .admin()
-            .create_topic(&NewTopic::new(topic, 1, 1))
+            .create_topic(&NewTopic::new(topic.clone(), 1, 1))
             .await
             .unwrap();
         assert!(
@@ -107,7 +108,7 @@ async fn test_sasl_authentication() {
             result.error_message
         );
         println!("  Topic '{}' created (rf=1)", topic);
-        common::wait_for_topic_ready(&client, topic, 1).await;
+        common::wait_for_topic_ready(client, &topic, 1).await;
 
         // Produce messages
         let producer = client
@@ -116,49 +117,20 @@ async fn test_sasl_authentication() {
             .expect("Failed to create producer");
 
         for i in 0..5 {
-            let record = ProducerRecord::new(topic, bytes::Bytes::from(format!("sasl-msg-{}", i)));
+            let record =
+                ProducerRecord::new(topic.clone(), bytes::Bytes::from(format!("sasl-msg-{}", i)));
             producer
                 .send(record)
                 .await
                 .expect("Failed to produce message via SASL auth");
         }
         producer.flush().await.expect("Failed to flush producer");
+        drop(producer);
         println!("  Produced 5 messages via SASL auth");
 
-        let mut consumer = client
-            .consumer(
-                ConsumerConfig::new()
-                    .with_group_id("sasl-auth-test")
-                    .with_earliest(),
-            )
-            .expect("Failed to create consumer");
-
-        consumer.subscribe(vec![topic.to_string()]).await.unwrap();
-
-        // Wait for assignment
-        for i in 0..10 {
-            let assignment = consumer
-                .group()
-                .assignment()
-                .await
-                .expect("group assignment");
-            let has_partitions: usize = assignment.values().map(|v| v.len()).sum();
-            if has_partitions > 0 {
-                println!("  Consumer joined group after ~{}s", i + 1);
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-
-        // Consume messages
-        let mut all = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while all.len() < 5 && std::time::Instant::now() < deadline {
-            match consumer.poll_timeout(Duration::from_millis(3000)).await {
-                Ok(records) => all.extend(records),
-                Err(e) => eprintln!("  WARNING: Poll error: {}", e),
-            }
-        }
+        let group = ctx.unique_group("sasl-auth-test");
+        let all =
+            common::consume_all_timeout(client, &group, &topic, 5, Duration::from_secs(20)).await;
 
         println!("  Consumed {}/5 messages via SASL auth", all.len());
         assert!(
@@ -176,9 +148,7 @@ async fn test_sasl_authentication() {
             println!("    {}", value);
         }
 
-        if let Err(e) = client.close().await {
-            eprintln!("  Close warning: {}", e);
-        }
+        ctx.close().await.expect("close client");
         println!("=== SASL Auth Test PASSED ===");
     })
     .await;
@@ -186,52 +156,54 @@ async fn test_sasl_authentication() {
 
 #[tokio::test]
 async fn test_sasl_invalid_credentials_rejected() {
-    setup().await;
-    // This test verifies that connecting with wrong SASL credentials
-    // is gracefully rejected (not a panic or hang).
-    let Some((mechanism, _username, _password)) = sasl_config_from_env() else {
-        eprintln!("SKIP: SASL_MECHANISM not set, skipping invalid credential test");
-        return;
-    };
+    run_with_timeout(async {
+        setup().await;
+        // This test verifies that connecting with wrong SASL credentials
+        // is gracefully rejected (not a panic or hang).
+        let Some((mechanism, _username, _password)) = sasl_config_from_env() else {
+            eprintln!("SKIP: SASL_MECHANISM not set, skipping invalid credential test");
+            return;
+        };
 
-    let addrs = sasl_bootstrap_addrs();
+        let addrs = sasl_bootstrap_addrs();
 
-    println!(
-        "=== SASL Invalid Credentials Test: mechanism={}, bootstrap={:?} ===",
-        mechanism.as_str(),
-        addrs
-    );
+        println!(
+            "=== SASL Invalid Credentials Test: mechanism={}, bootstrap={:?} ===",
+            mechanism.as_str(),
+            addrs
+        );
 
-    let result = Client::builder(addrs.clone())
-        .with_client_id("sasl-invalid-test")
-        .with_sasl(mechanism, "wrong_user", "wrong_password")
-        // The test broker is SASL_PLAINTEXT; PLAIN requires this opt-in.
-        .allow_plaintext_sasl()
-        .with_metadata_ttl(Duration::from_secs(5))
-        .build()
-        .await;
+        let result = Client::builder(addrs.clone())
+            .with_client_id("sasl-invalid-test")
+            .with_sasl(mechanism, "wrong_user", "wrong_password")
+            // The test broker is SASL_PLAINTEXT; PLAIN requires this opt-in.
+            .allow_plaintext_sasl()
+            .with_metadata_ttl(Duration::from_secs(5))
+            .build()
+            .await;
 
-    match result {
-        Ok(_) => {
-            // Some brokers might not reject at connect time (e.g., SASL/PLAIN
-            // only rejects on first request). Verify metadata refresh fails.
-            eprintln!("  NOTE: Build succeeded with invalid credentials, testing metadata...");
-            let client = result.unwrap();
-            let meta_result = client.refresh_metadata().await;
-            assert!(
-                meta_result.is_err(),
-                "Expected metadata refresh to fail with invalid SASL credentials"
-            );
-            eprintln!(
-                "  Metadata refresh correctly rejected: {:?}",
-                meta_result.err().unwrap()
-            );
-            let _ = client.close().await;
+        match result {
+            Ok(client) => {
+                // Some brokers might not reject at connect time (e.g., SASL/PLAIN
+                // only rejects on first request). Verify metadata refresh fails.
+                eprintln!("  NOTE: Build succeeded with invalid credentials, testing metadata...");
+                let meta_result = client.refresh_metadata().await;
+                assert!(
+                    meta_result.is_err(),
+                    "Expected metadata refresh to fail with invalid SASL credentials"
+                );
+                eprintln!(
+                    "  Metadata refresh correctly rejected: {:?}",
+                    meta_result.err().unwrap()
+                );
+                let _ = client.close().await;
+            }
+            Err(e) => {
+                println!("  Build correctly rejected: {}", e);
+            }
         }
-        Err(e) => {
-            println!("  Build correctly rejected: {}", e);
-        }
-    }
 
-    println!("=== SASL Invalid Credentials Test PASSED ===");
+        println!("=== SASL Invalid Credentials Test PASSED ===");
+    })
+    .await;
 }

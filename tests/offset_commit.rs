@@ -3,7 +3,7 @@
 mod common;
 
 use common::compose;
-use common::{build_test_client, consumer_config};
+use common::{TestContext, consumer_config, run_with_timeout, wait_for_assignment};
 use kafka_client::AutoOffsetReset;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -14,53 +14,43 @@ async fn setup() {
 
 #[tokio::test]
 async fn test_offset_commit() {
-    setup().await;
-    let client = build_test_client().await;
+    run_with_timeout(async {
+        setup().await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
 
-    common::create_topic(&client, "tc-offset", 2).await;
-    common::produce_messages(&client, "tc-offset", 5).await;
+        let topic = ctx.create_topic("tc-offset", 2).await;
+        common::produce_messages(client, &topic, 5).await;
 
-    let c1_client = build_test_client().await;
-    let mut consumer = c1_client
-        .consumer(consumer_config("cg-offset-test", AutoOffsetReset::Earliest))
-        .expect("Failed to create consumer");
-    consumer
-        .subscribe(vec!["tc-offset".to_string()])
-        .await
-        .unwrap();
+        let group = ctx.unique_group("cg-offset-test");
+        let mut consumer = client
+            .consumer(consumer_config(&group, AutoOffsetReset::Earliest))
+            .expect("Failed to create consumer");
+        consumer.subscribe(vec![topic.clone()]).await.unwrap();
 
-    let assignment_deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let a = consumer
-            .group()
-            .assignment()
-            .await
-            .expect("group assignment");
-        let total: usize = a.values().map(|v| v.len()).sum();
-        if total > 0 {
-            println!("  Consumer joined group (partitions={})", total);
-            break;
+        let assignment = wait_for_assignment(&consumer, Duration::from_secs(30)).await;
+        let total: usize = assignment.values().map(|v| v.len()).sum();
+        println!("  Consumer joined group (partitions={})", total);
+
+        let mut records = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while records.len() < 5 && tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let r = consumer
+                .poll_timeout(remaining.min(Duration::from_millis(3000)))
+                .await
+                .unwrap();
+            records.extend(r);
         }
-        if std::time::Instant::now() > assignment_deadline {
-            panic!("Consumer failed to join group within 30s");
-        }
-        sleep(Duration::from_secs(1)).await;
-    }
+        println!("  Consumed {} messages", records.len());
 
-    let mut records = Vec::new();
-    let consume_deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while records.len() < 5 && std::time::Instant::now() < consume_deadline {
-        let r = consumer
-            .poll_timeout(Duration::from_millis(3000))
-            .await
-            .unwrap();
-        records.extend(r);
-    }
-    println!("  Consumed {} messages", records.len());
+        sleep(Duration::from_secs(2)).await;
+        consumer.offsets().commit().await.unwrap();
+        println!("  Offset committed");
 
-    sleep(Duration::from_secs(2)).await;
-    consumer.offsets().commit().await.unwrap();
-    println!("  Offset committed");
-
-    assert!(records.len() >= 5, "Expected at least 5 messages");
+        assert!(records.len() >= 5, "Expected at least 5 messages");
+        consumer.close().await.expect("close consumer");
+        ctx.close().await.unwrap();
+    })
+    .await;
 }

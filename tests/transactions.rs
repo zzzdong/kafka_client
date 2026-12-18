@@ -13,34 +13,25 @@
 
 mod common;
 
-use common::{build_test_client, compose, run_with_timeout};
+use common::{TestContext, compose, run_with_timeout, wait_until};
 use kafka_client::{ConsumerConfig, ProducerConfig, ProducerRecord};
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 async fn setup() {
     compose::ensure(&compose::clusters::THREE_BROKER).await;
-}
-
-fn unique(name: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{name}-{nanos}")
 }
 
 #[tokio::test]
 async fn test_transactional_produce_commit() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("txn-commit");
-        common::create_topic(&client, &topic, 3).await;
-        common::wait_for_topic_ready(&client, &topic, 3).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("txn-commit", 3).await;
 
         let producer = client
-            .producer(ProducerConfig::new().with_transactional_id(unique("txn-producer")))
+            .producer(ProducerConfig::new().with_transactional_id(common::unique("txn-producer")))
             .await
             .expect("Failed to create producer");
         producer
@@ -66,20 +57,15 @@ async fn test_transactional_produce_commit() {
             .await
             .expect("commit_transaction");
 
-        let records = common::consume_all_timeout(
-            &client,
-            &unique("cg-commit"),
-            &topic,
-            10,
-            Duration::from_secs(20),
-        )
-        .await;
+        let group = ctx.unique_group("cg-commit");
+        let records =
+            common::consume_all_timeout(client, &group, &topic, 10, Duration::from_secs(20)).await;
         assert_eq!(
             records.len(),
             10,
             "committed transactional messages should be consumable"
         );
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -88,13 +74,14 @@ async fn test_transactional_produce_commit() {
 async fn test_transactional_abort_recovers() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("txn-abort");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("txn-abort", 1).await;
 
         let producer = client
-            .producer(ProducerConfig::new().with_transactional_id(unique("txn-abort-producer")))
+            .producer(
+                ProducerConfig::new().with_transactional_id(common::unique("txn-abort-producer")),
+            )
             .await
             .expect("Failed to create producer");
         producer.init_transactions().await.unwrap();
@@ -132,14 +119,9 @@ async fn test_transactional_abort_recovers() {
         // both records and assert the committed one is delivered; the real
         // assertions are that the state machine recovered and the committed
         // message is present.
-        let records = common::consume_all_timeout(
-            &client,
-            &unique("cg-abort"),
-            &topic,
-            2,
-            Duration::from_secs(20),
-        )
-        .await;
+        let group = ctx.unique_group("cg-abort");
+        let records =
+            common::consume_all_timeout(client, &group, &topic, 2, Duration::from_secs(20)).await;
         assert!(
             records
                 .iter()
@@ -155,7 +137,7 @@ async fn test_transactional_abort_recovers() {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        client.close().await.unwrap();
+        ctx.close().await.unwrap();
     })
     .await;
 }
@@ -164,15 +146,16 @@ async fn test_transactional_abort_recovers() {
 async fn test_transactional_offset_commit() {
     run_with_timeout(async {
         setup().await;
-        let client = build_test_client().await;
-        let topic = unique("txn-offset");
-        let group = unique("txn-offset-group");
-        common::create_topic(&client, &topic, 1).await;
-        common::wait_for_topic_ready(&client, &topic, 1).await;
-        common::produce_messages(&client, &topic, 3).await;
+        let ctx = TestContext::new().await;
+        let client = ctx.client();
+        let topic = ctx.create_topic("txn-offset", 1).await;
+        let group = ctx.unique_group("txn-offset-group");
+        common::produce_messages(client, &topic, 3).await;
 
         let producer = client
-            .producer(ProducerConfig::new().with_transactional_id(unique("txn-offset-producer")))
+            .producer(
+                ProducerConfig::new().with_transactional_id(common::unique("txn-offset-producer")),
+            )
             .await
             .expect("Failed to create producer");
         producer.init_transactions().await.unwrap();
@@ -180,11 +163,7 @@ async fn test_transactional_offset_commit() {
         // Join the group with a real consumer to obtain a valid generation
         // and member id (the consume-process-produce EOS pattern).
         let mut consumer = client
-            .consumer(
-                ConsumerConfig::new()
-                    .with_group_id(group.clone())
-                    .with_earliest(),
-            )
+            .consumer(ConsumerConfig::new().with_group_id(&group).with_earliest())
             .expect("Failed to create consumer");
         consumer
             .subscribe(vec![topic.clone()])
@@ -216,38 +195,41 @@ async fn test_transactional_offset_commit() {
             .expect("commit_transaction");
 
         // The group coordinator applies transactional offsets when it sees
-        // the commit marker from the transaction coordinator; allow a short
-        // window for that propagation.
-        let mut fetched = Vec::new();
-        for _ in 0..10 {
-            let offsets = client
-                .admin()
-                .fetch_group_offsets(&group)
-                .await
-                .expect("fetch_group_offsets");
-            assert!(
-                offsets.errors.is_empty(),
-                "fetch_group_offsets reported errors: {:?}",
-                offsets.errors
-            );
-            fetched = offsets.to_vec();
-            if fetched
-                .iter()
-                .any(|o| o.topic == topic && o.partition == 0 && o.committed_offset == 3)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        // the commit marker from the transaction coordinator; wait with a hard
+        // deadline for that propagation.
+        let fetched = wait_until(
+            "transactionally committed offset to become visible",
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+            || async {
+                let offsets = client
+                    .admin()
+                    .fetch_group_offsets(&group)
+                    .await
+                    .expect("fetch_group_offsets");
+                assert!(
+                    offsets.errors.is_empty(),
+                    "fetch_group_offsets reported errors: {:?}",
+                    offsets.errors
+                );
+                let fetched = offsets.to_vec();
+                fetched
+                    .iter()
+                    .any(|o| o.topic == topic && o.partition == 0 && o.committed_offset == 3)
+                    .then_some(fetched)
+            },
+        )
+        .await;
         assert!(
             fetched
                 .iter()
-                .any(|o| { o.topic == topic && o.partition == 0 && o.committed_offset == 3 }),
+                .any(|o| o.topic == topic && o.partition == 0 && o.committed_offset == 3),
             "transactionally committed offsets should be visible: {fetched:?}"
         );
 
         consumer.unsubscribe().await.ok();
-        client.close().await.unwrap();
+        consumer.close().await.expect("close consumer");
+        ctx.close().await.unwrap();
     })
     .await;
 }
