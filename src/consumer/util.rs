@@ -461,7 +461,10 @@ pub(crate) fn build_offset_fetch_request(
         .collect();
 
     OffsetFetchRequest {
-        group_id: String::new(),
+        // Brokers that negotiate OffsetFetch < v8 read the legacy flat fields
+        // (`group_id` + `topics`); brokers at v8+ read `groups` instead. Keep
+        // both populated so an old broker does not receive an empty group id.
+        group_id: group_id.to_string(),
         topics: if legacy.is_empty() {
             None
         } else {
@@ -1211,6 +1214,7 @@ mod tests {
         assert_eq!(topics[0].partition_indexes, vec![0, 1]);
         // Legacy (< v8) fields are populated for brokers that negotiate an old
         // OffsetFetch version.
+        assert_eq!(read_committed.group_id, "g");
         assert_eq!(read_committed.topics.as_ref().unwrap()[0].name, "t");
 
         let read_uncommitted = build_offset_fetch_request("g", &entries, false);
