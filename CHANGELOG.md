@@ -94,9 +94,21 @@ Q-02/Q-04/Q-06/Q-07). Intentional breaking changes below (pre-1.0 semver).
   CI job) runs in CI; `tests/run-all-tests.sh` now also starts the
   single-node compose stack for `fault_injection` and `java_interop` (which
   skips cleanly unless `KAFKA_INTEROP_JAVA=1` plus Java and `kafka-clients`
-  are available). `java_interop` is opt-in locally and is not part of the
-  default CI matrix; its Java fixture also asserts that handoff commits
+  are available). `java_interop` is opt-in locally (`KAFKA_INTEROP_JAVA=1`);
+  it runs in a dedicated CI job with Temurin Java and `kafka-clients` jars
+  extracted from the Kafka image, and its Java fixture also asserts that
+  handoff commits
   produced no `JAVA WARN`/`JAVA ERROR` lines.
+- **Full CI matrix and shared integration harness**: GitHub Actions now runs
+  lint/format/rustdoc, workspace unit + protocol + doc tests, MSRV tests
+  (Rust 1.100) and `cargo-nextest --profile ci` integration matrices on every
+  push/PR. Modern Kafka jobs cover 3.9.0, 4.0.0, 4.1.0, 4.2.0, 4.3.0 and
+  4.4.0 for single-node, 3-broker, SASL, TLS, ACL, Kerberos, multi-broker
+  Kerberos and Java interop; legacy ZooKeeper-mode jobs cover Kafka 2.8.0,
+  3.0.0, 3.3.0 and 3.6.0 via `tests/docker-compose.legacy-*.yml`. Integration
+  tests use the shared `tests/common` harness for unique topic/group names,
+  cleanup, hard-deadline waits and `run_with_timeout`, and
+  `tests/run-all-tests.sh` mirrors the workflow locally.
 - **Protocol crates 0.3.1**: path-qualified field types in the derive macro
   use their wire-level type; `Record::decode` is bounded to the declared
   record length; `RecordBatch::decode_all` decodes multi-batch records
@@ -262,6 +274,24 @@ Q-02/Q-04/Q-06/Q-07). Intentional breaking changes below (pre-1.0 semver).
 - Test robustness: the transactional failure test in
   `tests/producer_accumulator.rs` uses a delivery timeout that tolerates
   first-time transaction-coordinator creation on a fresh broker.
+- Kerberos KDC interop: `krb5-gss` now encodes and decodes `EncKdcRepPart`
+  `TicketFlags` as the RFC 4120 BIT STRING used by real KDCs (MIT krb5,
+  SunJGSS), while still accepting the legacy INTEGER form.
+- Consumer legacy broker interop: `OffsetFetch` requests for negotiated
+  versions below v8 now populate the flat `group_id` field (previously empty,
+  which broke offset fetches on Kafka 2.x/3.x legacy brokers).
+- Transactional producer: `commit_transaction`/`abort_transaction` on an
+  empty transaction (no `AddPartitionsToTxn`/`AddOffsetsToTxn` reached the
+  broker) now finish locally instead of sending `EndTxn` while the
+  coordinator is still in the `Empty` state, which returned
+  `INVALID_TXN_STATE` (code 48) on Kafka 3.9+.
+- CI environment: legacy ZooKeeper matrices set
+  `KAFKA_OPTS=-XX:-UseContainerSupport` on Confluent Platform 7.3.0
+  ZooKeeper/Kafka containers so Azul Zulu 11.0.16 does not crash with a
+  cgroup v2 NPE while initializing platform MBeans.
+- Tests: topic-config alteration assertions on KRaft 4.2 poll
+  `describe_configs` until the config propagates instead of racing the
+  metadata cache; the admin config race seen in CI is fixed.
 
 ## [0.10.0] - 2026-12-18
 

@@ -300,7 +300,8 @@ D-06 连接池基础设施、P-04/P-05 协议遗留，并拆分 producer/consume
 
 0.11.0 收口 2026-12-17 审查剩余 P2 项（D-02 tombstone、D-03、D-05、D-06 残留、
 D-07、Q-01 剩余拆分、Q-02/Q-03/Q-04/Q-06/Q-07），并修复发布前独立复审发现的
-High/Medium 缺陷。本地 tag `v0.11.0` 指向 `5be7c5b`（未推送/未 publish）。
+High/Medium 缺陷。初始发布提交为 `5be7c5b`，其后完成 CI 稳定化（见下节）；
+本地 tag `v0.11.0` 指向包含稳定化修复的最终发布提交（未推送/未 publish）。
 版本：`kafka_client` 0.11.0，`kafka-client-protocol`/`-core`/`-derive` 与
 `krb5-gss` 0.3.1（`kafka-client-protocol-codegen` 保持 0.2.0，不发布）。
 
@@ -323,6 +324,28 @@ High/Medium 缺陷。本地 tag `v0.11.0` 指向 `5be7c5b`（未推送/未 publi
 | 复审修复：coordinator 不重试 terminal 传输错误、DNS 失败规范化为可重试 `Io(AddrNotAvailable)`、port 0 拒绝、错误层文档修正 | `600b8be` |
 | 版本（0.11.0 / 0.3.1）、CHANGELOG、README、CI/run-all-tests、publish.sh、多 topic 可重复测试、Java fixture WARN 断言 | `5be7c5b` |
 
+### 0.11.0 发布稳定化（`5be7c5b` 之后）
+
+- `ffe945c`：`krb5-gss` 的 `EncKdcRepPart.TicketFlags` 按 RFC 4120 BIT STRING
+  编解码（兼容旧 INTEGER 形态），修复真实 KDC 互操作。
+- `840de3f`、`5972418`、`74a72c5`、`91540b4`、`c0c7bde`、`d480444`、
+  `85ff08d`：统一集成测试 harness（唯一资源名、清理、硬超时、
+  `run_with_timeout`），CI 改用 `cargo-nextest --profile ci`，并建立
+  Kafka 3.9.0–4.4.0 全量矩阵（单节点/3-broker/SASL/TLS/ACL/Kerberos/
+  多 broker Kerberos/Java 互操作）与 legacy ZooKeeper 矩阵
+  （Kafka 2.8.0/3.0.0/3.3.0/3.6.0）。
+- `a3f6210`、`0c90de4`、`cf3e2b8`、`92d494d`、`5f9eec2`：修复 clippy 断言、
+  Kafka listener 配置与 legacy 就绪检查；Kerberos 多节点 test runner 改为
+  显式 opt-in；CP 7.3.0 容器在 cgroup v2 runner 上使用
+  `-XX:-UseContainerSupport` 避免 Zulu 11.0.16 平台 MBean 初始化 NPE。
+- `f970f8b`：Kafka 2.x/3.x 的 legacy `OffsetFetch`（<v8）补齐 flat
+  `group_id` 字段。
+- `5f9eec2`：事务性 producer 对 broker 侧仍为 `Empty` 的空事务在本地完成
+  commit/abort，不再发送会被拒绝为 `INVALID_TXN_STATE` 的 `EndTxn`。
+- `9410fb8`：admin 配置修改测试轮询 `describe_configs` 等待 KRaft 4.2 配置
+  传播，消除读后写竞态。
+- `6f7499d`：记录 0.11.0 审查状态、验证结果与遗留项。
+
 ### 逐项状态
 
 | ID | 状态 | 说明 |
@@ -342,7 +365,7 @@ High/Medium 缺陷。本地 tag `v0.11.0` 指向 `5be7c5b`（未推送/未 publi
 | Q-04 | Fixed (0.11) | connection/cluster/transport/sasl/wire 与 protocol-core 非测试 panic 面收敛为 0（`decode_unsigned_varint` 兼容 API 保留显式 panic 并文档+测试）；derive 的 `expect` 均为编译期静态 invariant；`VersionRange::parse` 非法输入安全回退、新增 `try_parse` |
 | Q-05 | Fixed (0.10) | README 版本/示例更新；`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace` 通过并纳入 CI；CI lint/unit/MSRV 改为 workspace；0.11 保持全绿并补充测试矩阵说明 |
 | Q-06 | Fixed (0.11) | `src/**`、protocol crates、tests、examples 注释/文档统一英文；生成 `version_map.rs` 注释与模板同步；仅历史审查文档保留中文 |
-| Q-07 | Fixed (0.11) | Java 混组双向 leader（2 场景）、9 项故障注入（断连/半包/慢 broker/重连 single-flight/元数据与 topic 重建恢复）、tombstone/read_committed/事务、connection/broker 单测；CI single-node 新增 `admin`/`producer_api`/`transactions`/`consumer_api`/`fault_injection`；`run-all-tests.sh` 启动单节点栈跑 `fault_injection` 与 opt-in `java_interop`。**残留**：ACL 拒绝路径需带非 superuser principal 的 ACL 集群；真实多 broker leader 迁移、3-broker 下 Java 混组与 `java_interop` 默认 CI 覆盖未做；`java_interop` 为 opt-in（需 JDK + kafka-clients） |
+| Q-07 | Fixed (0.11) | Java 混组双向 leader（2 场景）、9 项故障注入（断连/半包/慢 broker/重连 single-flight/元数据与 topic 重建恢复）、tombstone/read_committed/事务、connection/broker 单测；CI single-node 新增 `admin`/`producer_api`/`transactions`/`consumer_api`/`fault_injection`，并在 3.9–4.4 矩阵中运行 Java 互操作专用 job；`run-all-tests.sh` 启动单节点栈跑 `fault_injection` 与 opt-in `java_interop`。**残留**：ACL 拒绝路径需带非 superuser principal 的 ACL 集群；真实多 broker leader 迁移、3-broker 下 Java 混组实跑未做 |
 
 ### 发布前复审与验证
 
@@ -361,12 +384,14 @@ High/Medium 缺陷。本地 tag `v0.11.0` 指向 `5be7c5b`（未推送/未 publi
   - `cargo test --workspace`：kafka_client **439**、krb5-gss **127**、protocol-core **46**、protocol **32**（+ 集成测试 2+2+3）、derive **13**、codegen **9**，全部通过（0 failed）。
   - 本地 Kafka 4.4 KRaft 单 broker（PLAINTEXT，127.0.0.1:9092）集成回归 **18 个目标、71 项全部通过**：produce_consume(4)、produce_with_keys(1)、producer_acks(4)、large_batch(1)、multi_topic(1)、producer_accumulator(11)、consumer_semantics(5)、admin(11)、producer_api(6)、transactions(3)、consumer_api(3)、offset_commit(1)、offset_reset(1)、consumer_group(3)、consumer_seek(1)、cluster(4)、fault_injection(9)、java_interop(2，`KAFKA_INTEROP_JAVA=1` 实跑 Java 混组)。
   - 未在本轮本地复跑：SASL/TLS/ACL/Kerberos 相关目标（需对应 compose 栈；CI 保留 job）；`tests/tls.rs` 未在 TLS broker 上回归，仅以 Builder/transport 单测覆盖 TLS 错误分层与握手失败。
+- 发布稳定化后的最终 CI（run `50274004843`）全量通过；legacy ZooKeeper 矩阵、
+  Kafka 3.9–4.4 矩阵与事务/offset 回归均通过，随后打最终 `v0.11.0` tag。
 
 ### 已知遗留（0.11 之后）
 
 - D-06：producer/consumer 控制面 RPC 移出 actor 事件循环（spawn + completion）。
 - D-03：KIP-429 cooperative rebalance；混合组中 Java eager `StickyAssignor` 的 `user_data` 兼容以保留跨实现粘性；`Range`/`RoundRobin` Java 互操作实跑覆盖。
 - D-05/Q-03：GSSAPI 与无凭据 SASL 探测错误保留 `KerberosError`/source，不再统一压成 `AuthenticationFailed`。
-- Q-07：ACL 拒绝路径（非 superuser principal）、真实多 broker leader 迁移、3-broker 下 `java_interop` 实跑；`java_interop` 纳入默认 CI（当前 opt-in）。
+- Q-07：ACL 拒绝路径（非 superuser principal）、真实多 broker leader 迁移、3-broker 下 `java_interop` 实跑。
 - 协议：`ShareFetchResponse.records` 仍为单 batch、`FetchSnapshotResponse.unaligned_records` 单 batch；`kafka-client-protocol-core::decode_unsigned_varint` 兼容 API 保留 panic；`VersionRange::parse` 非法输入回退 `All`（`try_parse` 可用）；`Record::decode` 单响应多 batch 已支持，但 `FetchSnapshot` 多 batch 未评估。
 - 工程：`krb5-gss/src/kerberos/asn1.rs`（约 1400 行）可选拆分；`ClusterClient` 无 mock 使部分 fetcher/retry 路径以集成测试覆盖；DNS 只取首个解析地址；wire codec 负长度/超长帧按 terminal `Io(InvalidData)` 处理（未纳入 reconnect-retry-once）。
