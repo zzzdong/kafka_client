@@ -394,7 +394,9 @@ cargo run --example tls_connect
 
 - Rust 1.100 or later
 - Kafka 1.0.0 or later (wire compatibility); CI version matrix covers
-  3.9.0, 4.0.0, 4.1.0, 4.2.0, 4.3.0 and 4.4.0 on every push/PR
+  Kafka 2.8.0, 3.0.0, 3.3.0, 3.6.0 (legacy ZooKeeper core jobs) and
+  3.9.0, 4.0.0, 4.1.0, 4.2.0, 4.3.0, 4.4.0 (full modern jobs) on every
+  push/PR
   - GSSAPI/Kerberos requires **SaslHandshake v1** (Kafka 1.0.0+).
     Pre-1.0.0 "bare TCP" GSSAPI and SaslHandshake v0 are not supported.
 
@@ -465,12 +467,17 @@ request on the full matrix using `cargo-nextest`:
 - unit + protocol tests (`cargo nextest run --workspace --lib` and the
   `kafka-client-protocol` integration tests) plus doc tests;
 - MSRV (Rust 1.100): build all targets and run workspace unit + protocol tests;
-- Kafka version matrix: every integration job runs in a `strategy.matrix` on
+- Kafka version matrix: modern integration jobs run in a `strategy.matrix` on
   `apache/kafka:3.9.0`, `4.0.0`, `4.1.0`, `4.2.0`, `4.3.0` and `4.4.0`
   (`fail-fast: false`; compose jobs receive
   `KAFKA_IMAGE=apache/kafka:<version>` and `KAFKA_VERSION=<version>`,
   service-container jobs use the same image expression, and Java interop
   extracts `kafka-clients` from the matching image version);
+- legacy Kafka 2.x/3.x coverage: `integration-legacy-single` and
+  `integration-legacy-cluster` run the core produce/consume and consumer-group
+  tests on Kafka 2.8.0, 3.0.0, 3.3.0 and 3.6.0 using ZooKeeper-mode
+  `confluentinc/cp-kafka`/`cp-zookeeper` images and the
+  `tests/docker-compose.legacy-*.yml` stacks;
 - broker-semantics-dependent assertions (stale-topic-id recovery, transactional
   isolation and a few broker response-code variations) are gated by
   `KAFKA_VERSION`; the remaining suite runs on every matrix version;

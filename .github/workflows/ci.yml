@@ -551,3 +551,147 @@ jobs:
           KAFKA_CLUSTER_SIZE: "1"
           KAFKA_INTEROP_JAVA: "1"
           KAFKA_INTEROP_KAFKA_LIBS: ${{ github.workspace }}/kafka-interop-libs
+
+  # ────────────────────────────────────────────────────────────
+  # Legacy Kafka version matrix (2.x / 3.x, ZooKeeper mode)
+  # Uses Confluent Platform images bundling older Apache Kafka
+  # releases and runs the core single-node/3-broker tests.
+  # ────────────────────────────────────────────────────────────
+  integration-legacy-single:
+    name: Integration (legacy single-node, Kafka ${{ matrix.kafka }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kafka: "2.8.0"
+            image: confluentinc/cp-kafka:6.2.0
+            zookeeper: confluentinc/cp-zookeeper:6.2.0
+          - kafka: "3.0.0"
+            image: confluentinc/cp-kafka:7.0.1
+            zookeeper: confluentinc/cp-zookeeper:7.0.1
+          - kafka: "3.3.0"
+            image: confluentinc/cp-kafka:7.3.0
+            zookeeper: confluentinc/cp-zookeeper:7.3.0
+          - kafka: "3.6.0"
+            image: confluentinc/cp-kafka:7.6.0
+            zookeeper: confluentinc/cp-zookeeper:7.6.0
+    env:
+      KAFKA_IMAGE: ${{ matrix.image }}
+      KAFKA_ZOOKEEPER_IMAGE: ${{ matrix.zookeeper }}
+      KAFKA_VERSION: ${{ matrix.kafka }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Start legacy single-node broker
+        working-directory: tests
+        run: |
+          docker compose -f docker-compose.legacy-single.yml up -d
+          echo -n "  kafka-legacy-single... "
+          for i in $(seq 1 120); do
+            if docker exec kafka-legacy-single \
+              bash -c "echo > /dev/tcp/127.0.0.1/19092" 2>/dev/null; then
+              sleep 8
+              echo "ready (~${i}s)"
+              break
+            fi
+            if [ "$i" -eq 120 ]; then
+              echo "timeout"
+              docker compose -f docker-compose.legacy-single.yml logs
+              exit 1
+            fi
+            sleep 1
+          done
+      - name: Run legacy single-node core tests
+        run: >
+          cargo nextest run --profile ci --features integration_tests
+          --test produce_consume
+          --test produce_with_keys
+          --test producer_acks
+          --test large_batch
+          --test multi_topic
+          --test consumer_api
+        env:
+          KAFKA_BOOTSTRAP: 127.0.0.1:29092
+          KAFKA_CLUSTER_SIZE: "1"
+      - name: Dump logs on failure
+        if: failure()
+        working-directory: tests
+        run: docker compose -f docker-compose.legacy-single.yml logs
+      - name: Stop legacy single-node stack
+        if: always()
+        working-directory: tests
+        run: docker compose -f docker-compose.legacy-single.yml down -v
+
+  integration-legacy-cluster:
+    name: Integration (legacy 3-broker, Kafka ${{ matrix.kafka }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kafka: "2.8.0"
+            image: confluentinc/cp-kafka:6.2.0
+            zookeeper: confluentinc/cp-zookeeper:6.2.0
+          - kafka: "3.0.0"
+            image: confluentinc/cp-kafka:7.0.1
+            zookeeper: confluentinc/cp-zookeeper:7.0.1
+          - kafka: "3.3.0"
+            image: confluentinc/cp-kafka:7.3.0
+            zookeeper: confluentinc/cp-zookeeper:7.3.0
+          - kafka: "3.6.0"
+            image: confluentinc/cp-kafka:7.6.0
+            zookeeper: confluentinc/cp-zookeeper:7.6.0
+    env:
+      KAFKA_IMAGE: ${{ matrix.image }}
+      KAFKA_ZOOKEEPER_IMAGE: ${{ matrix.zookeeper }}
+      KAFKA_VERSION: ${{ matrix.kafka }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Start legacy 3-broker cluster
+        working-directory: tests
+        run: |
+          docker compose -f docker-compose.legacy-cluster.yml up -d
+          for c in kafka-legacy-1 kafka-legacy-2 kafka-legacy-3; do
+            echo -n "  ${c}... "
+            for i in $(seq 1 120); do
+              if docker exec "${c}" \
+                bash -c "echo > /dev/tcp/127.0.0.1/19092" 2>/dev/null; then
+                sleep 8
+                echo "ready (~${i}s)"
+                break
+              fi
+              if [ "$i" -eq 120 ]; then
+                echo "timeout"
+                docker compose -f docker-compose.legacy-cluster.yml logs
+                exit 1
+              fi
+              sleep 1
+            done
+          done
+      - name: Run legacy 3-broker core tests
+        run: >
+          cargo nextest run --profile ci --features integration_tests
+          --test offset_commit
+          --test offset_reset
+          --test consumer_group
+          --test consumer_seek
+          --test cluster
+        env:
+          KAFKA_BOOTSTRAP: 127.0.0.1:29093,127.0.0.1:29095,127.0.0.1:29097
+          KAFKA_CLUSTER_SIZE: "3"
+      - name: Dump logs on failure
+        if: failure()
+        working-directory: tests
+        run: docker compose -f docker-compose.legacy-cluster.yml logs
+      - name: Stop legacy 3-broker stack
+        if: always()
+        working-directory: tests
+        run: docker compose -f docker-compose.legacy-cluster.yml down -v

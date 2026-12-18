@@ -1,0 +1,39 @@
+# Legacy single-node Kafka (ZooKeeper mode) for CI version-matrix coverage of
+# Kafka 2.x/3.x releases that predate the official apache/kafka image or KRaft
+# defaults. Images are selected by CI from the Confluent Platform version that
+# bundles the corresponding Apache Kafka release.
+#
+# Usage:
+#   KAFKA_IMAGE=confluentinc/cp-kafka:6.2.0 \
+#   KAFKA_ZOOKEEPER_IMAGE=confluentinc/cp-zookeeper:6.2.0 \
+#   docker compose -f docker-compose.legacy-single.yml up -d
+
+services:
+  zookeeper:
+    image: ${KAFKA_ZOOKEEPER_IMAGE:-confluentinc/cp-zookeeper:6.2.0}
+    container_name: kafka-legacy-zk-single
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: ${KAFKA_IMAGE:-confluentinc/cp-kafka:6.2.0}
+    container_name: kafka-legacy-single
+    hostname: kafka-legacy-single
+    depends_on:
+      - zookeeper
+    ports:
+      - "29092:19092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:19092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 1

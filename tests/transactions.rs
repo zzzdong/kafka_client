@@ -73,6 +73,10 @@ async fn test_transactional_produce_commit() {
 #[tokio::test]
 async fn test_transactional_abort_recovers() {
     run_with_timeout(async {
+        if !common::kafka_version_at_least((4, 0, 0)) {
+            println!("  SKIP: transactional abort visibility semantics require Kafka >= 4.0");
+            return;
+        }
         setup().await;
         let ctx = TestContext::new().await;
         let client = ctx.client();
