@@ -18,6 +18,7 @@
 # Usage:
 #   cd tests
 #   podman compose -f docker-compose.kerberos-multi.yml up -d --build
+#   # test-runner is in an opt-in profile, so `up` only starts the cluster.
 #   podman compose -f docker-compose.kerberos-multi.yml run --rm test-runner
 #   podman compose -f docker-compose.kerberos-multi.yml down -v
 
@@ -183,6 +184,7 @@ services:
   test-runner:
     image: debian:trixie-slim
     container_name: kerberos-multi-test-runner
+    profiles: ["test-runner"]
     depends_on:
       - kafka1
       - kafka2
