@@ -15,13 +15,25 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+      # Confluent's ZK launch script enables a local JMX agent by default.
+      # CP 7.3.0's JDK crashes in cgroup v2 detection while starting that
+      # agent on GitHub Actions runners; an explicit non-empty value disables
+      # the default JMX agent.
+      KAFKA_JMX_OPTS: "-Dconfluent.jmx.disabled=true"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/2181"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
 
   kafka:
     image: ${KAFKA_IMAGE:-confluentinc/cp-kafka:6.2.0}
     container_name: kafka-legacy-single
     hostname: kafka-legacy-single
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     ports:
       - "29092:19093"
     environment:

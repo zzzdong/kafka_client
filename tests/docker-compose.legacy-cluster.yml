@@ -8,13 +8,23 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+      # See docker-compose.legacy-single.yml: avoid the CP 7.3.0 JDK JMX
+      # cgroup-v2 startup crash.
+      KAFKA_JMX_OPTS: "-Dconfluent.jmx.disabled=true"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/2181"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
 
   kafka-1:
     image: ${KAFKA_IMAGE:-confluentinc/cp-kafka:6.2.0}
     container_name: kafka-legacy-1
     hostname: kafka-legacy-1
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     ports:
       - "29093:19093"
     environment:
@@ -36,7 +46,8 @@ services:
     container_name: kafka-legacy-2
     hostname: kafka-legacy-2
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     ports:
       - "29095:19093"
     environment:
@@ -58,7 +69,8 @@ services:
     container_name: kafka-legacy-3
     hostname: kafka-legacy-3
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     ports:
       - "29097:19093"
     environment:
