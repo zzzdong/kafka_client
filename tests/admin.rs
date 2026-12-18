@@ -728,16 +728,26 @@ async fn test_admin_config_alter_and_describe() {
             .await
             .expect("alter_topic_configs");
 
-        let entries = admin
-            .describe_configs(2, &topic)
-            .await
-            .expect("describe_configs");
-        assert!(
-            entries
+        // AlterConfigs can return before every broker's metadata cache has
+        // picked up the new topic config (observed on KRaft 4.2), so poll
+        // instead of asserting on the first DescribeConfigs response.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let entries = admin
+                .describe_configs(2, &topic)
+                .await
+                .expect("describe_configs");
+            if entries
                 .iter()
-                .any(|c| { c.name == "retention.ms" && c.value.as_deref() == Some("3600000") }),
-            "altered config should be visible: {entries:?}"
-        );
+                .any(|c| c.name == "retention.ms" && c.value.as_deref() == Some("3600000"))
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("altered config should be visible: {entries:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
 
         ctx.close().await.unwrap();
     })
