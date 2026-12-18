@@ -399,16 +399,27 @@ cargo run --example tls_connect
 
 ## Testing
 
+The test suite is split by dependency and topology, and is run locally with
+`cargo test` (no extra tooling required). CI uses `cargo-nextest` for the same
+targets; its configuration lives in `.config/nextest.toml` and is CI-only.
+
+### Unit and protocol tests (no broker)
+
 Unit tests (including connection fault injection and broker reconnect
-single-flight/backoff tests) run without a broker:
+single-flight/backoff tests) plus the protocol contract tests run without a
+broker:
 
 ```bash
 cargo test --workspace --lib
+cargo test -p kafka-client-protocol --tests
 ```
 
-Integration tests require a running Kafka broker (single-node or 3-broker;
-`KAFKA_BOOTSTRAP` / `KAFKA_CLUSTER_SIZE` select the target). The single-node
-compose file sets the broker properties the tests assume
+### Integration tests
+
+Integration tests are gated behind the `integration_tests` feature and require
+a running Kafka broker (single-node or 3-broker; `KAFKA_BOOTSTRAP` /
+`KAFKA_CLUSTER_SIZE` select the target). The single-node compose file sets the
+broker properties the tests assume
 (`offsets.topic.replication.factor=1`, transaction state replication factor 1,
 `group.initial.rebalance.delay.ms=0`):
 
@@ -421,13 +432,46 @@ KAFKA_BOOTSTRAP=127.0.0.1:29092 KAFKA_CLUSTER_SIZE=1 RUST_TEST_THREADS=1 \
   -- --test-threads=1
 ```
 
+All integration tests use the shared harness in `tests/common`:
+
+- unique topic/group names (`common::unique` / `TestContext::unique_topic` /
+  `TestContext::unique_group`) so repeated runs never collide with leftovers;
+- tracked, best-effort cleanup (`TestContext::close`, `cleanup_topics`,
+  `cleanup_groups`) at the end of each test;
+- hard-deadline waits (`wait_until`, `wait_for_topic_ready`,
+  `wait_for_assignment`, `consume_all_timeout`) that fail with a diagnostic
+  instead of continuing optimistically, plus `run_with_timeout` around every
+  test body.
+
+The compose workflow is preserved for local development: when the cluster's
+environment variable (for example `KAFKA_BOOTSTRAP` or
+`KAFKA_BOOTSTRAP_TLS`) is not set, `common::compose::ensure` starts the
+corresponding compose stack and waits with a hard deadline; when the variable
+is set (managed by `run-all-tests.sh` or CI), compose is skipped and the
+existing broker is used directly.
+
 `tests/run-all-tests.sh` starts the docker-compose stacks (single-node,
 3-broker, SASL, TLS, ACL, Kerberos and multi-broker Kerberos) and runs the
-corresponding target groups. The CI workflow runs lint/unit/MSRV/rustdoc plus
-dedicated jobs for single-node (including `admin`, `producer_api`,
-`transactions`, `consumer_api` and `fault_injection`), 3-broker, SASL, TLS,
-Kerberos and multi-broker Kerberos; ACL tests are part of
-`run-all-tests.sh`. Coverage highlights:
+corresponding target groups through `cargo test` (the same local entry point
+as above). Java interop remains opt-in locally via `KAFKA_INTEROP_JAVA=1`; see
+below for the prerequisites.
+
+The GitHub CI workflow (`.github/workflows/ci.yml`) gates every push and pull
+request on the full matrix using `cargo-nextest`:
+
+- lint: `cargo fmt --check`, workspace clippy (`-D warnings`, including the
+  integration test targets), rustdoc (`-D warnings`);
+- unit + protocol tests (`cargo nextest run --workspace --lib` and the
+  `kafka-client-protocol` integration tests) plus doc tests;
+- MSRV (Rust 1.100): build all targets and run workspace unit + protocol tests;
+- integration jobs: single-node (`admin`, `producer_api`, `transactions`,
+  `consumer_api`, `fault_injection`, producer/consumer basics), 3-broker
+  (`offset_commit`, `offset_reset`, `consumer_group`, `consumer_seek`,
+  `cluster`), SASL PLAIN (`auth`), TLS mTLS (`tls`), ACL (`acl`), Kerberos
+  (`kerberos`, `kerberos_service_ticket`, `reproduce_0x7b`), Kerberos
+  multi-broker (`kerberos_multi`) and Java interop (`java_interop`).
+
+Coverage highlights:
 
 - `tests/consumer_semantics.rs` — tombstones, `READ_COMMITTED`, poll cap and
   seek/poll semantics.
@@ -438,7 +482,8 @@ Kerberos and multi-broker Kerberos; ACL tests are part of
   (`JAVA_HOME` or `PATH`) and a `kafka-clients` jar (default
   `/usr/share/kafka/libs`, override with `KAFKA_INTEROP_KAFKA_LIBS` or
   `KAFKA_INTEROP_KAFKA_JAR`). Without these prerequisites the test skips
-  cleanly, so it is opt-in locally and not part of the default CI matrix.
+  cleanly locally; CI enables it on a single-node job with Temurin Java and
+  the jars extracted from the `apache/kafka` image.
 
 SASL/TLS/ACL/Kerberos integration targets require the corresponding broker
 configuration; see [tests/run-all-tests.sh](tests/run-all-tests.sh) and the

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # 一站式集成测试启动脚本。
 #
-# 启动 3-broker 集群 (docker-compose.yml)、
-# SASL 单节点 (docker-compose.sasl.yml) 和
-# TLS 单节点 (docker-compose.tls.yml)，
-# 等待所有服务就绪后运行全部集成测试。
+# 启动全套 compose 拓扑（3-broker、single-node、SASL、TLS、ACL、
+# Kerberos、Kerberos multi-broker），等待所有服务就绪后使用本地
+# `cargo test` 运行全部集成测试目标（保持 `cargo test` 本地兼容）。
+# CI 使用 cargo-nextest 跑同一矩阵；`tests/common` harness 提供 unique
+# 资源命名、清理与硬超时等待。
 #
 # 环境变量：
 #   KAFKA_CLI           容器 CLI：podman | docker（默认：auto-detect）
@@ -16,6 +17,7 @@
 #   SKIP_CLEANUP        设为非空值可跳过集群关闭
 #   TEST_FILTER         只运行特定测试文件（如 "produce_consume"）
 #   KAFKA_INTEROP_JAVA  设为 1 且本机有 Java + kafka-clients 时运行 java_interop
+#   KAFKA_INTEROP_KAFKA_LIBS / KAFKA_INTEROP_KAFKA_JAR  指定 kafka-clients 位置
 
 set -euo pipefail
 
@@ -271,6 +273,7 @@ run_tests() {
     KAFKA_BOOTSTRAP="${TEST_BOOTSTRAP:-${KAFKA_BOOTSTRAP}}" \
     KAFKA_BOOTSTRAP_SASL="${KAFKA_BOOTSTRAP_SASL:-127.0.0.1:9094}" \
     KAFKA_BOOTSTRAP_TLS="${KAFKA_BOOTSTRAP_TLS:-127.0.0.1:9093}" \
+    KAFKA_BOOTSTRAP_ACL="${KAFKA_BOOTSTRAP_ACL:-127.0.0.1:9098}" \
     KAFKA_BOOTSTRAP_KERBEROS="${KAFKA_BOOTSTRAP_KERBEROS:-127.0.0.1:9096}" \
     KERBEROS_KEYTAB="${KERBEROS_KEYTAB:-${SCRIPT_DIR}/fixtures/kerberos/keytabs/client.keytab}" \
     KERBEROS_KDC_HOST="${KERBEROS_KDC_HOST:-localhost}" \
@@ -280,7 +283,7 @@ run_tests() {
     SASL_MECHANISM="${SASL_MECHANISM:-PLAIN}" \
     SASL_USERNAME="${SASL_USERNAME:-admin}" \
     SASL_PASSWORD="${SASL_PASSWORD:-admin-secret}" \
-    RUST_TEST_THREADS=1 \
+    RUST_TEST_THREADS="${RUST_TEST_THREADS}" \
     cargo test --test "${test_name}" --features integration_tests -- --nocapture 2>&1
 }
 
@@ -307,12 +310,14 @@ fi
 echo ""
 echo "--- SASL auth tests ---"
 for test in "${SASL_TESTS[@]}"; do
+    KAFKA_CLUSTER_SIZE=1 \
     run_tests "${test}" || TEST_EXIT_CODE=$?
 done
 
 echo ""
 echo "--- TLS tests ---"
 for test in "${TLS_TESTS[@]}"; do
+    KAFKA_CLUSTER_SIZE=1 \
     run_tests "${test}" || TEST_EXIT_CODE=$?
 done
 
