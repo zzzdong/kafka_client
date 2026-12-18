@@ -75,12 +75,18 @@ jobs:
   # Uses GitHub Actions service container for Kafka.
   # ────────────────────────────────────────────────────────────
   integration-single:
-    name: Integration (single-node)
+    name: Integration (single-node, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     services:
       kafka:
-        image: apache/kafka:4.3.0
+        image: apache/kafka:${{ matrix.kafka }}
         ports:
           - 29092:9092
         env:
@@ -132,7 +138,13 @@ jobs:
   # Uses docker compose from tests/ directory.
   # ────────────────────────────────────────────────────────────
   integration-cluster:
-    name: Integration (3-broker)
+    name: Integration (3-broker, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -180,7 +192,13 @@ jobs:
   # Integration tests – SASL (PLAIN)
   # ────────────────────────────────────────────────────────────
   integration-sasl:
-    name: Integration (SASL)
+    name: Integration (SASL, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -223,7 +241,13 @@ jobs:
   # Integration tests – TLS (mTLS required)
   # ────────────────────────────────────────────────────────────
   integration-tls:
-    name: Integration (TLS)
+    name: Integration (TLS, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -266,7 +290,13 @@ jobs:
   # Integration tests – ACL (StandardAuthorizer)
   # ────────────────────────────────────────────────────────────
   integration-acl:
-    name: Integration (ACL)
+    name: Integration (ACL, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -312,7 +342,13 @@ jobs:
   # Requires KDC (MIT krb5) + Kafka with GSSAPI listener.
   # ────────────────────────────────────────────────────────────
   integration-kerberos:
-    name: Integration (Kerberos)
+    name: Integration (Kerberos, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -382,7 +418,13 @@ jobs:
   # its own service principal; verifies per-broker hostname resolution.
   # ────────────────────────────────────────────────────────────
   integration-kerberos-multi:
-    name: Integration (Kerberos multi-broker)
+    name: Integration (Kerberos multi-broker, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -446,12 +488,18 @@ jobs:
   # Integration tests – Java mixed consumer-group interop
   # ────────────────────────────────────────────────────────────
   integration-java-interop:
-    name: Integration (Java interop)
+    name: Integration (Java interop, Kafka ${{ matrix.kafka }})
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ["4.3.0", "4.4.0"]
+    env:
+      KAFKA_IMAGE: apache/kafka:${{ matrix.kafka }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     services:
       kafka:
-        image: apache/kafka:4.3.0
+        image: apache/kafka:${{ matrix.kafka }}
         ports:
           - 29092:9092
         env:
@@ -485,7 +533,7 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - name: Extract kafka-clients jars from the Kafka image
         run: |
-          docker create --name kafka-interop-libs apache/kafka:4.3.0
+          docker create --name kafka-interop-libs "$KAFKA_IMAGE"
           docker cp kafka-interop-libs:/opt/kafka/libs ./kafka-interop-libs
           docker rm kafka-interop-libs
       - name: Run Java interop tests

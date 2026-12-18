@@ -464,6 +464,11 @@ request on the full matrix using `cargo-nextest`:
 - unit + protocol tests (`cargo nextest run --workspace --lib` and the
   `kafka-client-protocol` integration tests) plus doc tests;
 - MSRV (Rust 1.100): build all targets and run workspace unit + protocol tests;
+- Kafka version matrix: every integration job runs in a `strategy.matrix` on
+  `apache/kafka:4.3.0` and `apache/kafka:4.4.0` (compose jobs receive
+  `KAFKA_IMAGE=apache/kafka:<version>`; service-container jobs use the same
+  image expression; Java interop extracts `kafka-clients` from the matching
+  image version);
 - integration jobs: single-node (`admin`, `producer_api`, `transactions`,
   `consumer_api`, `fault_injection`, producer/consumer basics), 3-broker
   (`offset_commit`, `offset_reset`, `consumer_group`, `consumer_seek`,

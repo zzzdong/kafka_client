@@ -35,7 +35,7 @@ services:
       start_period: 15s
 
   kafka:
-    image: apache/kafka:4.3.0
+    image: ${KAFKA_IMAGE:-apache/kafka:4.3.0}
     hostname: broker.example.com
     container_name: kafka-kerberos-broker
     depends_on:
