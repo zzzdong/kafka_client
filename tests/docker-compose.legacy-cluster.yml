@@ -8,9 +8,9 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
-      # See docker-compose.legacy-single.yml: avoid the CP 7.3.0 JDK JMX
-      # cgroup-v2 startup crash.
-      KAFKA_JMX_OPTS: "-Dconfluent.jmx.disabled=true"
+      # See docker-compose.legacy-single.yml: avoid the CP 7.3.0 JDK
+      # cgroup-v2 NPE while initializing platform MBeans.
+      KAFKA_OPTS: "-XX:-UseContainerSupport"
     healthcheck:
       test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/2181"]
       interval: 3s
@@ -28,6 +28,9 @@ services:
     ports:
       - "29093:19093"
     environment:
+      # See docker-compose.legacy-single.yml: same JDK workaround as the
+      # broker services in that file.
+      KAFKA_OPTS: "-XX:-UseContainerSupport"
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:19092,EXTERNAL://0.0.0.0:19093
@@ -51,6 +54,7 @@ services:
     ports:
       - "29095:19093"
     environment:
+      KAFKA_OPTS: "-XX:-UseContainerSupport"
       KAFKA_BROKER_ID: 2
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:19092,EXTERNAL://0.0.0.0:19093
@@ -74,6 +78,7 @@ services:
     ports:
       - "29097:19093"
     environment:
+      KAFKA_OPTS: "-XX:-UseContainerSupport"
       KAFKA_BROKER_ID: 3
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:19092,EXTERNAL://0.0.0.0:19093

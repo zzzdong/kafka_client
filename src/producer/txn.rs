@@ -271,6 +271,12 @@ pub(crate) struct TxnManager {
     coordinator: Option<SocketAddr>,
     /// Partitions already added to the current transaction.
     txn_partitions: HashSet<PartitionKey>,
+    /// Whether the coordinator has moved the current transaction out of the
+    /// `Empty` state (an `AddPartitionsToTxn` or `AddOffsetsToTxn` succeeded
+    /// or its outcome is uncertain). `EndTxn` is only valid once the broker
+    /// started the transaction; sending it for an empty transaction fails
+    /// with `INVALID_TXN_STATE`.
+    txn_broker_started: bool,
     /// Per-partition sequence numbers at transaction start. The broker rolls
     /// back the sequence state of an *aborted* transaction, so the local
     /// counters are restored to this snapshot on abort to stay in sync (only
@@ -292,6 +298,7 @@ impl TxnManager {
             state: TxnState::Ready,
             coordinator: None,
             txn_partitions: HashSet::new(),
+            txn_broker_started: false,
             txn_start_sequences: HashMap::new(),
         }
     }
@@ -357,6 +364,7 @@ impl TxnManager {
         }
         self.state = TxnState::Ready;
         self.txn_partitions.clear();
+        self.txn_broker_started = false;
         self.txn_start_sequences.clear();
         self.coordinator = None;
         let _ = error;
@@ -499,6 +507,7 @@ impl TxnManager {
         }
         self.ensure_producer_id().await?;
         self.txn_partitions.clear();
+        self.txn_broker_started = false;
         self.txn_start_sequences = lock_sequences(&self.sequences).clone();
         self.clear_txn_fatal();
         self.state = TxnState::InTransaction;
@@ -550,6 +559,30 @@ impl TxnManager {
             .transactional_id
             .clone()
             .expect("end_transaction requires a transactional_id");
+        if !self.txn_broker_started {
+            // Nothing was registered with the coordinator, so the transaction
+            // is still in Kafka's Empty state and an EndTxn request would be
+            // rejected with INVALID_TXN_STATE. Finish locally instead.
+            if !committed {
+                let restore = {
+                    let sh = lock_shared(&self.shared);
+                    !sh.needs_reinit && sh.generation > 0
+                };
+                if restore {
+                    *lock_sequences(&self.sequences) =
+                        std::mem::take(&mut self.txn_start_sequences);
+                }
+            }
+            self.txn_start_sequences.clear();
+            self.txn_partitions.clear();
+            self.clear_txn_fatal();
+            self.state = TxnState::Ready;
+            debug!(
+                "Transaction {} locally (no broker-side transaction state)",
+                if committed { "committed" } else { "aborted" }
+            );
+            return Ok(());
+        }
         let producer_id = lock_shared(&self.shared).producer_id;
         let producer_epoch = lock_shared(&self.shared).producer_epoch;
         let mut coordinator = match self.coordinator {
@@ -626,6 +659,7 @@ impl TxnManager {
                         self.txn_start_sequences.clear();
                         self.state = TxnState::Ready;
                         self.txn_partitions.clear();
+                        self.txn_broker_started = false;
                         if committed {
                             self.clear_txn_fatal();
                         }
@@ -788,6 +822,7 @@ impl TxnManager {
                             for key in &pending {
                                 self.txn_partitions.insert(key.clone());
                             }
+                            self.txn_broker_started = true;
                             debug!("Added {} partitions to transaction", pending.len());
                             return Ok(());
                         }
@@ -833,6 +868,7 @@ impl TxnManager {
                     let retryable = e.is_retryable();
                     last_error = Some(e.clone());
                     if !retryable {
+                        self.txn_broker_started = true;
                         self.mark_txn_failed(e.clone());
                         return Err(e);
                     }
@@ -845,6 +881,7 @@ impl TxnManager {
         let error = last_error.unwrap_or(KafkaError::RequestTimeout);
         // Retry exhaustion is ambiguous: the partitions may or may not be
         // registered. Invalidate the identity and require an abort.
+        self.txn_broker_started = true;
         self.fail_identity(&error);
         Err(error)
     }
@@ -901,6 +938,7 @@ impl TxnManager {
                 Ok(resp) => {
                     let code = KafkaErrorCode::from_i16(resp.error_code);
                     if code.is_ok() {
+                        self.txn_broker_started = true;
                         debug!("AddOffsetsToTxn succeeded for group {}", group_id);
                         return Ok(());
                     }
@@ -935,6 +973,7 @@ impl TxnManager {
                 Err(e) => {
                     last_error = Some(e.clone());
                     if !e.is_retryable() {
+                        self.txn_broker_started = true;
                         self.mark_txn_failed(e.clone());
                         return Err(e);
                     }
@@ -945,6 +984,7 @@ impl TxnManager {
             }
         }
         let error = last_error.unwrap_or(KafkaError::RequestTimeout);
+        self.txn_broker_started = true;
         self.fail_identity(&error);
         Err(error)
     }

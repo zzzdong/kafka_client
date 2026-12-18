@@ -15,11 +15,11 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
-      # Confluent's ZK launch script enables a local JMX agent by default.
-      # CP 7.3.0's JDK crashes in cgroup v2 detection while starting that
-      # agent on GitHub Actions runners; an explicit non-empty value disables
-      # the default JMX agent.
-      KAFKA_JMX_OPTS: "-Dconfluent.jmx.disabled=true"
+      # CP 7.3.0 bundles Azul Zulu 11.0.16, whose cgroup v2 detection throws
+      # an NPE while the JVM initializes platform MBeans. ZooKeeper always
+      # registers JMX MBeans, so disabling the JMX agent does not help; turn
+      # off JVM container support instead so cgroup metrics are never read.
+      KAFKA_OPTS: "-XX:-UseContainerSupport"
     healthcheck:
       test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/2181"]
       interval: 3s
@@ -37,6 +37,9 @@ services:
     ports:
       - "29092:19093"
     environment:
+      # See the ZooKeeper service above: cp-kafka 7.3.0 uses the same JDK and
+      # Kafka also registers platform MBeans during broker startup.
+      KAFKA_OPTS: "-XX:-UseContainerSupport"
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
       KAFKA_LISTENERS: INTERNAL://0.0.0.0:19092,EXTERNAL://0.0.0.0:19093
