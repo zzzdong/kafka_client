@@ -10,6 +10,7 @@
 # 环境变量：
 #   KAFKA_CLI           容器 CLI：podman | docker（默认：auto-detect）
 #   KAFKA_IMAGE         容器镜像（默认 apache/kafka:4.3.0）
+#   KAFKA_VERSION       目标 broker 版本（默认从 KAFKA_IMAGE 标签推导）
 #   RUST_TEST_THREADS   测试并发数（默认 1）
 #   SASL_MECHANISM      SASL 认证机制（默认 PLAIN）
 #   SASL_USERNAME       SASL 用户名（默认 admin）
@@ -25,6 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 KAFKA_IMAGE="${KAFKA_IMAGE:-apache/kafka:4.3.0}"
+KAFKA_VERSION="${KAFKA_VERSION:-${KAFKA_IMAGE##*:}}"
 RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
 
 # 所有测试列表，按依赖的集群分组
@@ -283,6 +285,7 @@ run_tests() {
     SASL_MECHANISM="${SASL_MECHANISM:-PLAIN}" \
     SASL_USERNAME="${SASL_USERNAME:-admin}" \
     SASL_PASSWORD="${SASL_PASSWORD:-admin-secret}" \
+    KAFKA_VERSION="${KAFKA_VERSION}" \
     RUST_TEST_THREADS="${RUST_TEST_THREADS}" \
     cargo test --test "${test_name}" --features integration_tests -- --nocapture 2>&1
 }

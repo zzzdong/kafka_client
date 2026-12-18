@@ -393,7 +393,8 @@ cargo run --example tls_connect
 ## Requirements
 
 - Rust 1.100 or later
-- Kafka 1.0.0 or later (3-broker tests verified on Kafka 4.x)
+- Kafka 1.0.0 or later (wire compatibility); CI version matrix covers
+  3.9.0, 4.0.0, 4.1.0, 4.2.0, 4.3.0 and 4.4.0 on every push/PR
   - GSSAPI/Kerberos requires **SaslHandshake v1** (Kafka 1.0.0+).
     Pre-1.0.0 "bare TCP" GSSAPI and SaslHandshake v0 are not supported.
 
@@ -465,10 +466,14 @@ request on the full matrix using `cargo-nextest`:
   `kafka-client-protocol` integration tests) plus doc tests;
 - MSRV (Rust 1.100): build all targets and run workspace unit + protocol tests;
 - Kafka version matrix: every integration job runs in a `strategy.matrix` on
-  `apache/kafka:4.3.0` and `apache/kafka:4.4.0` (compose jobs receive
-  `KAFKA_IMAGE=apache/kafka:<version>`; service-container jobs use the same
-  image expression; Java interop extracts `kafka-clients` from the matching
-  image version);
+  `apache/kafka:3.9.0`, `4.0.0`, `4.1.0`, `4.2.0`, `4.3.0` and `4.4.0`
+  (`fail-fast: false`; compose jobs receive
+  `KAFKA_IMAGE=apache/kafka:<version>` and `KAFKA_VERSION=<version>`,
+  service-container jobs use the same image expression, and Java interop
+  extracts `kafka-clients` from the matching image version);
+- broker-semantics-dependent assertions (stale-topic-id recovery, transactional
+  isolation and a few broker response-code variations) are gated by
+  `KAFKA_VERSION`; the remaining suite runs on every matrix version;
 - integration jobs: single-node (`admin`, `producer_api`, `transactions`,
   `consumer_api`, `fault_injection`, producer/consumer basics), 3-broker
   (`offset_commit`, `offset_reset`, `consumer_group`, `consumer_seek`,
